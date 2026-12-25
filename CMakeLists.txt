@@ -1,7 +1,8 @@
 cmake_minimum_required(VERSION 3.24)
 project(draw LANGUAGES CXX)
 
-set(CMAKE_CXX_STANDARD 17)
+# libtorch 2.14 headers require C++20 (torch/all.h #errors under C++17); the plan said C++17, measured here.
+set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 

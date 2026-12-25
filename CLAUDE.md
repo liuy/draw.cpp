@@ -78,9 +78,18 @@ TE 相逐层流式（int8 权重 CPU→GPU→fp32 反量化→算→释放，峰
 ### ATen 里两个易错 op 名
 
 - `at::_upsample_nearest_exact2d`（**带下划线前缀**，无 `at::upsample_nearest_exact2d`），第三参
-  `std::optional<at::ArrayRef<double>>` 传空 `{}`。
+  `std::optional<at::ArrayRef<double>>` 传空。**计划写的 `at::_upsample_nearest_exact2d(x, {H*2,W*2}, {})`
+  编译不过**：`IntArrayRef` 与 `SymIntArrayRef` 两个重载都吃 braced list → 歧义。必须显式
+  `at::OptionalIntArrayRef out{at::IntArrayRef(v.data(), v.size())}` + `std::optional<at::ArrayRef<double>>`。
 - `at::gelu(x, "tanh")`（签名 `gelu(const Tensor&, c10::string_view approximate="none")`）。
 - **`at::l2_normalize` 不存在** → VAE `RMS_norm` 用 `div(x, clamp_min(norm(x,2,1,true), 1e-12)) * sqrt(dim) * gamma`。
+- SDPA GQA：`enable_gqa=true` 要求 **kv 头数整除 query 头数**（32 q / 8 kv），反过来直接 throw。
+
+### C++ 标准：C++20（计划写的是 C++17）
+
+libtorch 2.14.0 的头文件在 C++17 下 `#error C++20 or later compatible compiler is required`
+（`torch/all.h:5`、`ATen/ATen.h:5`），且用了 `std::strong_ordering` / `string_view::starts_with` / `requires`。
+计划 D7 的 "C++17" 对本版本 libtorch 不成立 → 实测改 C++20（g++ 11.4 支持）。
 
 ### License
 
