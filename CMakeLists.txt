@@ -1,6 +1,14 @@
 cmake_minimum_required(VERSION 3.24)
 project(draw LANGUAGES CXX)
 
+# kernels.cu holds the fused sampler kernels; no TORCH_CUDA_ARCH_LIST (see below), the
+# explicit list covers both local GPUs.
+include(CheckLanguage)
+check_language(CUDA)
+if(CMAKE_CUDA_COMPILER)
+  enable_language(CUDA)
+endif()
+
 # libtorch 2.14 headers require C++20 (torch/all.h #errors under C++17); the plan said C++17, measured here.
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -14,18 +22,27 @@ endif()
 # TORCH_CUDA_ARCH_LIST must stay unset (setting it makes ATen's device build fail).
 find_package(Torch REQUIRED PATHS ${CMAKE_SOURCE_DIR}/third_party/libtorch NO_DEFAULT_PATH)
 
+# quant.cpp talks to cuBLASLt directly for the int8 GEMM (see int8_gemm_lt).
+find_package(CUDAToolkit REQUIRED)
+
 file(GLOB DRAW_CORE_SRC CONFIGURE_DEPENDS ${CMAKE_SOURCE_DIR}/src/*.cpp)
+file(GLOB DRAW_CORE_CUDA CONFIGURE_DEPENDS ${CMAKE_SOURCE_DIR}/src/*.cu)
 list(REMOVE_ITEM DRAW_CORE_SRC
   ${CMAKE_SOURCE_DIR}/src/main.cpp
   ${CMAKE_SOURCE_DIR}/src/server_main.cpp)
 
-add_library(draw_core STATIC ${DRAW_CORE_SRC})
+add_library(draw_core STATIC ${DRAW_CORE_SRC} ${DRAW_CORE_CUDA})
+if(DRAW_CORE_CUDA AND CMAKE_CUDA_COMPILER)
+  set_target_properties(draw_core PROPERTIES CUDA_ARCHITECTURES "61;89")
+endif()
 target_include_directories(draw_core PUBLIC
   ${CMAKE_SOURCE_DIR}/src
   ${CMAKE_SOURCE_DIR}/third_party/cpp-httplib
   ${CMAKE_SOURCE_DIR}/third_party
   ${CMAKE_SOURCE_DIR}/third_party/stb)
 target_link_libraries(draw_core PUBLIC ${TORCH_LIBRARIES})
+target_include_directories(draw_core PUBLIC ${CUDAToolkit_INCLUDE_DIRS})
+target_link_libraries(draw_core PUBLIC CUDA::cublasLt)
 target_compile_options(draw_core PUBLIC -Wall -Wextra -Wno-unused-parameter)
 
 add_executable(draw src/main.cpp)

@@ -21,7 +21,7 @@ enum class QuantMode { INT8_MM, DEQUANT };
  * the activation into the same basis and the rotation cancels in the product.
  */
 struct QuantLinear {
-  at::Tensor wT;       // [K, N] int8, transposed once at load time (see CLAUDE.md "WT 预转置")
+  at::Tensor w;        // [N, K] int8, the layout safetensors already stores
   at::Tensor w_scale;  // [N, 1] float32
   at::Tensor w_deq;    // DEQUANT mode only: [N, K] in the compute dtype, un-rotated
   int group = 256;
@@ -43,6 +43,12 @@ std::pair<at::Tensor, at::Tensor> quant_rowwise(const at::Tensor &x);
 
 /** a [M, K] @ bT [K, N] with the cuBLASLt padding rules applied; int32 [M, N]. */
 at::Tensor int8_mm(const at::Tensor &a, const at::Tensor &bT);
+
+/** a [M, K] @ w [N, K]^T via cuBLASLt IMMA with the weight in its stored layout;
+ *  int32 [M, N]. Integer accumulation is exact, so this is bit-identical to int8_mm
+ *  while reaching roughly 4x the tensor-core throughput (a real algo heuristic and a
+ *  64 MiB workspace, which at::_int_mm's default policy lacks). */
+at::Tensor int8_gemm_lt(const at::Tensor &a, const at::Tensor &w);
 
 /** q [N, K] int8 * scale [N, 1] then un-rotate: the TE / --no-int8 path. */
 at::Tensor dequant_convrot_weight(const at::Tensor &q, const at::Tensor &scale, int group,

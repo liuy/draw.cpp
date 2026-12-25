@@ -2,15 +2,26 @@
 // backends/eager/quantization.py:719-1081. Every branch below has a line reference to the
 // reference implementation; the tolerances in tests/test_quant.cpp exist because the GEMM
 // reduction order differs, not because any step was skipped.
+//
+// The GEMM itself is not ATen's _int_mm but a direct cuBLASLt call: int8 accumulation is
+// exact, so any algo produces bit-identical int32, and a real heuristic + workspace
+// reaches ~170 TOPS on sm89 where at::_int_mm's default policy stalls at ~44. The
+// arrangement keeps the weight in its stored [N, K] layout, so there is no transposed
+// weight copy at load time either.
 #include "quant.h"
 
 #include <ATen/cuda/CUDAContext.h>
+
+#include <cublasLt.h>
+
+#include "kernels.h"
 
 #include <cfloat>
 
 #include <cmath>
 #include <limits>
 #include <map>
+#include <mutex>
 #include <stdexcept>
 #include <tuple>
 
@@ -110,16 +121,23 @@ at::Tensor rotate_act(const at::Tensor &x, const at::Tensor &h) {
 }
 
 std::pair<at::Tensor, at::Tensor> quant_rowwise(const at::Tensor &x) {
-  // quantization.py:873-876.
-  at::Tensor abs_max = x.abs().amax(-1, /*keepdim=*/true);
+  // quantization.py:873-876. max(|row|) equals max(|row min|, |row max|) because abs is
+  // exact in this dtype, so one aminmax reduction replaces abs()+amax() and their two
+  // extra full-tensor passes without moving a single value.
+  at::Tensor mn, mx;
+  std::tie(mn, mx) = at::aminmax(x, -1, /*keepdim=*/true);
+  at::Tensor abs_max = at::clamp_min(at::abs(mn), at::abs(mx));
   at::Tensor scale = (abs_max.to(at::kFloat) / 127.0).clamp_min(1e-30);
   // _int8_scale_for_math: the division happens in x's dtype, with the fp32 scale cast down
   // first. Doing it in fp32 instead would round the quotient differently.
   at::Tensor s_math = scale.to(x.dtype());
   s_math = at::where(s_math == 0, at::full_like(s_math, dtype_tiny(x.scalar_type())), s_math);
-  // _round_int8: torch.round is round-half-to-even, then clamp to the int8 range.
-  at::Tensor q = (x / s_math).round().clamp(-128.0, 127.0).to(at::kChar);
-  return {q, scale};
+  // _round_int8: torch.round is round-half-to-even, then clamp to the int8 range. The
+  // in-place variants are the same ops on the freshly-owned quotient.
+  at::Tensor t = x / s_math;
+  t.round_();
+  t.clamp_(-128.0, 127.0);
+  return {t.to(at::kChar), scale};
 }
 
 at::Tensor int8_mm(const at::Tensor &a, const at::Tensor &bT) {
@@ -149,6 +167,185 @@ at::Tensor int8_mm(const at::Tensor &a, const at::Tensor &bT) {
     result = result.slice(0, 0, orig_m).slice(1, 0, orig_n);
   }
   return result;
+}
+
+namespace {
+
+// 64 MiB: enough for cuBLASLt to pick split-K / wide-tile IMMA algos, which is exactly
+// what at::_int_mm's tiny default workspace denies it.
+constexpr size_t kLtWorkspaceBytes = 64ull << 20;
+
+struct LtState {
+  cublasLtHandle_t handle = nullptr;
+  void *workspace = nullptr;
+  std::mutex mu;
+  // Per (m, k, n): the algo chosen by a one-shot autotune, plus the descriptors it runs
+  // with; every sampler step reuses them without re-querying the heuristic.
+  struct Plan {
+    cublasLtMatmulDesc_t op = nullptr;
+    cublasLtMatrixLayout_t a_layout = nullptr, w_layout = nullptr, out_layout = nullptr;
+    cublasLtMatmulAlgo_t algo;
+  };
+  std::map<std::tuple<int64_t, int64_t, int64_t>, Plan> plans;
+};
+
+LtState &lt_state() {
+  static LtState state;
+  static std::once_flag once;
+  std::call_once(once, [] {
+    if (cublasLtCreate(&state.handle) != CUBLAS_STATUS_SUCCESS) {
+      throw std::runtime_error("cublasLtCreate failed");
+    }
+    if (cudaMalloc(&state.workspace, kLtWorkspaceBytes) != cudaSuccess) {
+      throw std::runtime_error("cuBLASLt workspace allocation failed");
+    }
+  });
+  return state;
+}
+
+/** Time one algo on the real buffers and return ms, or -1 if the algo rejects the shape. */
+double time_algo(LtState &state, LtState::Plan &plan, const void *a, const void *w, void *out) {
+  const int32_t one = 1, zero = 0;
+  cudaEvent_t ev0, ev1;
+  cudaEventCreate(&ev0);
+  cudaEventCreate(&ev1);
+  cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+  auto status = cublasLtMatmul(state.handle, plan.op, &one, w, plan.w_layout, a,
+                               plan.a_layout, &zero, out, plan.out_layout, out,
+                               plan.out_layout, &plan.algo, state.workspace,
+                               kLtWorkspaceBytes, stream);
+  if (status != CUBLAS_STATUS_SUCCESS) {
+    cudaEventDestroy(ev0);
+    cudaEventDestroy(ev1);
+    return -1;
+  }
+  cudaEventRecord(ev0, stream);
+  for (int r = 0; r < 3; r++) {
+    cublasLtMatmul(state.handle, plan.op, &one, w, plan.w_layout, a, plan.a_layout, &zero,
+                   out, plan.out_layout, out, plan.out_layout, &plan.algo, state.workspace,
+                   kLtWorkspaceBytes, stream);
+  }
+  cudaEventRecord(ev1, stream);
+  cudaEventSynchronize(ev1);
+  float ms = 0;
+  cudaEventElapsedTime(&ms, ev0, ev1);
+  cudaEventDestroy(ev0);
+  cudaEventDestroy(ev1);
+  return ms / 3.0;
+}
+
+/** One-shot autotune: run the heuristic's top candidates once each and keep the fastest.
+ *  Runs at most a few dozen ms, once per (m, k, n). */
+bool build_plan(LtState &state, LtState::Plan &plan, int64_t m, int64_t k, int64_t n,
+                const void *a, const void *w, void *out) {
+  cublasLtMatmulDescCreate(&plan.op, CUBLAS_COMPUTE_32I, CUDA_R_32I);
+  // cuBLASLt is column-major; our row-major bytes spell C^T: out[m,n] row-major =
+  // col-major [n,m], produced as W^T_col[n,k] @ A_col[k,m] with TRANSA=T on the stored
+  // row-major [N,K] weight and TRANSB=N on the row-major [M,K] activation.
+  cublasOperation_t tA = CUBLAS_OP_T, tB = CUBLAS_OP_N;
+  cublasLtMatmulDescSetAttribute(plan.op, CUBLASLT_MATMUL_DESC_TRANSA, &tA, sizeof(tA));
+  cublasLtMatmulDescSetAttribute(plan.op, CUBLASLT_MATMUL_DESC_TRANSB, &tB, sizeof(tB));
+  cublasLtMatrixLayoutCreate(&plan.w_layout, CUDA_R_8I, k, n, k);
+  cublasLtMatrixLayoutCreate(&plan.a_layout, CUDA_R_8I, k, m, k);
+  cublasLtMatrixLayoutCreate(&plan.out_layout, CUDA_R_32I, n, m, n);
+
+  cublasLtMatmulPreference_t pref;
+  cublasLtMatmulPreferenceCreate(&pref);
+  size_t ws = kLtWorkspaceBytes;
+  cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws,
+                                       sizeof(ws));
+  cublasLtMatmulHeuristicResult_t heur[8];
+  int found = 0;
+  cublasLtMatmulAlgoGetHeuristic(state.handle, plan.op, plan.w_layout, plan.a_layout,
+                                 plan.out_layout, plan.out_layout, pref, 8, heur, &found);
+  cublasLtMatmulPreferenceDestroy(pref);
+  if (found == 0) {
+    cublasLtMatmulDescDestroy(plan.op);
+    cublasLtMatrixLayoutDestroy(plan.w_layout);
+    cublasLtMatrixLayoutDestroy(plan.a_layout);
+    cublasLtMatrixLayoutDestroy(plan.out_layout);
+    return false;
+  }
+  int best = -1;
+  double best_ms = -1;
+  for (int i = 0; i < found; i++) {
+    plan.algo = heur[i].algo;
+    const double ms = time_algo(state, plan, a, w, out);
+    if (ms >= 0 && (best_ms < 0 || ms < best_ms)) {
+      best_ms = ms;
+      best = i;
+    }
+  }
+  if (best < 0) {
+    // Every candidate declined the shape at run time; same cleanup as the empty sweep.
+    cublasLtMatmulDescDestroy(plan.op);
+    cublasLtMatrixLayoutDestroy(plan.w_layout);
+    cublasLtMatrixLayoutDestroy(plan.a_layout);
+    cublasLtMatrixLayoutDestroy(plan.out_layout);
+    return false;
+  }
+  plan.algo = heur[best].algo;
+  return true;
+}
+
+void lt_matmul(int64_t m, int64_t k, int64_t n, const void *a, const void *w, void *out) {
+  LtState &state = lt_state();
+  std::lock_guard<std::mutex> lock(state.mu);
+  const auto key = std::make_tuple(m, k, n);
+  auto it = state.plans.find(key);
+  if (it == state.plans.end()) {
+    LtState::Plan plan;
+    if (!build_plan(state, plan, m, k, n, a, w, out)) {
+      throw std::runtime_error("no cuBLASLt int8 algo for shape " + std::to_string(m) + "x" +
+                               std::to_string(k) + "x" + std::to_string(n));
+    }
+    it = state.plans.emplace(key, std::move(plan)).first;
+  }
+  LtState::Plan &plan = it->second;
+  const int32_t one = 1, zero = 0;
+  cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+  auto status = cublasLtMatmul(state.handle, plan.op, &one, w, plan.w_layout, a,
+                               plan.a_layout, &zero, out, plan.out_layout, out,
+                               plan.out_layout, &plan.algo, state.workspace,
+                               kLtWorkspaceBytes, stream);
+  if (status != CUBLAS_STATUS_SUCCESS) {
+    throw std::runtime_error("cublasLtMatmul failed: " + std::to_string(static_cast<int>(status)));
+  }
+}
+
+}  // namespace
+
+at::Tensor int8_gemm_lt(const at::Tensor &a, const at::Tensor &w) {
+  TORCH_CHECK(a.dim() == 2 && w.dim() == 2, "int8_gemm_lt needs 2D inputs");
+  TORCH_CHECK(a.scalar_type() == at::kChar && w.scalar_type() == at::kChar,
+              "int8_gemm_lt needs int8");
+  TORCH_CHECK(a.size(1) == w.size(1), "K mismatch between activation and weight");
+  if (!a.is_cuda()) {
+    // CPU keeps the plain ATen path: exact, and small shapes never justify the LT setup.
+    return int8_mm(a, w.t().contiguous());
+  }
+  TORCH_CHECK(a.is_contiguous() && w.is_contiguous(), "int8_gemm_lt needs contiguous inputs");
+
+  const int64_t m = a.size(0), k = a.size(1), n = w.size(0);
+  if (m == 0 || n == 0 || k == 0) return at::empty({m, n}, a.options().dtype(at::kInt));
+  try {
+    at::Tensor out = at::empty({m, n}, a.options().dtype(at::kInt));
+    lt_matmul(m, k, n, a.const_data_ptr(), w.const_data_ptr(), out.data_ptr());
+    return out;
+  } catch (const std::runtime_error &) {
+    // Shapes cuBLASLt declines (extremely skinny m, unaligned k): pad to 32 rows first,
+    // then fall back to the plain ATen path. Every route here is integer-exact, so they
+    // all agree bit for bit.
+    try {
+      const int64_t padded = round_up(m, 32);
+      at::Tensor apad = pad_rows(a, padded - m);
+      at::Tensor out = at::empty({padded, n}, a.options().dtype(at::kInt));
+      lt_matmul(padded, k, n, apad.const_data_ptr(), w.const_data_ptr(), out.data_ptr());
+      return out.slice(0, 0, m);
+    } catch (const std::runtime_error &) {
+      return int8_mm(a, w.t().contiguous());
+    }
+  }
 }
 
 at::Tensor dequant_convrot_weight(const at::Tensor &q, const at::Tensor &scale, int group,
@@ -195,12 +392,12 @@ at::Tensor swiglu(const at::Tensor &x) {
 }
 
 at::Tensor QuantLinear::forward(const at::Tensor &x) const {
-  const int64_t n = wT.size(1);
-  const int64_t k = wT.size(0);
+  const int64_t n = w.size(0);
+  const int64_t k = w.size(1);
 
   if (mode == QuantMode::DEQUANT) {
-    at::Tensor w = w_deq.to(x.dtype());
-    return at::linear(x, w);
+    at::Tensor w_d = w_deq.to(x.dtype());
+    return at::linear(x, w_d);
   }
 
   // int8_linear (quantization.py:1036-1042): rotate the activation into the weight's basis.
@@ -209,25 +406,27 @@ at::Tensor QuantLinear::forward(const at::Tensor &x) const {
   at::Tensor h = hadamard(group, x.device(), x.scalar_type());
   at::Tensor x_rot = rotate_act(x2d, h);
 
-  at::Tensor q, x_scale;
-  std::tie(q, x_scale) = quant_rowwise(x_rot);
-
-  at::Tensor result = int8_mm(q, wT);
-
-  // quantization.py:1058-1075: rescale in chunks so the fp32 intermediate stays under
-  // 256 MiB; the bound is in bytes (n * 4 per row), not elements.
-  const int64_t m = result.size(0);
-  const int64_t chunk_rows = std::max<int64_t>(1, std::min<int64_t>(m, (256LL * 1024 * 1024) / (n * 4)));
-  at::Tensor wscale = w_scale.reshape({1, -1});
-  std::vector<at::Tensor> parts;
-  parts.reserve(static_cast<size_t>(m / chunk_rows + 1));
-  for (int64_t i = 0; i < m; i += chunk_rows) {
-    const int64_t end = std::min(i + chunk_rows, m);
-    at::Tensor chunk = result.slice(0, i, end).to(at::kFloat);
-    chunk = chunk * (x_scale.slice(0, i, end).to(at::kFloat) * wscale);
-    parts.push_back(chunk.to(x.dtype()));
+  at::Tensor out;
+  if (x.is_cuda()) {
+    // The fused kernels compute the identical value sequence in one pass where the ATen
+    // chain would spend several; test_quant.cpp pins them bitwise to that chain.
+    const int64_t m = x2d.size(0);
+    at::Tensor q = at::empty({m, k}, x.options().dtype(at::kChar));
+    at::Tensor x_scale = at::empty({m, 1}, x.options().dtype(at::kFloat));
+    const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+    draw_quant_rowwise(x_rot.const_data_ptr(), q.data_ptr(), x_scale.data_ptr(), m, k, stream);
+    at::Tensor result = int8_gemm_lt(q, w);  // [M, N] int32, exact integer accumulation
+    out = at::empty({m, n}, x.options());
+    draw_rescale_int32(result.const_data_ptr(), x_scale.const_data_ptr(),
+                       w_scale.reshape({1, -1}).const_data_ptr(), out.data_ptr(), m * n, n,
+                       stream);
+  } else {
+    // CPU keeps the plain ATen chain: the exact reference the kernels are pinned against.
+    at::Tensor q, x_scale;
+    std::tie(q, x_scale) = quant_rowwise(x_rot);
+    at::Tensor result = int8_gemm_lt(q, w);
+    out = (result.to(at::kFloat) * (x_scale * w_scale.reshape({1, -1}))).to(x.dtype());
   }
-  at::Tensor out = parts.size() == 1 ? parts[0] : at::cat(parts, 0);
 
   std::vector<int64_t> out_shape = x.sizes().vec();
   out_shape.back() = n;

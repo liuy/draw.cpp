@@ -52,9 +52,9 @@ QuantLinear load_quant(const SafeFile &file, const std::string &layer, at::Devic
   out.group = group;
   out.mode = mode;
   if (mode == QuantMode::INT8_MM) {
-    // Transposed once here rather than on every forward (quantization.py:1052 does it per
-    // call); see CLAUDE.md "WT 预转置".
-    out.wT = w.t().contiguous().to(device);
+    // int8_gemm_lt consumes the stored [N, K] layout directly, so no transposed copy is
+    // ever built - unlike the Python reference, which transposes inside every forward.
+    out.w = w.contiguous().to(device);
     out.w_scale = s.to(device);
   } else {
     out.w_deq = dequant_convrot_weight(w, s, group, at::kBFloat16).to(device);
