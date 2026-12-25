@@ -284,7 +284,7 @@ at::Tensor DiT::forward(const at::Tensor &x, const at::Tensor &t, const at::Tens
     at::Tensor normed = modulated_norm(hidden, scale2, prefix_len, zero);
     // SwiGLUFeedForward.forward (model.py:62-64): the SiLU gate is folded into the down
     // projection's input quantizer.
-    hidden = gated_residual(hidden, block.out.forward(swiglu(block.gate_up.forward(normed))), gate2,
+    hidden = gated_residual(hidden, block.out.forward_swiglu(block.gate_up.forward(normed)), gate2,
                             prefix_len);
     sync();
     mlp_ms += ms_since_(tm);

@@ -29,6 +29,11 @@ struct QuantLinear {
 
   /** [..., K] -> [..., N], in x's dtype. */
   at::Tensor forward(const at::Tensor &x) const;
+
+  /** int8_linear with input_act="swiglu": [..., 2K] rows of [gate | up] -> [..., N]; on
+   *  CUDA the activation rides inside the quantize kernel, exactly the silu -> mul ->
+   *  quantize sequence. */
+  at::Tensor forward_swiglu(const at::Tensor &x) const;
 };
 
 /** The normalized regular Hadamard matrix [n, n], cached per (n, device). */

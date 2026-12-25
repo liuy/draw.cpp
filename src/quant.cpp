@@ -433,4 +433,35 @@ at::Tensor QuantLinear::forward(const at::Tensor &x) const {
   return out.reshape(out_shape);
 }
 
+at::Tensor QuantLinear::forward_swiglu(const at::Tensor &x) const {
+  if (!x.is_cuda()) return forward(swiglu(x));
+
+  // SwiGLUFeedForward.forward (model.py:62-64): the activation rides in one kernel, then
+  // the ordinary rotate -> quantize -> GEMM -> rescale. The rotation stays an ATen bmm:
+  // its reduction order is part of the value, exactly like in forward().
+  const int64_t n = w.size(0), k = w.size(1);
+  TORCH_CHECK(x.size(-1) == 2 * k, "forward_swiglu needs [gate | up] rows of width 2K");
+  const int64_t m = x.numel() / (2 * k);
+  at::Tensor x2d = x.reshape({m, 2 * k});
+  if (m == 0) return x2d.reshape({-1, n}).to(x.dtype());
+
+  const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+  at::Tensor act = at::empty({m, k}, x.options());
+  draw_swiglu_act(x2d.const_data_ptr(), act.data_ptr(), m * k, k, stream);
+
+  at::Tensor h = hadamard(group, x.device(), x.scalar_type());
+  at::Tensor x_rot = rotate_act(act, h);
+
+  at::Tensor q = at::empty({m, k}, x.options().dtype(at::kChar));
+  at::Tensor x_scale = at::empty({m, 1}, x.options().dtype(at::kFloat));
+  draw_quant_rowwise(x_rot.const_data_ptr(), q.data_ptr(), x_scale.data_ptr(), m, k, stream);
+  at::Tensor result = int8_gemm_lt(q, w);
+  at::Tensor out = at::empty({m, n}, x.options());
+  draw_rescale_int32(result.const_data_ptr(), x_scale.const_data_ptr(),
+                     w_scale.reshape({1, -1}).const_data_ptr(), out.data_ptr(), m * n, n, stream);
+
+  std::vector<int64_t> out_shape = x.sizes().vec();
+  out_shape.back() = n;
+  return out.reshape(out_shape);
+}
 }  // namespace draw

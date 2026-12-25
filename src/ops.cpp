@@ -2,6 +2,10 @@
 // comfy/ldm/wan/vae.py and comfy_kitchen (Apache-2.0) backends/eager/{adaln,rope}.py.
 #include "ops.h"
 
+#include <ATen/cuda/CUDAContext.h>
+
+#include "kernels.h"
+
 #include <cmath>
 #include <stdexcept>
 
@@ -94,12 +98,40 @@ std::pair<at::Tensor, at::Tensor> rms_rope(const at::Tensor &q, const at::Tensor
   // Casting x to fp32 first would round the normalized value differently before the rotation.
   const at::Tensor q_norm = at::rms_norm(q, {q.size(-1)}, q_scale.to(q.scalar_type()), eps);
   const at::Tensor k_norm = at::rms_norm(k, {k.size(-1)}, k_scale.to(k.scalar_type()), eps);
+  // The rotation is four fp32 FMAs per pair; one kernel replaces the fp32 materialization
+  // chain of apply_rope1. The rms_norm stays in ATen because its block-reduction order is
+  // part of the value.
+  if (q_norm.is_cuda() && q_norm.is_contiguous() && k_norm.is_contiguous() && pe.is_contiguous() &&
+      pe.scalar_type() == at::kFloat && pe.dim() == 6 && pe.size(0) == 1 && pe.size(2) == 1 &&
+      pe.size(4) == 2 && pe.size(5) == 2 && pe.size(1) == q_norm.size(1) &&
+      pe.size(3) == q_norm.size(3) / 2 && q_norm.size(0) == 1 && k_norm.size(0) == 1 &&
+      q_norm.size(1) == k_norm.size(1) && q_norm.size(2) == k_norm.size(2) &&
+      q_norm.size(3) == k_norm.size(3)) {
+    const int64_t s = q_norm.size(1), heads = q_norm.size(2), hd = q_norm.size(3);
+    at::Tensor q_out = at::empty_like(q_norm);
+    at::Tensor k_out = at::empty_like(k_norm);
+    draw_rope_pairs(q_norm.const_data_ptr(), k_norm.const_data_ptr(), pe.const_data_ptr(),
+                    q_out.data_ptr(), k_out.data_ptr(), s * heads * hd / 2, hd / 2, heads * hd,
+                    hd, at::cuda::getCurrentCUDAStream());
+    return {q_out, k_out};
+  }
   return {apply_rope1(q_norm, pe), apply_rope1(k_norm, pe)};
 }
 
 at::Tensor adaln(const at::Tensor &x, const at::Tensor &scale, const at::Tensor &shift, double eps) {
   // eager/adaln.py:7-10.
-  return at::layer_norm(x, at::IntArrayRef{x.size(-1)}, {}, {}, eps) * (1 + scale) + shift;
+  at::Tensor ln = at::layer_norm(x, at::IntArrayRef{x.size(-1)}, {}, {}, eps);
+  at::Tensor s2 = 1 + scale;
+  // The mul and the add are two separately rounded ATen ops; one kernel keeps that exact
+  // value sequence without the two intermediate full-tensor writes.
+  if (ln.is_cuda() && ln.is_contiguous() && s2.is_contiguous() && shift.is_contiguous()) {
+    const int64_t d = ln.size(-1);
+    at::Tensor out = at::empty_like(ln);
+    draw_affine_add(ln.const_data_ptr(), s2.const_data_ptr(), shift.const_data_ptr(),
+                    out.data_ptr(), ln.numel(), d, at::cuda::getCurrentCUDAStream());
+    return out;
+  }
+  return ln * s2 + shift;
 }
 
 at::Tensor zero_centered_rms(const at::Tensor &x, const at::Tensor &w, double eps) {

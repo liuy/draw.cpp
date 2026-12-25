@@ -82,3 +82,94 @@ extern "C" void draw_rescale_int32(const void *acc_i32, const void *sx, const vo
       static_cast<const float *>(ws), static_cast<__nv_bfloat16 *>(out_bf16),
       total, n);
 }
+
+/** out = bf16( bf16(silu_f32(gate)) * up ): ATen's silu kernel and its in-place mul as
+ *  one pass, same two bf16 roundings. Rows are [gate (k) | up (k)], out width k. */
+__global__ void swiglu_act_kernel(const __nv_bfloat16 *__restrict__ x,
+                                  __nv_bfloat16 *__restrict__ out, int64_t total, int64_t k) {
+  const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+  for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < total;
+       i += stride) {
+    const int64_t row = i / k;
+    const int64_t col = i % k;
+    const float g = __bfloat162float(x[row * 2 * k + col]);
+    const __nv_bfloat16 sil = __float2bfloat16(g / (1.0f + expf(-g)));
+    out[i] = __float2bfloat16(__bfloat162float(sil) * __bfloat162float(x[row * 2 * k + k + col]));
+  }
+}
+
+/** One rope pair at a time: out_even = f0*xe + f1*xo, out_odd = f2*xe + f3*xo, where pe
+ *  rows hold (cos, -sin, sin, cos) for each of the 64 pairs - exactly apply_rope1's
+ *  select(-1,0) mul + select(-1,1) addcmul in fp32, with no FMA contraction and a bf16
+ *  RN store. q and k share one launch. */
+__global__ void rope_pairs_kernel(const __nv_bfloat16 *__restrict__ qn,
+                                  const __nv_bfloat16 *__restrict__ kn, const float *__restrict__ pe,
+                                  __nv_bfloat16 *__restrict__ qo, __nv_bfloat16 *__restrict__ ko,
+                                  int64_t total_pairs, int64_t pairs_per_head, int64_t row_stride,
+                                  int64_t head_stride) {
+  // total_pairs = S * heads * pairs_per_head; the pe row for position s is 4 floats per
+  // pair: (cos, -sin, sin, cos) of pair i live at pe[s][4i .. 4i+3].
+  const int64_t pairs_per_row = row_stride / 2;
+  const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+  for (int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+       idx < total_pairs; idx += stride) {
+    const int64_t s = idx / pairs_per_row;
+    const int64_t rem = idx % pairs_per_row;
+    const int64_t h = rem / pairs_per_head;
+    const int64_t i = rem % pairs_per_head;
+    const float *pf = pe + s * (pairs_per_head * 4);
+    const int64_t off = s * row_stride + h * head_stride + 2 * i;
+    const float f0 = pf[4 * i], f1 = pf[4 * i + 1], f2 = pf[4 * i + 2], f3 = pf[4 * i + 3];
+    // apply_rope1 materializes the fp32 mul, then addcmul_ contracts t1*t2 + self into an
+    // FMA; replicate exactly that two-rounding sequence.
+    const float qe = __bfloat162float(qn[off]), qo_v = __bfloat162float(qn[off + 1]);
+    qo[off] = __float2bfloat16(__fmaf_rn(f1, qo_v, __fmul_rn(f0, qe)));
+    qo[off + 1] = __float2bfloat16(__fmaf_rn(f3, qo_v, __fmul_rn(f2, qe)));
+    const float ke = __bfloat162float(kn[off]), ko_v = __bfloat162float(kn[off + 1]);
+    ko[off] = __float2bfloat16(__fmaf_rn(f1, ko_v, __fmul_rn(f0, ke)));
+    ko[off + 1] = __float2bfloat16(__fmaf_rn(f3, ko_v, __fmul_rn(f2, ke)));
+  }
+}
+
+/** out = bf16( bf16(x * s[c]) + sh[c] ): the mul and the add of adaln's second half as
+ *  two separately rounded ATen ops, one pass. */
+__global__ void affine_add_kernel(const __nv_bfloat16 *__restrict__ x, const __nv_bfloat16 *__restrict__ s,
+                                  const __nv_bfloat16 *__restrict__ sh, __nv_bfloat16 *__restrict__ out,
+                                  int64_t total, int64_t d) {
+  const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+  for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < total;
+       i += stride) {
+    const int64_t c = i % d;
+    const __nv_bfloat16 m = __float2bfloat16(__bfloat162float(x[i]) * __bfloat162float(s[c]));
+    out[i] = __float2bfloat16(__fadd_rn(__bfloat162float(m), __bfloat162float(sh[c])));
+  }
+}
+extern "C" void draw_swiglu_act(const void *x_bf16, void *out_bf16, int64_t total, int64_t k,
+                                cudaStream_t stream) {
+  const int64_t blocks = std::min<int64_t>((total + kThreads - 1) / kThreads, 32768);
+  swiglu_act_kernel<<<static_cast<unsigned int>(blocks), kThreads, 0, stream>>>(
+      static_cast<const __nv_bfloat16 *>(x_bf16), static_cast<__nv_bfloat16 *>(out_bf16),
+      total, k);
+}
+
+extern "C" void draw_rope_pairs(const void *q_norm, const void *k_norm, const void *pe_f32,
+                                void *q_out, void *k_out, int64_t total_pairs,
+                                int64_t pairs_per_head, int64_t row_stride, int64_t head_stride,
+                                cudaStream_t stream) {
+  const int64_t blocks =
+      std::min<int64_t>((total_pairs + kThreads - 1) / kThreads, 32768);
+  rope_pairs_kernel<<<static_cast<unsigned int>(blocks), kThreads, 0, stream>>>(
+      static_cast<const __nv_bfloat16 *>(q_norm), static_cast<const __nv_bfloat16 *>(k_norm),
+      static_cast<const float *>(pe_f32), static_cast<__nv_bfloat16 *>(q_out),
+      static_cast<__nv_bfloat16 *>(k_out), total_pairs, pairs_per_head, row_stride,
+      head_stride);
+}
+
+extern "C" void draw_affine_add(const void *x_bf16, const void *s_bf16, const void *sh_bf16,
+                                void *out_bf16, int64_t total, int64_t d, cudaStream_t stream) {
+  const int64_t blocks = std::min<int64_t>((total + kThreads - 1) / kThreads, 32768);
+  affine_add_kernel<<<static_cast<unsigned int>(blocks), kThreads, 0, stream>>>(
+      static_cast<const __nv_bfloat16 *>(x_bf16), static_cast<const __nv_bfloat16 *>(s_bf16),
+      static_cast<const __nv_bfloat16 *>(sh_bf16), static_cast<__nv_bfloat16 *>(out_bf16),
+      total, d);
+}

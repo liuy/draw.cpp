@@ -118,6 +118,39 @@ TEST_CASE("adaln matches eager/adaln.py:7-10") {
   at::Tensor plain = draw::adaln(f.load("adaln_x"), zero_scale, zero_scale, 1e-6);
   CHECK(drawtest::rel_err(plain, at::layer_norm(f.load("adaln_x"), {512}, {}, {}, 1e-6), 1e-6) <= 1e-6);
   CHECK_FALSE(at::equal(plain, want));
+  if (at::cuda::is_available()) {
+    // The CUDA affine kernel against the same ATen ops on the same device, bitwise.
+    at::Tensor x = (at::randn({1, 4148, 512}) * 2).to(at::kBFloat16).to(at::kCUDA);
+    at::Tensor scale = (at::rand({1, 1, 512}) * 2).to(at::kBFloat16).to(at::kCUDA);
+    at::Tensor shift = (at::rand({1, 1, 512}) * 2).to(at::kBFloat16).to(at::kCUDA);
+    at::Tensor ln = at::layer_norm(x, {512}, {}, {}, 1e-6);
+    at::Tensor want_cuda = ln * (1 + scale) + shift;
+    at::Tensor got_cuda = draw::adaln(x, scale, shift, 1e-6);
+    CHECK(at::equal(got_cuda, want_cuda));
+  }
+}
+
+TEST_CASE("the CUDA rms_rope kernel is bitwise the ATen chain at the sampler's shapes") {
+  if (!at::cuda::is_available()) return;
+  const int64_t s = 4148, heads = 32, hd = 128;
+  at::Tensor q = (at::randn({1, s, heads, hd}) * 2).to(at::kBFloat16).to(at::kCUDA);
+  at::Tensor k = (at::randn({1, s, heads, hd}) * 2).to(at::kBFloat16).to(at::kCUDA);
+  // The DiT's pe layout: [1, S, 1, 64, 2, 2] fp32 (the ops fixture carries the heads dim
+  // instead, which is why the fallback path exists).
+  at::Tensor pe = at::randn({1, s, 1, hd / 2, 2, 2}, at::TensorOptions().dtype(at::kFloat))
+                      .to(at::kCUDA);
+  at::Tensor q_scale = (at::rand({hd}) * 0.1).to(at::kBFloat16).to(at::kCUDA);
+  at::Tensor k_scale = (at::rand({hd}) * 0.1).to(at::kBFloat16).to(at::kCUDA);
+
+  const double eps = 1e-6;
+  at::Tensor q_norm = at::rms_norm(q, {hd}, q_scale, eps);
+  at::Tensor k_norm = at::rms_norm(k, {hd}, k_scale, eps);
+  at::Tensor want_q = draw::apply_rope1(q_norm, pe);
+  at::Tensor want_k = draw::apply_rope1(k_norm, pe);
+
+  auto [got_q, got_k] = draw::rms_rope(q, k, pe, q_scale, k_scale, eps);
+  CHECK(at::equal(got_q, want_q));
+  CHECK(at::equal(got_k, want_k));
 }
 
 TEST_CASE("zero_centered_rms matches ZeroCenteredRMSNorm (weight is scale - 1)") {
