@@ -48,24 +48,32 @@ def main():
 
     fsm = vae.first_stage_model
     handles = [fsm.decoder.conv1.register_forward_hook(lambda m, i, o: hook("conv1", m, i, o))]
-    handles.append(fsm.decoder.middle.register_forward_hook(lambda m, i, o: hook("middle", m, i, o)))
+    # Decoder3d.forward iterates the Sequential children directly (for layer in
+    # self.middle), so container hooks never fire; the last child's output IS the
+    # stage boundary.
+    handles.append(fsm.decoder.middle[2].register_forward_hook(
+        lambda m, i, o: hook("middle", m, i, o)))
+    handles.append(fsm.decoder.middle[0].register_forward_hook(
+        lambda m, i, o: hook("middle0", m, i, o)))
+    handles.append(fsm.decoder.middle[1].register_forward_hook(
+        lambda m, i, o: hook("middle1", m, i, o)))
     for i, blk in enumerate(fsm.decoder.upsamples):
         handles.append(blk.register_forward_hook(
             (lambda i: (lambda m, inp, o: hook(f"up{i}", m, inp, o)))(i)))
-    handles.append(fsm.decoder.head.register_forward_hook(lambda m, i, o: hook("head", m, i, o)))
+    handles.append(fsm.decoder.head[2].register_forward_hook(
+        lambda m, i, o: hook("head", m, i, o)))
 
-    processed = vae.process_latent_in(latent)
+    # WanVAE.decode takes the latent as-is (vae2_2.py:741-744, no mean/std inside); the
+    # real pipeline hands it the process_latent_out'd latent cast to the VAE dtype
+    # (sd.py decode's `samples.to(dtype=self.vae_dtype)`), which for QwenImage21's
+    # raw-space sampling chain is the VAE's own space.
     with torch.no_grad():
-        raw = fsm.decode(processed)
+        raw = fsm.decode(latent.to(device).to(torch.bfloat16))
     for h in handles:
         h.remove()
 
-    out = vae.process_latent_out(raw)
-    out = torch.clamp(out, min=-1.0, max=1.0)
-
     tensors = {"latent": latent.float().cpu().contiguous(),
-               "processed": processed.float().cpu().contiguous(),
-               "image": out.float().cpu().contiguous()}
+               "image": raw.float().cpu().contiguous()}
     for k, v in records.items():
         tensors["stage_" + k] = v.contiguous()
 
@@ -74,9 +82,9 @@ def main():
 
     meta = {
         "latent_shape": list(latent.shape),
-        "image_shape": list(out.shape),
-        "image_min": float(out.min()), "image_max": float(out.max()),
-        "image_mean": float(out.mean()),
+        "image_shape": list(tensors["image"].shape),
+        "image_min": float(tensors["image"].min()), "image_max": float(tensors["image"].max()),
+        "image_mean": float(tensors["image"].mean()),
         "stages": {k: list(v.shape) for k, v in records.items()},
         "device": str(device),
     }

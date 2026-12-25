@@ -28,6 +28,7 @@ cmake --build build -j$(nproc)
 | nlohmann/json | v3.11.3 | nlohmann/json (MIT) | 9bea4c8066ef4a1c |
 | doctest | 2.4.11 | doctest/doctest (MIT) | 44faa038e9c3f972 |
 | stb_image_write | master | nothings/stb (MIT/PD) | 5d89edc8bffd848f |
+| stb_image | v2.28 | nothings/stb (MIT/PD) | 38e08c1c5ab8869a |
 
 ## 关键决策
 
