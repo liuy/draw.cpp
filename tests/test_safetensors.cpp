@@ -1,7 +1,5 @@
 // Step 1: the mmap safetensors reader, checked against the file headers as recorded by
 // tools/align/dump_weights.py (which parses the header independently, with no torch).
-#define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
-#include <doctest/doctest.h>
 
 #include <cstdio>
 #include <cstring>
@@ -11,6 +9,8 @@
 
 #include "safetensors.h"
 #include "test_util.h"
+#define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include <doctest/doctest.h>
 
 namespace {
 
@@ -134,8 +134,8 @@ TEST_CASE("sampled shapes and dtypes match the fixture") {
                             : dt == "U8" ? at::kByte
                             : dt == "BF16" ? at::kBFloat16
                                            : at::kFloat;
-    CHECK(t->dtype == expect);
-    CHECK(e.file->load(bare).scalar_type() == expect);
+    CHECK_EQ(drawtest::dtype_str(t->dtype), drawtest::dtype_str(expect));
+    CHECK_EQ(drawtest::dtype_str(e.file->load(bare).scalar_type()), drawtest::dtype_str(expect));
   }
 }
 
@@ -263,7 +263,7 @@ TEST_CASE("malformed files are rejected, not misread") {
     CHECK_THROWS_AS(sf.load("nope"), std::runtime_error);
     at::Tensor w = sf.load("w");
     CHECK(sizes(w) == std::vector<int64_t>({2}));
-    CHECK(w.scalar_type() == at::kFloat);
+    CHECK_EQ(drawtest::dtype_str(w.scalar_type()), drawtest::dtype_str(at::kFloat));
   }
 }
 

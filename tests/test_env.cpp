@@ -1,8 +1,6 @@
 // Step 0 toolchain acceptance: every ATen primitive the pipeline depends on must be
 // callable on this machine, and the CPU RNG must reproduce ComfyUI's noise bit for bit
 // (ComfyUI's prepare_noise uses the global CPU generator, sample.py:22-27).
-#define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
-#include <doctest/doctest.h>
 
 #include <cmath>
 #include <optional>
@@ -12,6 +10,8 @@
 #include <torch/torch.h>
 
 #include "test_util.h"
+#define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include <doctest/doctest.h>
 
 namespace {
 
@@ -39,7 +39,7 @@ TEST_CASE("_int_mm runs on int8 and returns int32") {
   CHECK(sizes(b) == std::vector<int64_t>({64, 16}));
 
   at::Tensor y = at::_int_mm(a, b);
-  CHECK(y.scalar_type() == at::kInt);
+  CHECK_EQ(drawtest::dtype_str(y.scalar_type()), drawtest::dtype_str(at::kInt));
   CHECK(sizes(y) == std::vector<int64_t>({32, 16}));
 
   // Row 0 is [1,2,3,4] tiled 16 times against an all-ones column: 16*(1+2+3+4) = 160.
@@ -64,7 +64,7 @@ TEST_CASE("manual_seed(42) + randn reproduces the ComfyUI noise fixture") {
   // kernel consumes the MT19937 stream in Box-Muller pairs, so the element count has to
   // match as well as the seed.
   at::Tensor n = at::randn({1, 64, 64, 64}, at::kFloat);
-  CHECK(n.scalar_type() == at::kFloat);
+  CHECK_EQ(drawtest::dtype_str(n.scalar_type()), drawtest::dtype_str(at::kFloat));
 
   at::Tensor head = n.flatten().slice(0, 0, 8).to(at::kDouble);
   for (int i = 0; i < 8; i++) {
@@ -116,5 +116,5 @@ TEST_CASE("bf16 conv3d works (VAE path)") {
   at::Tensor w = at::randn({8, 4, 1, 3, 3}).to(at::kBFloat16);
   at::Tensor y = at::conv3d(x, w, {}, {1, 1, 1}, {0, 1, 1});
   CHECK(sizes(y) == std::vector<int64_t>({1, 8, 8, 8, 8}));
-  CHECK(y.scalar_type() == at::kBFloat16);
+  CHECK_EQ(drawtest::dtype_str(y.scalar_type()), drawtest::dtype_str(at::kBFloat16));
 }

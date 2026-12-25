@@ -103,6 +103,31 @@ Qwen-Image-2.1 前向有两份独立参照：ComfyUI（Python/ATen）与 Draw Th
 `~/repos/draw-things-community`）。本机无 Swift 工具链 → **不执行其代码，只转写其断言与计算图**
 （`tests/test_dit_mask.cpp`）。两侧断言必须同时通过；结论冲突时先判参照间是否互斥，再回 ComfyUI 源码定案。
 
+### Tokenizer = transformers 慢速 Qwen2Tokenizer 的语义
+
+ComfyUI 用 `transformers.Qwen2Tokenizer`（慢速 Python 版），不是 `Qwen2TokenizerFast`。差别实测到：
+
+- `prepare_for_tokenization` 做 `unicodedata.normalize("NFC", …)` → Python 3.10 = **Unicode 13.0 表**
+  （speech.cpp 的 `UnicodeVersion::V13`），不是 tokenizers 库的 V9 表。
+- added tokens（26 个，151643-151668）先按**最长字面量**切分，全部 `lstrip/rstrip/single_word=false`，
+  所以不需要空白吞并逻辑；`<think>`/`</think>` 也是 added token，会被整词命中。
+- `vocab.json` 只有 151643 条、**不含特殊 token**；`tokenizer_config.json` 的 `unk_token` 是 `null`
+  → transformers 回落到类默认 `<|endoftext|>`，而它不在 encoder 里 → unk 路径实际不可达
+  （256 个字节级符号全在 vocab 里），C++ 侧遇到不可表示的 piece 直接 throw。
+- **`escape_important`/`unescape_important` 不是恒等变换**（sd1_clip.py:368-376）：
+  `\)` → NUL+0x01 → **`)`**（反斜杠被吃掉）。所以 prompt 里的 `\(` / `\)` 进 tokenizer 前少一个
+  反斜杠，跳过这步 id 就不一样（fixture `backslash_paren` 抓到过）。
+
+## 测试
+
+**doctest 必须在 torch 之后 include。** c10 的 `logging_is_not_google_glog.h:109` 把 `CHECK(cond)`
+定义成会 abort 的 `FATAL_IF`，会覆盖 doctest 的 `CHECK` —— 失败时只打一行 glog 格式然后 SIGABRT，
+断言差异全丢。约定：测试文件先 include `test_util.h`（它 include torch 后 `#undef CHECK`），
+最后才 `#include <doctest/doctest.h>`。
+
+doctest 也无法 stringify `at::ScalarType`（enum 的 `operator<<` 让 binary stringify 歧义 →
+编译错误），dtype 比较走 `drawtest::dtype_str()`。
+
 ## 代码风格
 
 - **注释只写"为什么"，不写"是什么"**：函数名和代码已经说了是什么。注释应补充代码看不出的信息

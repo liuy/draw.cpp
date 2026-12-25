@@ -12,6 +12,11 @@
 #include <torch/torch.h>
 #include <nlohmann/json.hpp>
 
+// c10's logging headers define CHECK(cond) as an aborting FATAL_IF, which shadows doctest's
+// CHECK and turns a failed assertion into a SIGABRT with no diff. Include this header
+// before doctest so doctest's macro is the one that survives.
+#undef CHECK
+
 namespace drawtest {
 
 inline std::string fixture_dir() {
@@ -39,6 +44,10 @@ inline std::vector<int64_t> json_ints(const nlohmann::json &j) {
   for (const auto &v : j) out.push_back(v.get<int64_t>());
   return out;
 }
+
+// doctest cannot stringify at::ScalarType (the enum's operator<< makes its binary
+// stringify ambiguous), so dtype comparisons go through this.
+inline std::string dtype_str(at::ScalarType t) { return std::string(at::toString(t)); }
 
 // Relative error |a-b| / max(|b|, floor). The floor keeps a near-zero reference
 // element from inflating the ratio when both sides agree to ~1e-8.

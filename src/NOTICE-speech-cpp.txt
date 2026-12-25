@@ -1,0 +1,9 @@
+MIT License
+
+Copyright (c) 2026 Sakasegawa
+
+src/unicode.{h,cpp}, src/unicode-data.inc, src/unicode-ranges.inc, src/utf8.{h,cpp} and
+src/tokenizer.{h,cpp} are derived from speech.cpp (https://github.com/Sakasegawa/speech.cpp),
+Copyright (c) 2026 Sakasegawa, MIT licensed. The Qwen2 byte-level BPE, its pre-tokenizer,
+the NFC tables and the added-token matcher are ports; the data source is changed from
+speech.cpp's model-file keys to vocab.json / merges.txt / tokenizer_config.json.
