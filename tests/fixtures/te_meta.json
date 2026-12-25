@@ -1,0 +1,24 @@
+{
+ "context_pos_shape": [
+  1,
+  52,
+  4096
+ ],
+ "context_neg_shape": [
+  1,
+  26,
+  4096
+ ],
+ "prelayer_pos_shape": [
+  1,
+  3,
+  66,
+  4096
+ ],
+ "blocks": [
+  0,
+  18,
+  35
+ ],
+ "dtype": "torch.float32"
+}

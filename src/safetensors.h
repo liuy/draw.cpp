@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <optional>
 #include <string>
@@ -58,5 +59,8 @@ class SafeFile {
   std::vector<SafeTensor> tensors_;
   std::unordered_map<std::string, size_t> index_;
 };
+
+/** The write side of the format, for `draw dump`'s alignment artifacts. */
+void save_safetensors(const std::string &path, const std::map<std::string, at::Tensor> &tensors);
 
 }  // namespace draw

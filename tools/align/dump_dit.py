@@ -29,6 +29,14 @@ SIGMA = 1.0
 
 
 def main():
+    import argparse
+
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--side", type=int, default=None, help="latent side; default DRAW_DIT_SIDE or 64")
+    ap.add_argument("--out", default=OUT)
+    ap.add_argument("--meta", default=META)
+    args = ap.parse_args()
+
     import comfy.ldm.qwen_image21.model as qm
     import comfy.model_management
     import comfy.sd
@@ -111,7 +119,7 @@ def main():
         lambda m, i, o: captured.__setitem__("norm_out_out", o.detach().clone().cpu()))
 
     # DRAW_DIT_SIDE lets an API check run in seconds instead of minutes.
-    side = int(os.environ.get("DRAW_DIT_SIDE", "64"))
+    side = args.side or int(os.environ.get("DRAW_DIT_SIDE", "64"))
     torch.manual_seed(99)
     x = torch.randn([1, 64, side, side], device=device, dtype=torch.float32).to(dtype)
     t = torch.tensor([SIGMA], device=device, dtype=torch.float32).to(dtype)
@@ -146,10 +154,10 @@ def main():
         tensors["mask0"] = tensors["mask0"].to(torch.uint8)
 
     os.makedirs(OUTDIR, exist_ok=True)
-    save_file(tensors, OUT, metadata={"format": "pt"})
-    with open(META, "w") as f:
+    save_file(tensors, args.out, metadata={"format": "pt"})
+    with open(args.meta, "w") as f:
         json.dump(meta, f, indent=1)
-    print(f"wrote {OUT}")
+    print(f"wrote {args.out}")
     print(json.dumps(meta, indent=1))
     return 0
 

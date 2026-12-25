@@ -59,13 +59,12 @@ foreach(test_src ${DRAW_TEST_SRC})
     ENVIRONMENT "DRAW_FIXTURE_DIR=${CMAKE_SOURCE_DIR}/tests/fixtures")
 endforeach()
 
-# e2e tests spawn the real pipeline / server and are opt-in (make check-e2e).
-if(DEFINED ENV{DRAW_E2E})
-  foreach(t test_pipeline test_serve)
-    if(TARGET ${t})
-      set_tests_properties(${t} PROPERTIES LABELS e2e TIMEOUT 3600)
-    endif()
-  endforeach()
-endif()
+# e2e tests gate themselves on DRAW_E2E at runtime (cheap skip in the plain suite);
+# the label exists so `ctest -L e2e` (make check-e2e) can run them standalone.
+foreach(t test_pipeline test_serve)
+  if(TARGET ${t})
+    set_tests_properties(${t} PROPERTIES LABELS e2e TIMEOUT 3600)
+  endif()
+endforeach()
 
 install(TARGETS draw ${_draw_server_target} RUNTIME DESTINATION bin)

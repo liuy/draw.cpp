@@ -3,8 +3,13 @@
 #include "dit.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
+#include <cstdlib>
+#include <cstdio>
 #include <stdexcept>
+
+#include <ATen/cuda/CUDAContext.h>
 
 #include <nlohmann/json.hpp>
 
@@ -12,6 +17,11 @@
 
 namespace draw {
 namespace {
+
+double ms_since_(std::chrono::steady_clock::time_point t) {
+  return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t).count();
+}
+
 
 // The checkpoint's comfy_quant blob is JSON; only int8_tensorwise + convrot is implemented,
 // which is what every layer of this model uses.
@@ -251,19 +261,35 @@ at::Tensor DiT::forward(const at::Tensor &x, const at::Tensor &t, const at::Tens
   const std::pair<at::Tensor, at::Tensor> gate2 = split_rows(mods[3].tanh());
   const at::Tensor zero = at::zeros_like(mods[0].slice(0, 0, 1).unsqueeze(1));
 
+  static const bool prof = std::getenv("DRAW_PROFILE") != nullptr;
+  const auto sync = [prof] { if (prof) at::cuda::device_synchronize(); };
+  const auto tick = [] { return std::chrono::steady_clock::now(); };
+  auto t0 = tick();
+  sync();
   at::Tensor hidden = seq.hidden;
+  sync();
+  const double bs_ms = ms_since_(t0);
+  auto tb = tick();
+  double attn_ms = 0, mlp_ms = 0;
   for (const Block &block : blocks_) {
+    sync();
+    auto ta = tick();
     hidden = gated_residual(
         hidden,
         attention(block, modulated_norm(hidden, scale1, prefix_len, zero), seq.pe, seq.segments),
         gate1, prefix_len);
+    sync();
+    attn_ms += ms_since_(ta);
+    auto tm = tick();
     at::Tensor normed = modulated_norm(hidden, scale2, prefix_len, zero);
     // SwiGLUFeedForward.forward (model.py:62-64): the SiLU gate is folded into the down
     // projection's input quantizer.
     hidden = gated_residual(hidden, block.out.forward(swiglu(block.gate_up.forward(normed))), gate2,
                             prefix_len);
+    sync();
+    mlp_ms += ms_since_(tm);
   }
-
+  auto t_tail = tick();
   // LastLayer.forward (model.py:157-161): scale only, and only for the target rows; the
   // shift is zeros_like(scale[:1]) there — [1, 1, D], same rank as x, never a 4-D broadcast.
   at::Tensor scale = at::linear(at::silu(temb.slice(0, 0, temb.size(0) - 1)), norm_out_w_)
@@ -271,6 +297,11 @@ at::Tensor DiT::forward(const at::Tensor &x, const at::Tensor &t, const at::Tens
   hidden = adaln(hidden.slice(1, prefix_len, hidden.size(1)), scale, at::zeros_like(scale),
                  config_.eps);
   hidden = at::linear(hidden, proj_out_w_);
+  sync();
+  if (prof) {
+    std::fprintf(stderr, "[dit] build_seq %.0f ms | 32 blocks: attn %.0f + mlp %.0f = %.0f ms | tail %.0f ms\n",
+                 bs_ms, attn_ms, mlp_ms, attn_ms + mlp_ms, ms_since_(t_tail));
+  }
   return hidden.transpose(1, 2).reshape({B, config_.out_ch, H, W});
 }
 

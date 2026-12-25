@@ -1,0 +1,79 @@
+// The e2e acceptance test (plan Test Design #11): the full pipeline at the acceptance
+// parameters vs ComfyUI's own output. Runs only under DRAW_E2E=1 (`make check-e2e`);
+// the plain suite would pay ~2 minutes per `ctest` for nothing.
+#include <cstdlib>
+#include <cstdio>
+#include <fstream>
+
+#include <nlohmann/json.hpp>
+#define STB_IMAGE_WRITE_IMPLEMENTATION
+#include <stb_image_write.h>
+
+#include "pipeline.h"
+#include "safetensors.h"
+#include "version.h"
+
+namespace {
+
+const char *kBaseline = "tests/fixtures/large/baseline.png";
+const char *kOut = "tests/fixtures/large/draw_baseline.png";
+
+nlohmann::json workflow_prompts() {
+  std::ifstream f("tests/fixtures/workflow_txt2img.json");
+  if (!f) throw std::runtime_error("run from the repo root (workflow fixture missing)");
+  nlohmann::json wf = nlohmann::json::parse(f);
+  for (const auto &[id, node] : wf.items()) {
+    if (node["class_type"] == "TextEncodeQwenImage21") {
+      return {{"prompt", node["inputs"]["prompt"]}, {"negative", node["inputs"]["negative_prompt"]}};
+    }
+  }
+  throw std::runtime_error("no TextEncodeQwenImage21 node");
+}
+
+}  // namespace
+
+int main() {
+  if (std::getenv("DRAW_E2E") == nullptr) {
+    std::printf("DRAW_E2E unset; skipping the e2e run\n");
+    return 0;
+  }
+  try {
+    const nlohmann::json prompts = workflow_prompts();
+    draw::SampleParams p;
+    p.prompt = prompts["prompt"];
+    p.negative = prompts["negative"];
+    p.width = 1024;
+    p.height = 1024;
+    p.steps = 25;
+    p.cfg = 2.5;
+    p.seed = 42;
+    const char *models = std::getenv("DRAW_MODELS_DIR");
+    const std::string dir = models && *models ? models : "/home/yliu/apps/ComfyUI";
+    draw::Pipeline pipeline(dir, dir + "/comfy/text_encoders/qwen25_tokenizer", at::kCUDA);
+    const draw::GenResult r = pipeline.generate(p);
+
+    if (!stbi_write_png(kOut, p.width, p.height, 3, r.png.data(), p.width * 3)) {
+      std::fprintf(stderr, "cannot write %s\n", kOut);
+      return 1;
+    }
+    std::printf("te %.0f ms   sample %.0f ms (%.2f s/it)   vae %.0f ms   -> %s\n",
+                r.te_ms, r.sample_ms, r.sample_ms / 1000.0 / p.steps, r.vae_ms, kOut);
+
+    // SSIM >= 0.95 against ComfyUI's own txt2img output (same seed, same prompts),
+    // computed by tools/align/compare.py.
+    std::string py = "/home/yliu/apps/ComfyUI/venv214/bin/python";
+    if (const char *env = std::getenv("DRAW_PYTHON")) py = env;
+    const std::string cmd = std::string(py) + " tools/align/compare.py --ref " + kBaseline +
+                            " --got " + kOut + " --ssim 0.95";
+    std::printf("+ %s\n", cmd.c_str());
+    const int rc = std::system(cmd.c_str());
+    if (rc != 0) {
+      std::fprintf(stderr, "SSIM check failed\n");
+      return 1;
+    }
+    return 0;
+  } catch (const std::exception &e) {
+    std::fprintf(stderr, "error: %s\n", e.what());
+    return 1;
+  }
+}

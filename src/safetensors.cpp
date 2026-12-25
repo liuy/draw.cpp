@@ -6,6 +6,7 @@
 #include <unistd.h>
 
 #include <cstring>
+#include <fstream>
 #include <stdexcept>
 #include <unordered_set>
 
@@ -176,6 +177,54 @@ std::optional<std::string> SafeFile::comfy_quant(const std::string &layer) const
   if (t == nullptr) return std::nullopt;
   const char *base = static_cast<const char *>(mapping_->addr) + data_start_ + t->offset;
   return std::string(base, t->nbytes);
+}
+
+namespace {
+
+std::string dtype_name(at::ScalarType t) {
+  switch (t) {
+    case at::kFloat: return "F32";
+    case at::kBFloat16: return "BF16";
+    case at::kChar: return "I8";
+    case at::kByte: return "U8";
+    case at::kLong: return "I64";
+    case at::kInt: return "I32";
+    case at::kShort: return "I16";
+    case at::kDouble: return "F64";
+    case at::kBool: return "BOOL";
+    default: throw std::runtime_error(std::string("no safetensors dtype name for ") + at::toString(t));
+  }
+}
+
+}  // namespace
+
+void save_safetensors(const std::string &path, const std::map<std::string, at::Tensor> &tensors) {
+  // The spec walks tensors in sorted-key order with contiguous data_offsets.
+  std::vector<std::pair<std::string, at::Tensor>> items(tensors.begin(), tensors.end());
+  for (auto &[key, tensor] : items) tensor = tensor.contiguous();
+  nlohmann::json header = nlohmann::json::object();
+  header["__metadata__"] = {{"format", "pt"}};
+  size_t offset = 0;
+  for (const auto &[key, tensor] : items) {
+    const size_t bytes = static_cast<size_t>(tensor.numel()) * tensor.element_size();
+    header[key] = {{"dtype", dtype_name(tensor.scalar_type())},
+                   {"shape", tensor.sizes().vec()},
+                   {"data_offsets", {offset, offset + bytes}}};
+    offset += bytes;
+  }
+  // The header length field is uint64 and the spec pads to 8-byte alignment with spaces.
+  std::string json = header.dump();
+  json.resize(json.size() + (8 - json.size() % 8), ' ');
+  std::ofstream out(path, std::ios::binary);
+  if (!out) throw std::runtime_error("cannot write " + path);
+  const uint64_t len = json.size();
+  out.write(reinterpret_cast<const char *>(&len), sizeof(len));
+  out.write(json.data(), static_cast<std::streamsize>(json.size()));
+  for (const auto &[key, tensor] : items) {
+    out.write(static_cast<const char *>(tensor.const_data_ptr()),
+              static_cast<std::streamsize>(tensor.numel() * tensor.element_size()));
+  }
+  if (!out) throw std::runtime_error("short write on " + path);
 }
 
 }  // namespace draw
