@@ -434,7 +434,7 @@ at::Tensor QuantLinear::forward(const at::Tensor &x) const {
 }
 
 at::Tensor QuantLinear::forward_swiglu(const at::Tensor &x) const {
-  if (!x.is_cuda()) return forward(swiglu(x));
+  if (!x.is_cuda() || x.scalar_type() != at::kBFloat16) return forward(swiglu(x));
 
   // SwiGLUFeedForward.forward (model.py:62-64): the activation rides in one kernel, then
   // the ordinary rotate -> quantize -> GEMM -> rescale. The rotation stays an ATen bmm:

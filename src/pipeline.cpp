@@ -58,7 +58,8 @@ std::vector<uint8_t> encode_png(const at::Tensor &img01) {
 
 std::string weights_root(const std::string &models_dir) {
   struct stat st = {};
-  if (::stat((models_dir + "/diffusion_models").c_str(), &st) == 0) return models_dir;
+  if (::stat((models_dir + "/diffusion_models").c_str(), &st) == 0 && S_ISDIR(st.st_mode))
+    return models_dir;
   return models_dir + "/models";
 }
 

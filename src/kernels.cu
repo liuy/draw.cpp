@@ -8,6 +8,8 @@
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
+#include <c10/cuda/CUDAException.h>
+
 #include <algorithm>
 #include <cfloat>
 #include <cstdint>
@@ -71,6 +73,7 @@ extern "C" void draw_quant_rowwise(const void *x_bf16, void *q_int8, void *scale
                                    int64_t rows, int64_t k, cudaStream_t stream) {
   quant_rowwise_kernel<<<static_cast<unsigned int>(rows), kThreads, 0, stream>>>(
       static_cast<const __nv_bfloat16 *>(x_bf16), static_cast<int8_t *>(q_int8), static_cast<float *>(scale_f32), k);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
 extern "C" void draw_rescale_int32(const void *acc_i32, const void *sx, const void *ws,
@@ -81,6 +84,7 @@ extern "C" void draw_rescale_int32(const void *acc_i32, const void *sx, const vo
       static_cast<const int32_t *>(acc_i32), static_cast<const float *>(sx),
       static_cast<const float *>(ws), static_cast<__nv_bfloat16 *>(out_bf16),
       total, n);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
 /** out = bf16( bf16(silu_f32(gate)) * up ): ATen's silu kernel and its in-place mul as
@@ -150,6 +154,7 @@ extern "C" void draw_swiglu_act(const void *x_bf16, void *out_bf16, int64_t tota
   swiglu_act_kernel<<<static_cast<unsigned int>(blocks), kThreads, 0, stream>>>(
       static_cast<const __nv_bfloat16 *>(x_bf16), static_cast<__nv_bfloat16 *>(out_bf16),
       total, k);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
 extern "C" void draw_rope_pairs(const void *q_norm, const void *k_norm, const void *pe_f32,
@@ -163,6 +168,7 @@ extern "C" void draw_rope_pairs(const void *q_norm, const void *k_norm, const vo
       static_cast<const float *>(pe_f32), static_cast<__nv_bfloat16 *>(q_out),
       static_cast<__nv_bfloat16 *>(k_out), total_pairs, pairs_per_head, row_stride,
       head_stride);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
 extern "C" void draw_affine_add(const void *x_bf16, const void *s_bf16, const void *sh_bf16,
@@ -172,4 +178,5 @@ extern "C" void draw_affine_add(const void *x_bf16, const void *s_bf16, const vo
       static_cast<const __nv_bfloat16 *>(x_bf16), static_cast<const __nv_bfloat16 *>(s_bf16),
       static_cast<const __nv_bfloat16 *>(sh_bf16), static_cast<__nv_bfloat16 *>(out_bf16),
       total, d);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
 }

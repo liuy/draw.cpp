@@ -102,6 +102,7 @@ std::pair<at::Tensor, at::Tensor> rms_rope(const at::Tensor &q, const at::Tensor
   // chain of apply_rope1. The rms_norm stays in ATen because its block-reduction order is
   // part of the value.
   if (q_norm.is_cuda() && q_norm.is_contiguous() && k_norm.is_contiguous() && pe.is_contiguous() &&
+      q_norm.scalar_type() == at::kBFloat16 && k_norm.scalar_type() == at::kBFloat16 &&
       pe.scalar_type() == at::kFloat && pe.dim() == 6 && pe.size(0) == 1 && pe.size(2) == 1 &&
       pe.size(4) == 2 && pe.size(5) == 2 && pe.size(1) == q_norm.size(1) &&
       pe.size(3) == q_norm.size(3) / 2 && q_norm.size(0) == 1 && k_norm.size(0) == 1 &&
@@ -124,7 +125,9 @@ at::Tensor adaln(const at::Tensor &x, const at::Tensor &scale, const at::Tensor 
   at::Tensor s2 = 1 + scale;
   // The mul and the add are two separately rounded ATen ops; one kernel keeps that exact
   // value sequence without the two intermediate full-tensor writes.
-  if (ln.is_cuda() && ln.is_contiguous() && s2.is_contiguous() && shift.is_contiguous()) {
+  if (ln.is_cuda() && ln.is_contiguous() && s2.is_contiguous() && shift.is_contiguous() &&
+      ln.scalar_type() == at::kBFloat16 && s2.scalar_type() == at::kBFloat16 &&
+      shift.scalar_type() == at::kBFloat16) {
     const int64_t d = ln.size(-1);
     at::Tensor out = at::empty_like(ln);
     draw_affine_add(ln.const_data_ptr(), s2.const_data_ptr(), shift.const_data_ptr(),
