@@ -1,0 +1,277 @@
+// Ported from ComfyUI comfy/ldm/qwen_image21/model.py (GPL-3.0). Line references in the
+// body point at that file.
+#include "dit.h"
+
+#include <algorithm>
+#include <cmath>
+#include <stdexcept>
+
+#include <nlohmann/json.hpp>
+
+#include "ops.h"
+
+namespace draw {
+namespace {
+
+// The checkpoint's comfy_quant blob is JSON; only int8_tensorwise + convrot is implemented,
+// which is what every layer of this model uses.
+int convrot_group(const SafeFile &file, const std::string &layer) {
+  const std::optional<std::string> blob = file.comfy_quant(layer);
+  if (!blob) throw std::runtime_error(layer + ": expected an int8 convrot layer, found none");
+  const nlohmann::json conf = nlohmann::json::parse(*blob);
+  if (conf.value("format", "") != "int8_tensorwise") {
+    throw std::runtime_error(layer + ": unsupported quant format " + conf.value("format", "?"));
+  }
+  if (!conf.value("convrot", false)) {
+    throw std::runtime_error(layer + ": int8 weights without convrot are not supported");
+  }
+  return conf.value("convrot_groupsize", 256);
+}
+
+at::Tensor load_bf16(const SafeFile &file, const std::string &key) {
+  if (!file.has(key)) throw std::runtime_error(file.path() + ": missing weight " + key);
+  return file.load(key).to(at::kBFloat16).contiguous();
+}
+
+QuantLinear load_quant(const SafeFile &file, const std::string &layer, at::Device device,
+                       QuantMode mode) {
+  const int group = convrot_group(file, layer);
+  at::Tensor w = file.load(layer + ".weight");  // [N, K] int8, still the mmap view
+  at::Tensor s = file.load(layer + ".weight_scale").to(at::kFloat);
+  QuantLinear out;
+  out.group = group;
+  out.mode = mode;
+  if (mode == QuantMode::INT8_MM) {
+    // Transposed once here rather than on every forward (quantization.py:1052 does it per
+    // call); see CLAUDE.md "WT 预转置".
+    out.wT = w.t().contiguous().to(device);
+    out.w_scale = s.to(device);
+  } else {
+    out.w_deq = dequant_convrot_weight(w, s, group, at::kBFloat16).to(device);
+  }
+  return out;
+}
+
+}  // namespace
+
+at::Tensor text_ids(int64_t pos, int64_t n, at::Device device) {
+  return at::arange(pos, pos + n, at::TensorOptions().dtype(at::kFloat).device(device))
+      .unsqueeze(1)
+      .expand({n, 3});
+}
+
+at::Tensor image_ids(int64_t pos, int64_t h, int64_t w, int64_t target_h, int64_t target_w,
+                     at::Device device) {
+  const at::TensorOptions f32 = at::TensorOptions().dtype(at::kFloat).device(device);
+  // model.py:284-285, copied verbatim. The parity term centres a reference grid whose side
+  // has the other parity on the target, at half a token.
+  at::Tensor hh = at::arange(h, f32) - static_cast<double>(h - h / 2) +
+                  0.5 * static_cast<double>((h % 2) - (target_h % 2));
+  at::Tensor ww = at::arange(w, f32) - static_cast<double>(w - w / 2) +
+                  0.5 * static_cast<double>((w % 2) - (target_w % 2));
+  return at::stack({at::full({h, w}, static_cast<double>(pos), f32), hh.unsqueeze(1).expand({h, w}),
+                    ww.unsqueeze(0).expand({h, w})},
+                   -1)
+      .flatten(0, 1);
+}
+
+
+DiT::DiT(const DiTConfig &config, at::Device device, const SafeFile &weights)
+    : config_(config), device_(device) {
+  img_in_w_ = load_bf16(weights, "img_in.weight").to(device);
+  txt_norm_w_ = load_bf16(weights, "txt_in.text_norm.weight").to(device);
+  txt_in_w_ = load_bf16(weights, "txt_in.in_layer.weight").to(device);
+  txt_out_w_ = load_bf16(weights, "txt_in.out_layer.weight").to(device);
+  time_lin1_w_ = load_bf16(weights, "time_text_embed.timestep_embedder.linear_1.weight").to(device);
+  time_lin2_w_ = load_bf16(weights, "time_text_embed.timestep_embedder.linear_2.weight").to(device);
+  modulation_w_ = load_bf16(weights, "modulation.1.weight").to(device);
+  norm_out_w_ = load_bf16(weights, "norm_out.linear.weight").to(device);
+  proj_out_w_ = load_bf16(weights, "proj_out.weight").to(device);
+
+  blocks_.reserve(config.layers);
+  for (int i = 0; i < config.layers; i++) {
+    const std::string p = "transformer_blocks." + std::to_string(i) + ".";
+    Block b;
+    b.to_q = load_quant(weights, p + "attn.to_q", device, config.mode);
+    b.to_k = load_quant(weights, p + "attn.to_k", device, config.mode);
+    b.to_v = load_quant(weights, p + "attn.to_v", device, config.mode);
+    b.to_out = load_quant(weights, p + "attn.to_out.0", device, config.mode);
+    b.gate_up = load_quant(weights, p + "img_mlp.gate_up", device, config.mode);
+    b.out = load_quant(weights, p + "img_mlp.out", device, config.mode);
+    b.norm_q = load_bf16(weights, p + "attn.norm_q.weight").to(device);
+    b.norm_k = load_bf16(weights, p + "attn.norm_k.weight").to(device);
+    blocks_.push_back(std::move(b));
+  }
+}
+
+at::Tensor segment_mask(int64_t start, int64_t end, at::Device device) {
+  return at::ones({end - start, end}, at::TensorOptions().dtype(at::kBool).device(device)).tril(start);
+}
+
+DiT::Sequence DiT::build_sequence(const at::Tensor &x, const at::Tensor &context,
+                                  const std::vector<at::Tensor> &ref_latents,
+                                  const std::vector<int> &image_slots) const {
+  const at::ScalarType dtype = x.scalar_type();
+  const at::Tensor txt = [&] {
+    // TextProjection.forward (model.py:37-38).
+    at::Tensor c = context.to(x.options());
+    at::Tensor normed = zero_centered_rms(c, txt_norm_w_, config_.eps);
+    return at::linear(at::gelu(at::linear(normed, txt_in_w_), "tanh"), txt_out_w_);
+  }();
+
+  // model.py:268-269: slots past the end of the text fall off the end of the sequence.
+  std::vector<int64_t> slots;
+  for (size_t i = 0; i < ref_latents.size(); i++) {
+    slots.push_back(i < image_slots.size() ? image_slots[i] : static_cast<int64_t>(txt.size(1)));
+  }
+  std::vector<int64_t> bounds;
+  bounds.push_back(0);
+  for (int64_t s : slots) bounds.push_back(s);
+  bounds.push_back(txt.size(1));
+
+  std::vector<at::Tensor> parts, ids;
+  std::vector<Segment> segments;
+  int64_t pos = 0, length = 0;
+
+  const auto f32 = at::TensorOptions().dtype(at::kFloat).device(x.device());
+  for (size_t i = 0; i < ref_latents.size() + 1; i++) {
+    const at::Tensor &img = i < ref_latents.size() ? ref_latents[i] : x;
+    const int64_t start = bounds[i], end = bounds[i + 1];
+    const int64_t n = end - start;
+    if (n > 0) {
+      parts.push_back(txt.slice(1, start, end));
+      // model.py:277: every axis carries the same running position for text rows.
+      ids.push_back(text_ids(pos, n, x.device()));
+      // model.py:278: causal within the segment, full over everything already in the sequence.
+      segments.push_back({length, length + n, segment_mask(length, length + n, x.device())});
+      pos += n;
+      length += n;
+    }
+    const int64_t h = img.size(-2), w = img.size(-1);
+    parts.push_back(at::linear(img.flatten(2).transpose(1, 2), img_in_w_));
+    ids.push_back(image_ids(pos, h, w, x.size(-2), x.size(-1), x.device()));
+    segments.push_back({length, length + h * w, at::Tensor()});
+    // model.py:288-289: the position advances by the longer side, the length by the area.
+    // Mixing the two shifts every later segment's rope ids.
+    pos += std::max(h, w);
+    length += h * w;
+  }
+
+  Sequence seq;
+  seq.hidden = at::cat(parts, 1);
+  seq.pe = embed_nd(at::cat(ids, 0).unsqueeze(0), {config_.axes_dim[0], config_.axes_dim[1],
+                                                  config_.axes_dim[2]},
+                    config_.rope_theta)
+               .transpose(1, 2)
+               .contiguous();
+  seq.segments = std::move(segments);
+  seq.prefix_len = seq.hidden.size(1) - x.size(-2) * x.size(-1);
+  return seq;
+}
+
+at::Tensor DiT::attention(const Block &block, const at::Tensor &x, const at::Tensor &pe,
+                          const std::vector<Segment> &segments) const {
+  const int64_t B = x.size(0), N = x.size(1);
+  const int heads = config_.heads, hd = config_.head_dim;
+
+  at::Tensor q = block.to_q.forward(x).reshape({B, N, heads, hd});
+  at::Tensor k = block.to_k.forward(x).reshape({B, N, heads, hd});
+  at::Tensor v = block.to_v.forward(x).reshape({B, N, heads, hd});
+
+  std::tie(q, k) = rms_rope(q, k, pe, block.norm_q, block.norm_k, config_.eps);
+
+  // block_causal_attention (model.py:170-172): one SDPA per segment, K/V cut at the
+  // segment's own end so no segment can see a later token.
+  std::vector<at::Tensor> outs;
+  outs.reserve(segments.size());
+  for (const Segment &seg : segments) {
+    at::Tensor qs = q.slice(1, seg.start, seg.end).permute({0, 2, 1, 3});
+    at::Tensor ks = k.slice(1, 0, seg.end).permute({0, 2, 1, 3});
+    at::Tensor vs = v.slice(1, 0, seg.end).permute({0, 2, 1, 3});
+    std::optional<at::Tensor> mask;
+    if (seg.mask.defined()) {
+      mask = seg.mask.reshape({1, 1, seg.mask.size(0), seg.mask.size(1)});
+    }
+    at::Tensor o = at::scaled_dot_product_attention(qs, ks, vs, mask, 0.0, false,
+                                                    std::nullopt, false);
+    outs.push_back(o.permute({0, 2, 1, 3}).reshape({B, seg.end - seg.start, heads * hd}));
+  }
+  at::Tensor merged = outs.size() == 1 ? outs[0] : at::cat(outs, 1);
+  return block.to_out.forward(merged);
+}
+
+at::Tensor DiT::modulated_norm(const at::Tensor &x, const std::pair<at::Tensor, at::Tensor> &scale,
+                               int64_t prefix_len, const at::Tensor &zero) const {
+  // _modulated_norm (model.py:113-122): one adaln over every row with the sampled-t scale,
+  // then the prefix rows redone with the t = 0 scale.
+  at::Tensor out = adaln(x, scale.second, zero, config_.eps);
+  if (prefix_len > 0) {
+    out.slice(1, 0, prefix_len) = adaln(x.slice(1, 0, prefix_len), scale.first, zero, config_.eps);
+  }
+  return out;
+}
+
+at::Tensor DiT::gated_residual(const at::Tensor &x, const at::Tensor &y,
+                               const std::pair<at::Tensor, at::Tensor> &gate, int64_t prefix_len) {
+  // _gated_residual (model.py:125-130).
+  at::Tensor out = at::addcmul(x, y, gate.second);
+  if (prefix_len > 0) {
+    out.slice(1, 0, prefix_len) =
+        at::addcmul(x.slice(1, 0, prefix_len), y.slice(1, 0, prefix_len), gate.first);
+  }
+  return out;
+}
+
+at::Tensor DiT::forward(const at::Tensor &x, const at::Tensor &t, const at::Tensor &context,
+                        const std::vector<at::Tensor> &ref_latents,
+                        const std::vector<int> &image_slots) const {
+  const int64_t B = x.size(0), H = x.size(-2), W = x.size(-1);
+  const at::ScalarType dtype = x.scalar_type();
+
+  Sequence seq = build_sequence(x, context, ref_latents, image_slots);
+  const int64_t prefix_len = seq.prefix_len;
+
+  // model.py:316: the pipeline rounds t*1000 into the compute dtype before dividing back.
+  at::Tensor tt = ((t.to(at::kFloat) * 1000.0).to(dtype) / 1000.0).to(dtype);
+  // model.py:317: a second row at t = 0 carries the modulation for the text and reference rows.
+  at::Tensor temb_in = timestep_embedding(at::cat({tt, at::zeros({1}, tt.options())}).to(at::kFloat),
+                                          256)
+                           .to(dtype);
+  at::Tensor temb = at::linear(at::silu(at::linear(temb_in, time_lin1_w_)), time_lin2_w_);
+
+  const auto mods = at::linear(at::silu(temb), modulation_w_).chunk(4, -1);
+  const auto split_rows = [](const at::Tensor &p) {
+    // model.py:108-110: the last row is the t = 0 modulation, the rest the sampled t.
+    return std::make_pair(p.slice(0, p.size(0) - 1, p.size(0)).unsqueeze(1),
+                          p.slice(0, 0, p.size(0) - 1).unsqueeze(1));
+  };
+  const std::pair<at::Tensor, at::Tensor> scale1 = split_rows(mods[0]);
+  const std::pair<at::Tensor, at::Tensor> gate1 = split_rows(mods[1].tanh());
+  const std::pair<at::Tensor, at::Tensor> scale2 = split_rows(mods[2]);
+  const std::pair<at::Tensor, at::Tensor> gate2 = split_rows(mods[3].tanh());
+  const at::Tensor zero = at::zeros_like(mods[0].slice(0, 0, 1).unsqueeze(1));
+
+  at::Tensor hidden = seq.hidden;
+  for (const Block &block : blocks_) {
+    hidden = gated_residual(
+        hidden,
+        attention(block, modulated_norm(hidden, scale1, prefix_len, zero), seq.pe, seq.segments),
+        gate1, prefix_len);
+    at::Tensor normed = modulated_norm(hidden, scale2, prefix_len, zero);
+    // SwiGLUFeedForward.forward (model.py:62-64): the SiLU gate is folded into the down
+    // projection's input quantizer.
+    hidden = gated_residual(hidden, block.out.forward(swiglu(block.gate_up.forward(normed))), gate2,
+                            prefix_len);
+  }
+
+  // LastLayer.forward (model.py:157-161): scale only, and only for the target rows; the
+  // shift is zeros_like(scale[:1]) there — [1, 1, D], same rank as x, never a 4-D broadcast.
+  at::Tensor scale = at::linear(at::silu(temb.slice(0, 0, temb.size(0) - 1)), norm_out_w_)
+                         .unsqueeze(1);
+  hidden = adaln(hidden.slice(1, prefix_len, hidden.size(1)), scale, at::zeros_like(scale),
+                 config_.eps);
+  hidden = at::linear(hidden, proj_out_w_);
+  return hidden.transpose(1, 2).reshape({B, config_.out_ch, H, W});
+}
+
+}  // namespace draw

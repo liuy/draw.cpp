@@ -1,0 +1,64 @@
+{
+ "sigma": 1.0,
+ "x_shape": [
+  1,
+  64,
+  8,
+  8
+ ],
+ "context_shape": [
+  1,
+  52,
+  4096
+ ],
+ "timesteps": [
+  1.0
+ ],
+ "out_shape": [
+  1,
+  64,
+  8,
+  8
+ ],
+ "pe_shape": [
+  1,
+  116,
+  1,
+  64,
+  2,
+  2
+ ],
+ "hidden_shape": [
+  1,
+  116,
+  4096
+ ],
+ "block0_in_shape": [
+  1,
+  116,
+  4096
+ ],
+ "block0_out_shape": [
+  1,
+  116,
+  4096
+ ],
+ "segments": [
+  [
+   0,
+   52,
+   false
+  ],
+  [
+   52,
+   116,
+   true
+  ]
+ ],
+ "mask0_shape": [
+  52,
+  52
+ ],
+ "n_blocks_seen": 32,
+ "device": "cuda:0"
+}

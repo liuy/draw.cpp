@@ -1,0 +1,114 @@
+// Ported from ComfyUI comfy/ldm/qwen_image21/model.py (GPL-3.0).
+#pragma once
+
+#include <array>
+#include <string>
+#include <vector>
+
+#include <torch/torch.h>
+
+#include "quant.h"
+#include "safetensors.h"
+
+namespace draw {
+
+struct DiTConfig {
+  int layers = 32;
+  int heads = 32;
+  int head_dim = 128;
+  int in_ch = 64;
+  int out_ch = 64;
+  int ctx_dim = 4096;
+  int mlp_ratio = 3;
+  // model.py:214 EmbedND(dim=attention_head_dim, theta=10000, axes_dim=[16,56,56]).
+  // The text encoder's rope theta is 5e6 and must not be mixed up with this one.
+  std::array<int, 3> axes_dim{16, 56, 56};
+  int rope_theta = 10000;
+  double eps = 1e-6;
+  QuantMode mode = QuantMode::INT8_MM;
+
+  int inner() const { return heads * head_dim; }
+};
+
+/**
+ * The rope position ids for one text run: all three axes carry the same running position
+ * (model.py:277). Split out so the cross-check against Draw Things' expected values runs
+ * through the same layout build_sequence uses.
+ */
+at::Tensor text_ids(int64_t pos, int64_t n, at::Device device);
+
+/**
+ * The rope position ids for one image block: (pos, row, column), with the row and column
+ * ids centred on the target image (model.py:284-286).
+ */
+at::Tensor image_ids(int64_t pos, int64_t h, int64_t w, int64_t target_h, int64_t target_w,
+                     at::Device device);
+
+struct Segment {
+  int64_t start = 0;
+  int64_t end = 0;
+  at::Tensor mask;  // bool [end-start, end]; undefined means fully visible
+};
+
+/**
+ * The causal mask for a text segment: True means "this query may attend this key". Keys run
+ * over the whole sequence built so far, so the diagonal offset is the segment's start
+ * (model.py:278).
+ */
+at::Tensor segment_mask(int64_t start, int64_t end, at::Device device);
+
+/**
+ * Qwen-Image-2.1's DiT.
+ *
+ * q/k/v stay in (B, N, heads, head_dim) throughout, like the reference: the rope table is
+ * laid out as (1, N, 1, head_dim/2, 2, 2) to broadcast against that layout, and only the
+ * SDPA call transposes to (B, heads, N, head_dim).
+ */
+class DiT {
+ public:
+  DiT(const DiTConfig &config, at::Device device, const SafeFile &weights);
+
+  struct Sequence {
+    at::Tensor hidden;
+    at::Tensor pe;
+    std::vector<Segment> segments;
+    int64_t prefix_len = 0;
+  };
+
+  /** Text first, then each reference image at its slot, then the target image. */
+  Sequence build_sequence(const at::Tensor &x, const at::Tensor &context,
+                          const std::vector<at::Tensor> &ref_latents,
+                          const std::vector<int> &image_slots) const;
+
+  /** x [B,in_ch,H,W] bf16, t [B] (the sigma itself), context [B,S,ctx_dim] fp32 or bf16. */
+  at::Tensor forward(const at::Tensor &x, const at::Tensor &t, const at::Tensor &context,
+                     const std::vector<at::Tensor> &ref_latents = {},
+                     const std::vector<int> &image_slots = {}) const;
+
+  const DiTConfig &config() const { return config_; }
+
+ private:
+  struct Block {
+    QuantLinear to_q, to_k, to_v, to_out, gate_up, out;
+    at::Tensor norm_q, norm_k;
+  };
+
+  at::Tensor attention(const Block &block, const at::Tensor &x, const at::Tensor &pe,
+                       const std::vector<Segment> &segments) const;
+  at::Tensor modulated_norm(const at::Tensor &x, const std::pair<at::Tensor, at::Tensor> &scale,
+                            int64_t prefix_len, const at::Tensor &zero) const;
+  static at::Tensor gated_residual(const at::Tensor &x, const at::Tensor &y,
+                                   const std::pair<at::Tensor, at::Tensor> &gate,
+                                   int64_t prefix_len);
+
+  DiTConfig config_;
+  at::Device device_;
+
+  at::Tensor img_in_w_;
+  at::Tensor txt_norm_w_, txt_in_w_, txt_out_w_;
+  at::Tensor time_lin1_w_, time_lin2_w_, modulation_w_;
+  at::Tensor norm_out_w_, proj_out_w_;
+  std::vector<Block> blocks_;
+};
+
+}  // namespace draw
