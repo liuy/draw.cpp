@@ -1,6 +1,7 @@
-// draw's CLI: gen / info / dump (and serve, once step 10 wires it). The real parameter
-// defaults live here per plan step 6: cfg 2.5 / seed 0 for the CLI, because the sampler's
-// own defaults are sentinels that must never be silently misused.
+// draw's CLI: gen / info / dump / serve. serve is the dev alias of draw-server (same
+// draw::serve loop, plan D6). The real parameter defaults live here per plan step 6:
+// cfg 2.5 / seed 0 for the CLI, because the sampler's own defaults are sentinels that
+// must never be silently misused. The grammar itself is in cli.cpp (testable).
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -17,23 +18,19 @@
 #include <ATen/cuda/CUDAContext.h>
 #include <torch/torch.h>
 
+#include "cli.h"
 #include "pipeline.h"
 #include "safetensors.h"
+#include "serve.h"
 #include "te.h"
 #include "text_encode.h"
 #include "version.h"
 
 namespace {
 
-const char *kDefaultModelsDir = "/home/yliu/apps/ComfyUI";
+using draw::GenArgs;
 
-// Same resolution as Pipeline: a dir that directly holds the three kinds, or a ComfyUI
-// tree with them under models/.
-std::string weights_root(const std::string &dir) {
-  struct stat st = {};
-  if (::stat((dir + "/diffusion_models").c_str(), &st) == 0 && S_ISDIR(st.st_mode)) return dir;
-  return dir + "/models";
-}
+const char *kDefaultModelsDir = "/home/yliu/apps/ComfyUI";
 
 std::string models_dir(const std::string &flag) {
   // Distribution layout first: a ./models directory ships the weights with the binaries.
@@ -75,50 +72,15 @@ void usage() {
       "  draw gen -p PROMPT [-n NEG] [-o out.png] [--width N] [--height N]\n"
       "             [--steps N] [--cfg F] [--seed N] [--models-dir DIR] [--device D]\n"
       "  draw info [--models-dir DIR]\n"
-      "  draw dump {tokens,te,dit,vae,sample} --out DIR [same gen options]\n"
-      "  draw serve [--host H --port N]\n",
+      "  draw dump {tokens,te,dit,vae,sample} --out-dir DIR [same gen options]\n"
+      "  draw serve [--host H --port N] [--models-dir DIR]\n",
       draw::kVersion);
-}
-
-struct GenArgs {
-  std::string prompt, negative;
-  int width = 1024, height = 1024, steps = 25;
-  double cfg = 2.5;
-  int64_t seed = 0;
-  std::string out = "draw.png", models, device = "cuda";
-  std::string out_dir;  // dump only
-  int side = 8;         // dit dump latent side
-};
-
-GenArgs parse_gen(int argc, char **argv) {
-  GenArgs a;
-  for (int i = 0; i < argc; i++) {
-    const std::string s = argv[i];
-    auto next = [&]() -> std::string {
-      if (i + 1 >= argc) throw std::runtime_error("missing value for " + s);
-      return argv[++i];
-    };
-    if (s == "-p" || s == "--prompt") a.prompt = next();
-    else if (s == "-n" || s == "--negative") a.negative = next();
-    else if (s == "-o" || s == "--out") a.out = next();
-    else if (s == "--out-dir") a.out_dir = next();
-    else if (s == "--width") a.width = std::stoi(next());
-    else if (s == "--height") a.height = std::stoi(next());
-    else if (s == "--steps") a.steps = std::stoi(next());
-    else if (s == "--cfg") a.cfg = std::stod(next());
-    else if (s == "--seed") a.seed = std::stoll(next());
-    else if (s == "--side") a.side = std::stoi(next());
-    else if (s == "--models-dir") a.models = next();
-    else if (s == "--device") a.device = next();
-    else throw std::runtime_error("unknown option " + s);
-  }
-  return a;
 }
 
 void cmd_info(const std::string &models) {
   std::printf("draw %s\n", draw::kVersion);
   std::printf("cuda available: %d\n", static_cast<int>(at::cuda::is_available()));
-  const std::string root = weights_root(models);
+  const std::string root = draw::weights_root(models);
   const char *files[] = {"diffusion_models/qwen_image_2.1_int8_convrot.safetensors",
                          "text_encoders/qwen3vl_8b_int8_convrot.safetensors",
                          "vae/qwen_image_2.1_vae_bf16.safetensors"};
@@ -174,7 +136,7 @@ void cmd_dump_tokens(GenArgs a, const nlohmann::json &prompts, const std::string
 
 void cmd_dump_te(GenArgs a, const nlohmann::json &prompts, const std::string &models) {
   const std::string m = models_dir(a.models);
-  draw::SafeFile wf(m + "/text_encoders/qwen3vl_8b_int8_convrot.safetensors");
+  draw::SafeFile wf(draw::weights_root(m) + "/text_encoders/qwen3vl_8b_int8_convrot.safetensors");
   draw::TEConfig cfg;
   draw::Qwen3VL8B te(cfg, at::kCUDA, wf);
   draw::Qwen2Tokenizer tok(tokenizer_dir(m));
@@ -191,8 +153,9 @@ void cmd_dump_te(GenArgs a, const nlohmann::json &prompts, const std::string &mo
 
 void cmd_dump_dit(GenArgs a, const nlohmann::json &prompts, const std::string &models) {
   const std::string m = models_dir(a.models);
-  draw::SafeFile tw(m + "/text_encoders/qwen3vl_8b_int8_convrot.safetensors");
-  draw::SafeFile dw(m + "/diffusion_models/qwen_image_2.1_int8_convrot.safetensors");
+  const std::string root = draw::weights_root(m);
+  draw::SafeFile tw(root + "/text_encoders/qwen3vl_8b_int8_convrot.safetensors");
+  draw::SafeFile dw(root + "/diffusion_models/qwen_image_2.1_int8_convrot.safetensors");
   draw::TEConfig tcfg;
   draw::Qwen3VL8B te(tcfg, at::kCUDA, tw);
   draw::Qwen2Tokenizer tok(tokenizer_dir(m));
@@ -222,7 +185,7 @@ void cmd_dump_dit(GenArgs a, const nlohmann::json &prompts, const std::string &m
 
 void cmd_dump_vae(GenArgs a, const std::string &models) {
   const std::string m = models_dir(a.models);
-  draw::SafeFile f(m + "/vae/qwen_image_2.1_vae_bf16.safetensors");
+  draw::SafeFile f(draw::weights_root(m) + "/vae/qwen_image_2.1_vae_bf16.safetensors");
   draw::VAEConfig cfg;
   draw::VAE vae(cfg, at::kCUDA, f);
   at::manual_seed(42);
@@ -255,11 +218,8 @@ void cmd_dump_sample(GenArgs a, const nlohmann::json &prompts, const std::string
   std::printf("wrote %s/sample.png, %s/sample.safetensors\n", a.out_dir.c_str(), a.out_dir.c_str());
 }
 
-void cmd_dump(int argc, char **argv) {
-  if (argc < 4 || std::string(argv[2]) != "dump") throw std::runtime_error("not a dump command");
-  const std::string what = argv[3];
-  GenArgs a = parse_gen(argc - 4, argv + 4);
-  if (a.out_dir.empty()) throw std::runtime_error("dump needs --out DIR");
+void cmd_dump(const std::string &what, const GenArgs &a) {
+  if (a.out_dir.empty()) throw std::runtime_error("dump needs --out-dir DIR");
   std::filesystem::create_directories(a.out_dir);
   const nlohmann::json prompts = workflow_prompts();
   const std::string m = models_dir(a.models);
@@ -271,6 +231,24 @@ void cmd_dump(int argc, char **argv) {
   else throw std::runtime_error("unknown dump target " + what);
 }
 
+void cmd_serve(int argc, char **argv) {
+  std::string host = "127.0.0.1", models_flag;
+  int port = 8190;
+  for (int i = 0; i < argc; i++) {
+    const std::string s = argv[i];
+    auto next = [&]() -> std::string {
+      if (i + 1 >= argc) throw std::runtime_error("missing value for " + s);
+      return argv[++i];
+    };
+    if (s == "--host") host = next();
+    else if (s == "--port") port = std::stoi(next());
+    else if (s == "--models-dir") models_flag = next();
+    else throw std::runtime_error("unknown option " + s);
+  }
+  const std::string m = models_dir(models_flag);
+  draw::serve(m, tokenizer_dir(m), host, port);
+}
+
 }  // namespace
 
 int main(int argc, char **argv) {
@@ -280,21 +258,25 @@ int main(int argc, char **argv) {
       return 1;
     }
     const std::string cmd = argv[1];
+    if (!draw::known_command(cmd)) {
+      usage();
+      return 1;
+    }
     if (cmd == "info") {
       cmd_info(models_dir(""));
       return 0;
     }
     if (cmd == "gen") {
-      cmd_gen(parse_gen(argc - 2, argv + 2));
+      cmd_gen(draw::parse_gen(argc - 2, argv + 2));
       return 0;
     }
     if (cmd == "dump") {
-      cmd_dump(argc, argv);
+      cmd_dump(draw::dump_target(argc, argv), draw::parse_gen(argc - 3, argv + 3, true));
       return 0;
     }
     if (cmd == "serve") {
-      std::fprintf(stderr, "serve: not built (step 10)\n");
-      return 1;
+      cmd_serve(argc - 2, argv + 2);
+      return 0;
     }
     usage();
     return 1;

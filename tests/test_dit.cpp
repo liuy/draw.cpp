@@ -1,5 +1,6 @@
 // Step 5 e2e-level check: one full 32-block DiT forward against ComfyUI's dumped tensors
-// (tools/align/dump_dit.py: 8x8 latent, sigma = 1.0, real TE context, CPU reference).
+// (tools/align/dump_dit.py: 8x8 latent, sigma = 1.0, real TE context, reference forward
+// on cuda:0 unless DRAW_ALIGN_DEVICE=cpu).
 // The 5e-2 rel-err budget is the int8/bf16 GEMM reduction-order allowance from the plan's
 // Test Design; a wrong rope sign, an unclipped K/V segment or a swapped modulation split
 // moves the output by orders of magnitude more, so this one comparison gates the whole DiT.

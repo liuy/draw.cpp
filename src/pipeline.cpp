@@ -56,14 +56,16 @@ std::vector<uint8_t> encode_png(const at::Tensor &img01) {
 
 }  // namespace
 
+std::string weights_root(const std::string &models_dir) {
+  struct stat st = {};
+  if (::stat((models_dir + "/diffusion_models").c_str(), &st) == 0) return models_dir;
+  return models_dir + "/models";
+}
+
 Pipeline::Pipeline(const std::string &models_dir, const std::string &tokenizer_dir,
                    at::Device device)
     : models_dir_(models_dir), device_(device), tok_(tokenizer_dir) {
-  // The weights root is either the directory that directly holds the three kinds or a
-  // ComfyUI tree that has them under models/.
-  struct stat st = {};
-  std::string root = models_dir_;
-  if (::stat((models_dir_ + "/diffusion_models").c_str(), &st) != 0) root = models_dir_ + "/models";
+  const std::string root = weights_root(models_dir_);
   te_file_ = std::make_unique<SafeFile>(root + "/text_encoders/qwen3vl_8b_int8_convrot.safetensors");
   dit_file_ = std::make_unique<SafeFile>(root + "/diffusion_models/qwen_image_2.1_int8_convrot.safetensors");
   vae_file_ = std::make_unique<SafeFile>(root + "/vae/qwen_image_2.1_vae_bf16.safetensors");

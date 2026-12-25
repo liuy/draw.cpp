@@ -1,0 +1,32 @@
+// The draw binary's argument grammar, split out of main.cpp so tests/test_cli.cpp can
+// pin it: round 1's review found the dump path parsing shifted argv by one slot and
+// had drifted from its own usage text, and nothing linked against main.cpp could catch it.
+#pragma once
+
+#include <string>
+
+namespace draw {
+
+struct GenArgs {
+  std::string prompt, negative;
+  int width = 1024, height = 1024, steps = 25;
+  double cfg = 2.5;
+  long long seed = 0;
+  std::string out = "draw.png", models, device = "cuda";
+  std::string out_dir;  // dump target directory
+  int side = 8;         // dit/vae dump latent side
+};
+
+/** Parses the option tail of `gen` (or of `dump`, with dump_mode). In dump mode -o/--out
+ *  names the output directory, same as --out-dir. Throws on unknown options and on
+ *  flags whose value is missing. */
+GenArgs parse_gen(int argc, char **argv, bool dump_mode = false);
+
+/** The dump target (argv[2]; the caller has already matched argv[1] == "dump"). */
+std::string dump_target(int argc, char **argv);
+
+/** True for every subcommand main() dispatches; serve is the dev alias of draw-server
+ *  (same draw::serve loop, plan D6). */
+bool known_command(const std::string &cmd);
+
+}  // namespace draw

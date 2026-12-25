@@ -1,7 +1,7 @@
 BUILD ?= build
 JOBS  ?= $(shell nproc)
 
-.PHONY: all configure build clean check check-e2e align fixtures dist mutate
+.PHONY: all configure build clean check check-e2e align fixtures mutate
 
 all: build
 
@@ -37,12 +37,14 @@ fixtures:
 	tools/align/dump_dit.py
 	tools/align/dump_sample.py
 
-# Layer-by-layer comparison of draw dump vs the python reference dumps.
+# The acceptance comparison: draw's e2e output (produced by make check-e2e) vs ComfyUI's
+# reference PNG. compare.py has no defaults by design (--ref/--got are required), so the
+# canonical pair is spelled out here.
 align: build
-	tools/align/compare.py
-
-dist: build
-	tools/make-dist.sh
+	@test -f tests/fixtures/large/draw_baseline.png || { \
+		echo "no tests/fixtures/large/draw_baseline.png - run make check-e2e first"; exit 1; }
+	tools/align/compare.py --ref tests/fixtures/large/baseline.png \
+		--got tests/fixtures/large/draw_baseline.png --ssim 0.95
 
 mutate:
 	@echo "diff-mode mutation test: see gbot CLAUDE.md; run after git add"

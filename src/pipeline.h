@@ -17,6 +17,11 @@
 
 namespace draw {
 
+/** Either a directory that directly holds diffusion_models/text_encoders/vae or a ComfyUI
+ *  tree that has them under models/. Every consumer of the weight files resolves through
+ *  this, so the dump subcommands get the same fallback the Pipeline has. */
+std::string weights_root(const std::string &models_dir);
+
 struct GenResult {
   std::vector<uint8_t> png;  // RGB, 8-bit, W*3 stride
   int64_t seed = 0;
