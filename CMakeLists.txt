@@ -1,0 +1,70 @@
+cmake_minimum_required(VERSION 3.24)
+project(draw LANGUAGES CXX)
+
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+
+if(NOT CMAKE_BUILD_TYPE)
+  set(CMAKE_BUILD_TYPE Release)
+endif()
+
+# libtorch ships prebuilt cubins for sm_50..sm_90; we compile no CUDA sources, so
+# TORCH_CUDA_ARCH_LIST must stay unset (setting it makes ATen's device build fail).
+find_package(Torch REQUIRED PATHS ${CMAKE_SOURCE_DIR}/third_party/libtorch NO_DEFAULT_PATH)
+
+file(GLOB DRAW_CORE_SRC CONFIGURE_DEPENDS ${CMAKE_SOURCE_DIR}/src/*.cpp)
+list(REMOVE_ITEM DRAW_CORE_SRC
+  ${CMAKE_SOURCE_DIR}/src/main.cpp
+  ${CMAKE_SOURCE_DIR}/src/server_main.cpp)
+
+add_library(draw_core STATIC ${DRAW_CORE_SRC})
+target_include_directories(draw_core PUBLIC
+  ${CMAKE_SOURCE_DIR}/src
+  ${CMAKE_SOURCE_DIR}/third_party/cpp-httplib
+  ${CMAKE_SOURCE_DIR}/third_party
+  ${CMAKE_SOURCE_DIR}/third_party/stb)
+target_link_libraries(draw_core PUBLIC ${TORCH_LIBRARIES})
+target_compile_options(draw_core PUBLIC -Wall -Wextra -Wno-unused-parameter)
+
+add_executable(draw src/main.cpp)
+target_link_libraries(draw PRIVATE draw_core)
+
+if(EXISTS ${CMAKE_SOURCE_DIR}/src/server_main.cpp)
+  add_executable(draw-server src/server_main.cpp src/serve.cpp)
+  target_link_libraries(draw-server PRIVATE draw_core)
+  set(_draw_server_target draw-server)
+else()
+  set(_draw_server_target "")
+endif()
+
+# Single-directory distribution: the binaries find libtorch's .so next to them or
+# in the vendored tree, without LD_LIBRARY_PATH in the user's shell.
+if(NOT WIN32)
+  set_target_properties(draw ${_draw_server_target} PROPERTIES
+    BUILD_RPATH "${TORCH_LIBRARY_DIR};$ORIGIN;$ORIGIN/lib"
+    INSTALL_RPATH "$ORIGIN;$ORIGIN/lib;$ORIGIN/../third_party/libtorch/lib")
+endif()
+
+enable_testing()
+file(GLOB DRAW_TEST_SRC CONFIGURE_DEPENDS ${CMAKE_SOURCE_DIR}/tests/test_*.cpp)
+foreach(test_src ${DRAW_TEST_SRC})
+  get_filename_component(test_name ${test_src} NAME_WE)
+  add_executable(${test_name} ${test_src})
+  target_link_libraries(${test_name} PRIVATE draw_core)
+  add_test(NAME ${test_name} COMMAND ${test_name})
+  set_tests_properties(${test_name} PROPERTIES
+    WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+    ENVIRONMENT "DRAW_FIXTURE_DIR=${CMAKE_SOURCE_DIR}/tests/fixtures")
+endforeach()
+
+# e2e tests spawn the real pipeline / server and are opt-in (make check-e2e).
+if(DEFINED ENV{DRAW_E2E})
+  foreach(t test_pipeline test_serve)
+    if(TARGET ${t})
+      set_tests_properties(${t} PROPERTIES LABELS e2e TIMEOUT 3600)
+    endif()
+  endforeach()
+endif()
+
+install(TARGETS draw ${_draw_server_target} RUNTIME DESTINATION bin)
