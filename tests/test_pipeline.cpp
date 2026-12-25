@@ -6,7 +6,6 @@
 #include <fstream>
 
 #include <nlohmann/json.hpp>
-#define STB_IMAGE_WRITE_IMPLEMENTATION
 #include <stb_image_write.h>
 
 #include "pipeline.h"
@@ -52,9 +51,18 @@ int main() {
     draw::Pipeline pipeline(dir, dir + "/comfy/text_encoders/qwen25_tokenizer", at::kCUDA);
     const draw::GenResult r = pipeline.generate(p);
 
-    if (!stbi_write_png(kOut, p.width, p.height, 3, r.png.data(), p.width * 3)) {
-      std::fprintf(stderr, "cannot write %s\n", kOut);
-      return 1;
+    {
+      std::ofstream f(kOut, std::ios::binary);
+      if (!f) {
+        std::fprintf(stderr, "cannot write %s\n", kOut);
+        return 1;
+      }
+      f.write(reinterpret_cast<const char *>(r.png.data()),
+              static_cast<std::streamsize>(r.png.size()));
+      if (!f) {
+        std::fprintf(stderr, "short write on %s\n", kOut);
+        return 1;
+      }
     }
     std::printf("te %.0f ms   sample %.0f ms (%.2f s/it)   vae %.0f ms   -> %s\n",
                 r.te_ms, r.sample_ms, r.sample_ms / 1000.0 / p.steps, r.vae_ms, kOut);

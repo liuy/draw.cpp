@@ -12,7 +12,6 @@
 #include <unistd.h>
 
 #include <nlohmann/json.hpp>
-#define STB_IMAGE_WRITE_IMPLEMENTATION
 #include <stb_image_write.h>
 
 #include <ATen/cuda/CUDAContext.h>
@@ -151,10 +150,12 @@ void cmd_gen(GenArgs a) {
   draw::Pipeline pipeline(models_dir(a.models), tokenizer_dir(models_dir(a.models)),
                           at::Device(a.device == "cpu" ? at::kCPU : at::kCUDA));
   const draw::GenResult r = pipeline.generate(p);
-  const char *path = a.out.c_str();
-  if (!stbi_write_png(path, a.width, a.height, 3, r.png.data(), static_cast<int>(a.width) * 3)) {
-    throw std::runtime_error(std::string("cannot write ") + a.out);
-  }
+  const std::string &path = a.out;
+  std::ofstream f(path, std::ios::binary);
+  if (!f) throw std::runtime_error("cannot write " + a.out);
+  f.write(reinterpret_cast<const char *>(r.png.data()),
+          static_cast<std::streamsize>(r.png.size()));
+  if (!f) throw std::runtime_error("short write on " + a.out);
   std::printf("seed %lld  te %.0f ms  sample %.0f ms (%.2f s/it)  vae %.0f ms  -> %s\n",
               static_cast<long long>(r.seed), r.te_ms, r.sample_ms,
               r.sample_ms / 1000.0 / std::max(1, a.steps), r.vae_ms, a.out.c_str());
@@ -244,10 +245,11 @@ void cmd_dump_sample(GenArgs a, const nlohmann::json &prompts, const std::string
   draw::Pipeline pipeline(models_dir(a.models), tokenizer_dir(models_dir(a.models)), at::kCUDA);
   const draw::GenResult r = pipeline.generate(p);
   const std::string png = a.out_dir + "/sample.png";
-  if (!stbi_write_png(png.c_str(), a.width, a.height, 3, r.png.data(),
-                      static_cast<int>(a.width) * 3)) {
-    throw std::runtime_error("cannot write " + png);
-  }
+  std::ofstream f(png, std::ios::binary);
+  if (!f) throw std::runtime_error("cannot write " + png);
+  f.write(reinterpret_cast<const char *>(r.png.data()),
+          static_cast<std::streamsize>(r.png.size()));
+  if (!f) throw std::runtime_error("short write on " + png);
   draw::save_safetensors(a.out_dir + "/sample.safetensors",
                          {{"latent_raw", r.latent_raw.cpu()}, {"latent", r.latent.cpu()}});
   std::printf("wrote %s/sample.png, %s/sample.safetensors\n", a.out_dir.c_str(), a.out_dir.c_str());

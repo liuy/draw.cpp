@@ -10,6 +10,8 @@
 #include <cmath>
 
 #include <c10/cuda/CUDACachingAllocator.h>
+
+#define STB_IMAGE_WRITE_IMPLEMENTATION
 #include <stb_image_write.h>
 
 namespace draw {
@@ -27,19 +29,29 @@ std::vector<uint8_t> encode_png(const at::Tensor &img01) {
   const int64_t h = img01.size(2), w = img01.size(3);
   const at::Tensor chw = img01.squeeze(0).contiguous();  // (4, H, W): channel PLANES
   const float *p = chw.const_data_ptr<float>();
-  std::vector<uint8_t> out(static_cast<size_t>(h * w) * 3);
+  std::vector<uint8_t> pixels(static_cast<size_t>(h * w) * 3);
   for (int64_t y = 0; y < h; y++) {
     for (int64_t x = 0; x < w; x++) {
       const size_t plane = static_cast<size_t>(y * w + x);
       const float a = p[3 * h * w + plane];
       for (int c = 0; c < 3; c++) {
         const float v = (p[c * h * w + plane] * a + 1.0f * (1.0f - a)) * 255.0f;
-        out[plane * 3 + c] =
+        pixels[plane * 3 + c] =
             static_cast<uint8_t>(std::lround(std::clamp(v, 0.0f, 255.0f)));
       }
     }
   }
-  return out;
+  std::vector<uint8_t> png;
+  const auto append = [](void *ctx, void *data, int size) {
+    auto *v = static_cast<std::vector<uint8_t> *>(ctx);
+    const auto *first = static_cast<const uint8_t *>(data);
+    v->insert(v->end(), first, first + size);
+  };
+  if (!stbi_write_png_to_func(append, &png, static_cast<int>(w), static_cast<int>(h), 3,
+                              pixels.data(), static_cast<int>(w) * 3)) {
+    throw std::runtime_error("PNG encoding failed");
+  }
+  return png;
 }
 
 }  // namespace
