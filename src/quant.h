@@ -1,0 +1,58 @@
+// Ported from comfy_kitchen (Apache-2.0) tensor/int8_utils.py and
+// backends/eager/quantization.py:719-1081. See the line references in the .cpp.
+#pragma once
+
+#include <memory>
+#include <optional>
+#include <utility>
+#include <vector>
+
+#include <torch/torch.h>
+
+namespace draw {
+
+enum class QuantMode { INT8_MM, DEQUANT };
+
+/**
+ * One int8_tensorwise + convrot linear layer.
+ *
+ * The checkpoint stores `weight` as [N, K] int8 with a per-output-channel `weight_scale`
+ * [N, 1]; the weight is already Hadamard-rotated offline, so the forward only has to rotate
+ * the activation into the same basis and the rotation cancels in the product.
+ */
+struct QuantLinear {
+  at::Tensor wT;       // [K, N] int8, transposed once at load time (see CLAUDE.md "WT 预转置")
+  at::Tensor w_scale;  // [N, 1] float32
+  at::Tensor w_deq;    // DEQUANT mode only: [N, K] in the compute dtype, un-rotated
+  int group = 256;
+  QuantMode mode = QuantMode::INT8_MM;
+
+  /** [..., K] -> [..., N], in x's dtype. */
+  at::Tensor forward(const at::Tensor &x) const;
+};
+
+/** The normalized regular Hadamard matrix [n, n], cached per (n, device). */
+at::Tensor hadamard(int n, at::Device device);
+at::Tensor hadamard(int n, at::Device device, at::ScalarType dtype);
+
+/** x [..., K] rotated in groups of h.size(0): view(-1, K/g, g) @ h, in x's dtype. */
+at::Tensor rotate_act(const at::Tensor &x, const at::Tensor &h);
+
+/** Per-row int8 quantization: (q int8 [M, K], scale float32 [M, 1]). */
+std::pair<at::Tensor, at::Tensor> quant_rowwise(const at::Tensor &x);
+
+/** a [M, K] @ bT [K, N] with the cuBLASLt padding rules applied; int32 [M, N]. */
+at::Tensor int8_mm(const at::Tensor &a, const at::Tensor &bT);
+
+/** q [N, K] int8 * scale [N, 1] then un-rotate: the TE / --no-int8 path. */
+at::Tensor dequant_convrot_weight(const at::Tensor &q, const at::Tensor &scale, int group,
+                                  at::ScalarType out);
+
+/** Gather rows of an int8 embedding table and un-rotate only those rows. */
+at::Tensor dequant_embedding(const at::Tensor &q, const at::Tensor &scale, const at::Tensor &ids,
+                             int group);
+
+/** silu(gate) * up over the two halves of the last dimension. */
+at::Tensor swiglu(const at::Tensor &x);
+
+}  // namespace draw

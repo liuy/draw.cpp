@@ -84,6 +84,11 @@ TE 相逐层流式（int8 权重 CPU→GPU→fp32 反量化→算→释放，峰
 - `at::gelu(x, "tanh")`（签名 `gelu(const Tensor&, c10::string_view approximate="none")`）。
 - **`at::l2_normalize` 不存在** → VAE `RMS_norm` 用 `div(x, clamp_min(norm(x,2,1,true), 1e-12)) * sqrt(dim) * gamma`。
 - SDPA GQA：`enable_gqa=true` 要求 **kv 头数整除 query 头数**（32 q / 8 kv），反过来直接 throw。
+- **`at::embedding` 的参数顺序与 Python 相反**：C++ 是 `embedding(weight, indices)`，
+  Python 是 `F.embedding(indices, weight)`。照抄 Python 的调用会得到
+  "Expected tensor for argument #1 'indices' ... but got CPUCharType"。
+- `c10::numeric_limits` 不在 libtorch 公开头里 → `torch.finfo(dtype).tiny` 手写：
+  bf16 与 fp32 同指数宽度（FLT_MIN），fp16 是 `0x1p-14`。
 
 ### C++ 标准：C++20（计划写的是 C++17）
 

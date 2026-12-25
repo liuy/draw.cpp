@@ -55,6 +55,10 @@ at::ScalarType dtype_of(const std::string &s) {
   if (s == "BF16") return at::kBFloat16;
   if (s == "I8") return at::kChar;
   if (s == "U8") return at::kByte;
+  // The alignment fixtures carry index tensors, so the integer dtypes they save in are part
+  // of what the reader has to understand.
+  if (s == "I64") return at::kLong;
+  if (s == "I32") return at::kInt;
   throw std::runtime_error("safetensors dtype " + s + " is not supported");
 }
 
@@ -64,6 +68,8 @@ size_t element_size(at::ScalarType t) {
     case at::kBFloat16: return 2;
     case at::kChar: return 1;
     case at::kByte: return 1;
+    case at::kLong: return 8;
+    case at::kInt: return 4;
     default: throw std::runtime_error("unsupported dtype");
   }
 }

@@ -1,0 +1,17 @@
+{
+ "group": 256,
+ "M": 100,
+ "K": 512,
+ "N": 256,
+ "hadamard_symmetric": true,
+ "hadamard_identity": true,
+ "q_min": -128,
+ "q_max": 127,
+ "scale_min": 0.01993110217154026,
+ "dequant_vs_orig_max_abs": 0.001615254208445549,
+ "cuda_cpu_max_abs": 0.0,
+ "pad_m": 128,
+ "pad_k": 512,
+ "pad_n": 256,
+ "chunk_rows": 100
+}
