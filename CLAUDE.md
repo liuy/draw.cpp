@@ -15,7 +15,6 @@ cmake --build build -j$(nproc)
 - `make check-e2e` — e2e（`DRAW_E2E=1`，`ctest -L e2e`）。
 - `make fixtures` — 从真实权重重新生成全部数值 fixture（`tools/align/dump_*.py`）。
 - `make align` — 逐层对拍 `draw dump` 与 python 参照。
-- `make dist` — 单目录分发 tar。
 
 **长命令纪律**：`make check` / 长跑测试输出一律 `> /tmp/x.log 2>&1` 再查文件，禁止接管道
 （`| head` 会让 make 死于 SIGPIPE，真实退出码丢失）。

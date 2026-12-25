@@ -43,7 +43,7 @@ fixtures:
 align: build
 	@test -f tests/fixtures/large/draw_baseline.png || { \
 		echo "no tests/fixtures/large/draw_baseline.png - run make check-e2e first"; exit 1; }
-	tools/align/compare.py --ref tests/fixtures/large/baseline.png \
+	~/apps/ComfyUI/venv214/bin/python tools/align/compare.py --ref tests/fixtures/large/baseline.png \
 		--got tests/fixtures/large/draw_baseline.png --ssim 0.95
 
 mutate:
