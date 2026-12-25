@@ -1,0 +1,16 @@
+{
+ "N": 16,
+ "heads": 4,
+ "head_dim": 128,
+ "d_model": 512,
+ "embed_nd_shape": [
+  1,
+  1,
+  16,
+  64,
+  2,
+  2
+ ],
+ "embed_nd_cpu_cuda_max_abs": 0.0,
+ "vae_scale": 8.0
+}
