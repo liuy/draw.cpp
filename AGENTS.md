@@ -337,3 +337,67 @@ torch.equal 恒 False，`.to(bf16)` 单向 cast 会制造假差异）。
   旧 C++ ~1.2 s）——分条没有构成回退；采样 1.78 s/it 未动（img2img 4.13 s/it）。
 - **耦合声明**：decode 逐位锚定 libtorch 2.14.0+cu126 + zlib 1.2.11 + 此 GPU 的
   cudnn kernel 选择；换卡/换版本需重跑 dump 重验。
+
+### 融合核微基准（第十二轮实验，2026-12-26）
+
+回答"rms_rope/adaln/swiglu 这类小融合核与 ComfyUI 的 native/triton 是否同级"——从推断变
+实测。工具（已入库，长输出重定向）：
+`tools/align/bench_kernels.py`（venv214 in-process，跑 eager/triton/native 三方，可
+`--ours-json` 合并 ours 行并打印每样本占比）+ `tools/bench_ops.cpp`（CMake target
+`bench_ops`，直调我们的核）。两边同款方法：CUDA event 每调用一对、逐次同步、warmup 10 ×
+50 取中位。形状取真实 fixture（dit_ref_step）：rms_rope q/k `(1,M,32,128)` bf16 + pe
+`(1,M,1,64,2,2)` fp32；adaln `(1,M,4096)` bf16；swiglu 链 `(M,24576)→(M,12288)`；
+M=4148（txt2img）/8250（img2img）。数值不比对，同一张量喂所有实现。
+
+**可达性**：全新进程里三个后端全部注册可用——native `_C.so` 在 cu126 **加载成功**
+（`_EXT_AVAILABLE=True`，`rms_rope`/`adaln`/`quantize_int8_rowwise_convrot64` 可经
+`registry.get_implementation(func, backend="cuda")` 直调）；triton 3.8.0 注册未禁。
+ComfyUI 的禁用只是运行时策略（quant_ops.py: cu126<cu130 禁 cuda；triton 靠
+`--enable-triton-backend` opt-in），bench 进程不 import comfy 就不受限。十轮笔记的
+"cuda 后端被 cu126 关闭"应精确为：关的是 registry 策略，扩展本体在 cu126 完全可跑。
+swiglu 在 comfy 不是独立 op：它折进 int8_linear 的 ConvRot 量化链
+（`input_act="swiglu"`），所以比的是**激活+Hadamard 旋转+逐行量化**这一段（GEMM 两侧
+同为 cuBLAS 系，二轮已比过）。
+
+中位数 µs（M=8250，M=4148 在括号）：
+
+| op | eager 现役(dispatch) | eager(direct) | triton | native | ours |
+|---|---|---|---|---|---|
+| rms_rope | 9924 (5050) | 9873 (4969) | 1478 (788) | **1178 (630)** | 2291 (1189) |
+| adaln 全行 | 1652 (874) | 1600 (823) | 635 (365) | **610 (350)** | 1072 (539) |
+| adaln prefix 行 | 824 (115) | 824 (115) | 366 (140) | **345 (118)** | 541 (**55**) |
+| swiglu 量化链 | 13945 (7034) | 同左 | 6742 (3405) | **1956 (1020)** | 5105 (2589) |
+
+每 25 步样本（50 forward × 32 blocks；rms_rope/swiglu 各 1600 次，adaln 全行 3250 +
+prefix 3200 次）：
+
+- **vs native：不同级**——我们每 op 慢 1.5-2.6×，三 op 合计差 **8.6% 的 DiT 采样时长**
+  （txt2img 3.81s/44.3s、img2img 8.94s/≥103s，两负载几乎同百分比，时间与 M 同比放大）。
+  分 op：swiglu 5.7%/4.9%、rms_rope 2.0%/1.7%、adaln 0.9%/2.1%。差距来源明确：native
+  每个都是**单核全融合**（rms_rope=norm+rope 一遍；adaln=LN+scale+shift 一遍；swiglu=
+  激活+旋转+量化一遍、旋转行驻 shared memory），我们每处多 1-3 遍全量访存（swiglu 链
+  ~1.4GB vs native ~0.5GB）。
+- **vs triton：实测同级**（net ±1% 内，方向随负载反转：txt2img triton 慢 0.85%，
+  img2img triton 快 0.64%）——互有胜负：我们的 swiglu 链比 triton 快 1.3×（triton 的
+  量化核单独跑、旋转仍走 ATen bmm），rms_rope/adaln 比 triton 慢 1.55-1.69×（triton
+  至少把 rope/norm 的元素级部分融了）。
+- **vs 现役 eager（今天真实服务路径）：实测我们快 1.5-4.3×/op**（rms_rope 4.3×、
+  swiglu 2.7×、adaln 1.5×），三 op 合计省样本的 32%/28%。comfy 现役路径这三个 op 的
+  花销 ≈ 我们整步 DiT 的一半。
+- 小形状我们反而赢：prefix=52 的 adaln 55µs vs native 118µs（launch-bound 段，核数少
+  占优）——tiny 形状不值得优化。
+
+**可行动项（位级锚不动的前提下，按可行性排序）**：
+1. **rms_rope 最可行**：把 rms_norm 内联进 draw_rope_pairs（直接读 q/k，核内复制 ATen
+   rms_norm 的块归约顺序）。归约宽仅 128（单 head 内），且十轮已证 comfy native 做到了
+   与 eager 逐位相等——可行性有先例。省 2 遍全量访存。bitwise 闸门现成（test_dit 的
+   rms_rope 算子级逐位钉死）。动手前须读 ATen RmsNormKernel 源码逐行复制（T-1..T-4）。
+2. **swiglu 差距最大但位级风险最高**：单核化必须复制 cuBLAS bf16 bmm 的 K=256 归约顺序
+   （test_quant 钉死），或放弃锚让旋转换序——放弃锚是用户决策，不单方面动。
+3. **adaln 缓**：LN 归约宽 4096，复制 ATen 行归约成本高，收益 ~1-2%。
+4. 兑现后的理论上限：追平 native = 每样本省 ~8.6% DiT 时长（txt2img ~1.5s/25 步，
+   1.76→~1.61 s/it）。
+
+**耦合声明**：数字锚定 4060 Ti + torch/libtorch 2.14.0+cu126 + 此 venv214；native 行是
+直调 `_C.so`（sm89 实跑），不代表 comfy 官方支持配置（他们要求 cu130）。换卡/换 torch
+版本需重跑两个 bench。

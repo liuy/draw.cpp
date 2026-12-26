@@ -60,6 +60,9 @@ target_compile_options(draw_core PUBLIC -Wall -Wextra -Wno-unused-parameter)
 
 add_executable(draw src/main.cpp)
 target_link_libraries(draw PRIVATE draw_core)
+# Op-level microbench for the fused kernels (round 12); not installed, dev tool.
+add_executable(bench_ops tools/bench_ops.cpp)
+target_link_libraries(bench_ops PRIVATE draw_core)
 
 # Single-directory distribution: the binaries find libtorch's .so next to them or
 # in the vendored tree, without LD_LIBRARY_PATH in the user's shell.

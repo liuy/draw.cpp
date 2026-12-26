@@ -1,0 +1,115 @@
+// Op-level microbench for our fused DiT kernels (kernels.cu + the ATen chains they
+// serve), CUDA-event timed with the same methodology as tools/align/bench_kernels.py
+// (warmup 10, 50 timed launches, per-call event pair, median) so the numbers are
+// directly comparable with the comfy_kitchen eager/triton/native rows.
+// Prints JSON rows {op, shape, impl: "ours", us} to stdout.
+// Build: cmake target bench_ops (see CMakeLists.txt).
+#include <algorithm>
+#include <cstdio>
+#include <functional>
+#include <vector>
+
+#include <ATen/cuda/CUDAContext.h>
+#include <torch/torch.h>
+
+#include "kernels.h"
+#include "ops.h"
+#include "quant.h"
+
+namespace {
+
+constexpr int kWarmup = 10;
+constexpr int kIters = 50;
+constexpr int64_t kHeads = 32, kHeadDim = 128, kDim = 4096, kMlpRaw = 24576;
+
+double bench_us(const std::function<void()> &fn) {
+  for (int i = 0; i < kWarmup; ++i) fn();
+  cudaDeviceSynchronize();
+  std::vector<float> times;
+  times.reserve(kIters);
+  for (int i = 0; i < kIters; ++i) {
+    cudaEvent_t start, end;
+    cudaEventCreate(&start);
+    cudaEventCreate(&end);
+    cudaEventRecord(start);
+    fn();
+    cudaEventRecord(end);
+    cudaEventSynchronize(end);
+    float ms = 0;
+    cudaEventElapsedTime(&ms, start, end);
+    times.push_back(ms * 1000.0f);
+    cudaEventDestroy(start);
+    cudaEventDestroy(end);
+  }
+  std::sort(times.begin(), times.end());
+  return times[times.size() / 2];
+}
+
+void report(const char *op, const char *shape, double us) {
+  std::printf("  {\"op\": \"%s\", \"shape\": \"%s\", \"impl\": \"ours\", \"us\": %.2f},\n", op,
+              shape, us);
+  std::fflush(stdout);
+}
+
+void bench_row(const char *op, const char *shape, const std::function<void()> &fn) {
+  report(op, shape, bench_us(fn));
+}
+
+void bench_m(int64_t m) {
+  const auto opts = torch::TensorOptions().dtype(torch::kBFloat16).device(torch::kCUDA, 0);
+  const char *shape = (m == 4148) ? "M=4148" : (m == 8250) ? "M=8250" : (m == 4154)
+                                                                      ? "prefix=4154"
+                                                                      : "prefix=52";
+  const double eps = 1e-6;
+
+  // rms_rope: draw::rms_rope = at::rms_norm x2 + draw_rope_pairs, the exact forward path.
+  at::Tensor q = at::randn({1, m, kHeads, kHeadDim}, opts);
+  at::Tensor k = at::randn_like(q);
+  at::Tensor pe = at::randn({1, m, 1, kHeadDim / 2, 2, 2},
+                            torch::TensorOptions().dtype(torch::kFloat).device(torch::kCUDA, 0));
+  at::Tensor qs = at::randn({kHeadDim}, opts);
+  bench_row("rms_rope", shape, [&] { draw::rms_rope(q, k, pe, qs, qs, eps); });
+
+  // adaln: draw::adaln = at::layer_norm + draw_affine_add.
+  at::Tensor x = at::randn({1, m, kDim}, opts);
+  at::Tensor scale = at::randn({1, 1, kDim}, opts);
+  at::Tensor shift = at::randn({1, 1, kDim}, opts);
+  bench_row("adaln", shape, [&] { draw::adaln(x, scale, shift, eps); });
+
+  // swiglu chain: QuantLinear::forward_swiglu minus the GEMM (the comfy side rows exclude
+  // it too) — draw_swiglu_act + Hadamard rotate + draw_quant_rowwise (quant.cpp:559-568),
+  // allocations inside the timed region exactly as the forward does them.
+  at::Tensor xu = at::randn({m, kMlpRaw}, opts);
+  at::Tensor h = draw::hadamard(256, x.device(), x.scalar_type());
+  bench_row("swiglu_q", shape, [&] {
+    at::Tensor act = at::empty({m, kMlpRaw / 2}, opts);
+    draw_swiglu_act(xu.const_data_ptr(), act.data_ptr(), m * (kMlpRaw / 2), kMlpRaw / 2,
+                    at::cuda::getCurrentCUDAStream());
+    at::Tensor rot = draw::rotate_act(act, h);
+    at::Tensor qi = at::empty({m, kMlpRaw / 2}, x.options().dtype(at::kChar));
+    at::Tensor xs = at::empty({m, 1}, x.options().dtype(at::kFloat));
+    draw_quant_rowwise(rot.const_data_ptr(), qi.data_ptr(), xs.data_ptr(), m, kMlpRaw / 2,
+                       at::cuda::getCurrentCUDAStream());
+  });
+}
+
+}  // namespace
+
+int main() {
+  // One JSON array; bench_kernels.py --ours-json consumes it (it drops the {} sentinel
+  // that absorbs the last row's trailing comma, keeping this writer dumb).
+  std::printf("[\n");
+  bench_m(4148);
+  bench_m(8250);
+  // The prefix-row adaln re-run (model.py:121): img2img pays 4154 rows, txt2img 52.
+  for (int64_t p : {4154, 52}) {
+    const auto opts = torch::TensorOptions().dtype(torch::kBFloat16).device(torch::kCUDA, 0);
+    const char *shape = (p == 4154) ? "prefix=4154" : "prefix=52";
+    at::Tensor x = at::randn({1, p, kDim}, opts);
+    at::Tensor scale = at::randn({1, 1, kDim}, opts);
+    at::Tensor shift = at::randn({1, 1, kDim}, opts);
+    bench_row("adaln", shape, [&] { draw::adaln(x, scale, shift, 1e-6); });
+  }
+  std::printf("  {}\n]\n");
+  return 0;
+}
