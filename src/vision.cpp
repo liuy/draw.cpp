@@ -24,9 +24,11 @@ std::pair<at::Tensor, at::Tensor> vision_preprocess(const at::Tensor &image,
   const int64_t min_pixels = 3136, max_pixels = 12845056;
   const float mean = 0.5f, std = 0.5f;  // qwen3vl.py:65: Qwen3-VL normalizes to [-1, 1]
 
-  // :36-46: round each side down to a multiple of 32, then clamp the pixel budget.
-  int64_t h_bar = static_cast<int64_t>(std::llround(static_cast<double>(height) / factor)) * factor;
-  int64_t w_bar = static_cast<int64_t>(std::llround(static_cast<double>(width) / factor)) * factor;
+  // :36-46: round each side to the nearest multiple of 32 (banker's rounding), then
+  // clamp the pixel budget. nearbyint, not llround: python's round() breaks .5 ties to
+  // even while llround goes away from zero (976px: python 960, llround 992).
+  int64_t h_bar = static_cast<int64_t>(std::nearbyint(static_cast<double>(height) / factor)) * factor;
+  int64_t w_bar = static_cast<int64_t>(std::nearbyint(static_cast<double>(width) / factor)) * factor;
   if (h_bar * w_bar > max_pixels) {
     const double beta = std::sqrt(static_cast<double>(height * width) / max_pixels);
     h_bar = std::max(factor, static_cast<int64_t>(std::floor(height / beta / factor)) * factor);

@@ -42,7 +42,7 @@ ComfyUI 的内核质量足够好，但没有 Python 就跑不起来。draw.cpp �
 
 ```bash
 # 文生图（提示词缺省取自验收 workflow；seed 缺省随机，响应里回显）
-./build/draw gen -p "a cat wearing sunglasses, photo" -s 42 -o /tmp/cat.png
+./build/draw gen -p "a cat wearing sunglasses, photo" --seed 42 -o /tmp/cat.png
 
 # 参考图编辑（参考图需已处于 32 倍数分辨率；1024x1024 为验收路径）
 ./build/draw gen --ref-image ref.png -p "same portrait, blue hair" -n "low quality" -o /tmp/edit.png
@@ -80,7 +80,7 @@ ComfyUI 的内核质量足够好，但没有 Python 就跑不起来。draw.cpp �
 | 路径 | draw.cpp | ComfyUI（同机） | 说明 |
 |---|---|---|---|
 | txt2img | **1.76 s/it**（44.1 s 采样，52 s 总） | ~2.0 s/it | QKV 打包 + CUTLASS 融合后，比打包前 1.99 s/it 快 11.6% |
-| img2img（grey1024 参考） | **4.09 s/it**（102 s 采样） | ~6.9 s/it | 参考图使序列翻 2.4 倍（vision + ref latent + target） |
+| img2img（grey1024 参考） | **4.09 s/it**（102 s 采样） | 7.06 s/it（176.4s/25） | 参考图使序列翻 2.4 倍（vision + ref latent + target） |
 
 冷/温两轮 PNG md5 一致（确定性）；CUDA Graph 评估后放弃：单次 DiT 前向 ~884 ms 纯大 GEMM，kernel 启动开销 ~0.3%，到不了 10% 收益门槛。
 

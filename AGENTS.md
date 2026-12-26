@@ -195,7 +195,7 @@ doctest 也无法 stringify `at::ScalarType`（enum 的 `operator<<` 让 binary 
 
 ### e2e 数字（4060Ti）
 - img2img（grey1024, seed42, 25 步）：SSIM 0.9993 / PSNR 33.9 dB，4.09 s/it；
-  ComfyUI 同工作流 ~6.9 s/it（prefix cache 关闭的 dump 路径）。
+  ComfyUI 同工作流 7.06 s/it（176.4s/25，prefix cache 关闭的 dump 路径）。
 - txt2img：1.76 s/it（QKV 打包 + CUTLASS 之后），比 1.99 基线 -11.6%。
 - **CUDA Graph 放弃**：44.3s/50 次 forward ≈ 884ms/forward，纯大 GEMM 计算；
   ~500 kernel × 5µs ≈ 2.5ms/forward ≈ 0.3%——到不了 10% 门槛，带数据放弃。

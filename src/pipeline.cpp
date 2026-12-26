@@ -64,8 +64,10 @@ std::string weights_root(const std::string &models_dir) {
 }
 
 std::pair<int64_t, int64_t> ref_target_size(const int64_t width, const int64_t height) {
+  // nearbyint, not llround: nodes_qwen.py rounds with python's banker's rounding and the
+  // two differ at exact .5 (976px: python 960, llround 992).
   const auto round32 = [](double v) {
-    return (std::llround(v / 32.0)) * 32;
+    return static_cast<int64_t>(std::nearbyint(v / 32.0)) * 32;
   };
   return {std::max<int64_t>(32, round32(std::sqrt(1024.0 * 1024.0 * static_cast<double>(width) / height))),
           std::max<int64_t>(32, round32(std::sqrt(1024.0 * 1024.0 * static_cast<double>(height) / width)))};
