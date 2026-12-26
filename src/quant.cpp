@@ -385,6 +385,19 @@ at::Tensor dequant_embedding(const at::Tensor &q, const at::Tensor &scale, const
   return x;
 }
 
+QuantLinear pack_qkv(const QuantLinear &q, const QuantLinear &k, const QuantLinear &v) {
+  TORCH_CHECK(q.mode == QuantMode::INT8_MM && k.mode == QuantMode::INT8_MM &&
+                  v.mode == QuantMode::INT8_MM,
+              "pack_qkv only supports the INT8_MM mode");
+  TORCH_CHECK(q.group == k.group && k.group == v.group, "pack_qkv needs one convrot group");
+  QuantLinear out;
+  out.group = q.group;
+  out.mode = QuantMode::INT8_MM;
+  out.w = at::cat({q.w, k.w, v.w}, 0).contiguous();
+  out.w_scale = at::cat({q.w_scale, k.w_scale, v.w_scale}, 0).contiguous();
+  return out;
+}
+
 at::Tensor swiglu(const at::Tensor &x) {
   // _activations.py:44-46: the last dimension carries [gate | up].
   const auto halves = x.chunk(2, -1);

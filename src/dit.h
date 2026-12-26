@@ -89,8 +89,15 @@ class DiT {
 
  private:
   struct Block {
-    QuantLinear to_q, to_k, to_v, to_out, gate_up, out;
+    // INT8_MM carries the packed [3*inner, inner] q|k|v projection; DEQUANT keeps the
+    // three linears separate because a wider bf16 GEMM is not bitwise-safe.
+    QuantLinear to_qkv, to_q, to_k, to_v, to_out, gate_up, out;
     at::Tensor norm_q, norm_k;
+    /** [.., inner] -> [.., 3*inner] with the last dimension ordered q|k|v. */
+    at::Tensor qkv(const at::Tensor &x) const {
+      if (to_qkv.w.defined()) return to_qkv.forward(x);
+      return at::cat({to_q.forward(x), to_k.forward(x), to_v.forward(x)}, -1);
+    }
   };
 
   at::Tensor attention(const Block &block, const at::Tensor &x, const at::Tensor &pe,

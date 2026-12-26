@@ -63,6 +63,12 @@ at::Tensor dequant_convrot_weight(const at::Tensor &q, const at::Tensor &scale, 
 at::Tensor dequant_embedding(const at::Tensor &q, const at::Tensor &scale, const at::Tensor &ids,
                              int group);
 
+/** Concatenate q/k/v linears into one QuantLinear whose rows are q|k|v. The int8 GEMM
+ *  accumulates exactly and the rescale is elementwise, so the packed forward is bitwise
+ *  the three separate ones - it only spends one activation rotation and quantization
+ *  instead of three. DEQUANT mode keeps the three linears uncombined: a wider bf16 GEMM
+ *  may reduce in a different order and is not bitwise-safe. */
+QuantLinear pack_qkv(const QuantLinear &q, const QuantLinear &k, const QuantLinear &v);
 /** silu(gate) * up over the two halves of the last dimension. */
 at::Tensor swiglu(const at::Tensor &x);
 

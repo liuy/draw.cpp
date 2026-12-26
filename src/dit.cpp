@@ -105,6 +105,14 @@ DiT::DiT(const DiTConfig &config, at::Device device, const SafeFile &weights)
     b.to_q = load_quant(weights, p + "attn.to_q", device, config.mode);
     b.to_k = load_quant(weights, p + "attn.to_k", device, config.mode);
     b.to_v = load_quant(weights, p + "attn.to_v", device, config.mode);
+    // The packed projection spends one rotation/quantization on the shared attention
+    // input where three separate linears would repeat it, bitwise-identically.
+    if (config.mode == QuantMode::INT8_MM) {
+      b.to_qkv = pack_qkv(b.to_q, b.to_k, b.to_v);
+      b.to_q = QuantLinear{};
+      b.to_k = QuantLinear{};
+      b.to_v = QuantLinear{};
+    }
     b.to_out = load_quant(weights, p + "attn.to_out.0", device, config.mode);
     b.gate_up = load_quant(weights, p + "img_mlp.gate_up", device, config.mode);
     b.out = load_quant(weights, p + "img_mlp.out", device, config.mode);
@@ -184,9 +192,11 @@ at::Tensor DiT::attention(const Block &block, const at::Tensor &x, const at::Ten
   const int64_t B = x.size(0), N = x.size(1);
   const int heads = config_.heads, hd = config_.head_dim;
 
-  at::Tensor q = block.to_q.forward(x).reshape({B, N, heads, hd});
-  at::Tensor k = block.to_k.forward(x).reshape({B, N, heads, hd});
-  at::Tensor v = block.to_v.forward(x).reshape({B, N, heads, hd});
+  at::Tensor qkv = block.qkv(x);
+  auto parts = qkv.chunk(3, -1);
+  at::Tensor q = parts[0].reshape({B, N, heads, hd});
+  at::Tensor k = parts[1].reshape({B, N, heads, hd});
+  at::Tensor v = parts[2].reshape({B, N, heads, hd});
 
   std::tie(q, k) = rms_rope(q, k, pe, block.norm_q, block.norm_k, config_.eps);
 

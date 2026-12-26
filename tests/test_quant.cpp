@@ -371,3 +371,41 @@ TEST_CASE("DEQUANT mode reproduces the full-precision linear the TE uses") {
   // Dequantizing is a different numeric path from the int8 GEMM, so it must not coincide.
   CHECK_FALSE(at::equal(got, f.load("y_cpu_bf16")));
 }
+TEST_CASE("pack_qkv's forward is bitwise the three separate q/k/v GEMMs") {
+  const int64_t m = 4148, k = 4096, n = 4096;
+  at::Tensor x_cpu = (at::randn({m, k}) * 3).to(at::kBFloat16);
+  std::vector<draw::QuantLinear> parts;
+  auto iopts = at::TensorOptions().dtype(at::kChar);
+  for (int i = 0; i < 3; i++) {
+    at::Tensor w = at::randint(-127, 128, {n, k}, iopts);
+    at::Tensor s = at::rand({n, 1}) * 0.01;
+    parts.push_back(draw::QuantLinear{w, s, {}, 256, draw::QuantMode::INT8_MM});
+  }
+  draw::QuantLinear packed = draw::pack_qkv(parts[0], parts[1], parts[2]);
+  CHECK(at::equal(packed.w, at::cat({parts[0].w, parts[1].w, parts[2].w}, 0)));
+  CHECK(at::equal(packed.w_scale,
+                  at::cat({parts[0].w_scale, parts[1].w_scale, parts[2].w_scale}, 0)));
+  CHECK_EQ(packed.group, 256);
+  CHECK(packed.mode == draw::QuantMode::INT8_MM);
+
+  // CPU chain: per-column exact integers plus elementwise rescale, so packing may not
+  // move a single bit there either.
+  at::Tensor got_cpu = packed.forward(x_cpu);
+  at::Tensor want_cpu = at::cat({parts[0].forward(x_cpu), parts[1].forward(x_cpu),
+                                 parts[2].forward(x_cpu)}, -1);
+  CHECK(sizes(got_cpu) == std::vector<int64_t>({m, 3 * n}));
+  CHECK(at::equal(got_cpu, want_cpu));
+
+  if (!at::cuda::is_available()) return;
+  at::Tensor x = x_cpu.to(at::kCUDA);
+  for (auto &p : parts) {
+    p.w = p.w.to(at::kCUDA);
+    p.w_scale = p.w_scale.to(at::kCUDA);
+  }
+  packed.w = packed.w.to(at::kCUDA);
+  packed.w_scale = packed.w_scale.to(at::kCUDA);
+  at::Tensor got = packed.forward(x);
+  at::Tensor want = at::cat({parts[0].forward(x), parts[1].forward(x), parts[2].forward(x)}, -1);
+  CHECK(sizes(got) == std::vector<int64_t>({m, 3 * n}));
+  CHECK(at::equal(got, want));
+}
