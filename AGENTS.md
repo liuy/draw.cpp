@@ -288,13 +288,14 @@ AGPL-3.0。参考代码 ComfyUI（GPL-3.0）与 Draw Things（GPL-3.0）可合�
 ## 指针
 
 - docs/bench.md — bench 方法论（`tools/bench/`、`make bench`）与当前基线 / e2e 锚点。
-  性能历史查 git log：perf 提交 body ≤5 行带关键 before/after 数字。
+  性能历史查 git log：perf 提交 body ≤5 行带关键 before/after 数字（先例违规：6a8a204
+  body 10 行，不 amend，仅记录勿重犯）。
 - docs/vram-v2.md — 显存 v2 研究（Draw Things 层粒度卸载策略读源笔记），未实现。
 - README.md — 安装、权重、用法、HTTP API。
 - 性能可行动项（第十八轮后更新：rms_rope / adaln / swiglu 三项已落地，见 docs/bench.md 新基线）：
-  1. **swiglu 追平 native 尚未达成**：融合核（位级全绿）4433µs vs native 1956µs。瓶颈是 TC
+  1. **swiglu 追平 native 尚未达成**：融合核（位级全绿）4404µs vs native 1948µs。瓶颈是 TC
      利用率 ~50%（21 cy/HMMA vs cuBLAS 12 cy，零 B 片实验证明与访存无关）；HMMA 总量被位级
-     语义钉死在 25.9G MAC（TC 物理下限 1.58 ms，cuBLAS 实测 32.8 TFLOPS），要打进 1956µs
+     语义钉死在 25.9G MAC（TC 物理下限 1.58 ms，cuBLAS 实测 32.8 TFLOPS），要打进 1948µs
      需 CUTLASS 级管线（cp.async + shared-staged B + ldmatrix + 每 warp 4+ 独立 acc 链），
      且 96 KiB shared 的 rot 暂存把占用压在 12 warp/SM——下一步应从「rot 去共享化（寄存器
      持有）+ cp.async 双缓冲 ht 窗口」入手。
