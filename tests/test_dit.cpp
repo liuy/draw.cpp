@@ -11,6 +11,8 @@
 #include <doctest/doctest.h>
 
 #include "dit.h"
+#include "latent.h"
+#include "ops.h"
 #include "safetensors.h"
 
 namespace {
@@ -51,4 +53,48 @@ TEST_CASE("one DiT step on the GPU matches ComfyUI's reference forward") {
   const double err = drawtest::rel_err(out.cpu(), want_out, 1e-6);
   MESSAGE("DiT single-step rel err = " << err);
   CHECK(err <= 5e-2);
+}
+
+TEST_CASE("img2img real-shape DiT step (M=8250) is bitwise the python sampler probe") {
+  // tools/align/dump_dit_ref.py: the sampler's own step-1 forward (sigma_max, seed 42,
+  // grey1024 reference through the TE's image path), captured with build_sequence /
+  // block-0 / rms_rope hooks. The python run is bitwise-stable across processes
+  // (verified twice), so every mismatch here is a C++ divergence.
+  const std::string path = drawtest::fixture_dir() + "/large/dit_ref_step.safetensors";
+  std::ifstream probe(path);
+  if (!probe) {
+    MESSAGE("missing fixture: " << path << " (run tools/align/dump_dit_ref.py)");
+    return;
+  }
+
+  draw::SafeFile f(path);
+  at::Tensor x = f.load("x").to(at::kBFloat16).to(at::kCUDA);
+  at::Tensor context = f.load("context").to(at::kBFloat16).to(at::kCUDA);
+  at::Tensor t = f.load("timesteps").to(at::kFloat).to(at::kCUDA);
+  at::Tensor ref = draw::QwenImage21Latent::process_in(f.load("ref_latent")).to(at::kBFloat16)
+                       .to(at::kCUDA);
+  const int slot = f.load("slots").cpu().item<int>();
+  const std::vector<int> slots{slot};
+
+  draw::DiTConfig cfg;
+  draw::SafeFile weights(DIT_PATH);
+  draw::DiT dit(cfg, at::Device(at::kCUDA), weights);
+
+  // The op the python run served through comfy_kitchen's registry (eager backend): the
+  // C++ rms_rope must reproduce it bitwise at this shape too.
+  auto [qg, kg] = draw::rms_rope(f.load("rms_q_in").to(at::kCUDA), f.load("rms_k_in").to(at::kCUDA),
+                                 f.load("rms_pe").to(at::kCUDA), f.load("rms_qs").to(at::kCUDA),
+                                 f.load("rms_ks").to(at::kCUDA), 1e-6);
+  CHECK(at::equal(qg.cpu(), f.load("rms_q_out")));
+  CHECK(at::equal(kg.cpu(), f.load("rms_k_out")));
+
+  auto seq = dit.build_sequence(x, context, {ref}, slots);
+  CHECK(drawtest::dtype_str(seq.pe.scalar_type()) == "Float");
+  CHECK(at::equal(seq.pe.cpu(), f.load("pe")));
+  MESSAGE("hidden bitwise: " << at::equal(seq.hidden.cpu(), f.load("hidden")));
+  CHECK(at::equal(seq.hidden.cpu(), f.load("hidden")));
+
+  at::Tensor out = dit.forward(x, t, context, {ref}, slots);
+  MESSAGE("out bitwise: " << at::equal(out.cpu(), f.load("out").to(at::kBFloat16)));
+  CHECK(at::equal(out.cpu(), f.load("out").to(at::kBFloat16)));
 }

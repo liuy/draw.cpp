@@ -38,6 +38,7 @@ fixtures:
 	tools/align/dump_sample.py
 	tools/align/dump_sample.py --ref
 	tools/align/dump_vision.py
+	tools/align/dump_dit_ref.py
 
 # The acceptance comparison: draw's e2e output (produced by make check-e2e) vs ComfyUI's
 # reference PNG. compare.py has no defaults by design (--ref/--got are required), so the

@@ -8,13 +8,16 @@
 #include <stb_image_write.h>
 
 #include "image.h"
+#include "latent.h"
 #include "pipeline.h"
+#include "safetensors.h"
 
 namespace {
 
 const char *kBaseline = "tests/fixtures/large/baseline_ref.png";
 const char *kOut = "tests/fixtures/large/draw_baseline_ref.png";
 const char *kRefImage = "/home/yliu/apps/ComfyUI/input/grey1024.png";
+const char *kRefLatent = "tests/fixtures/large/fullref_latent.safetensors";
 
 }  // namespace
 
@@ -65,6 +68,29 @@ int main() {
     if (rc != 0) {
       std::fprintf(stderr, "SSIM check failed\n");
       return 1;
+    }
+    // The sampler trajectory is bitwise-reproducible: every DiT input (noise, sigmas,
+    // conditioning, processed reference) matches the python run bit for bit and the Euler
+    // update repeats the same op sequence. The python fixture stores the latent
+    // round-tripped through process_out + renormalize (dump_sample.py:173), so the same
+    // round trip is applied here before the bitwise comparison.
+    if (std::ifstream latent_probe{kRefLatent}) {
+      const std::string latent_path(kRefLatent);
+      draw::SafeFile ref_fixture(latent_path);
+      const at::Tensor cpu_mean =
+          draw::QwenImage21Latent::mean(at::Device(at::kCPU), at::kFloat);
+      const at::Tensor cpu_std = draw::QwenImage21Latent::std(at::Device(at::kCPU), at::kFloat);
+      const at::Tensor round_tripped = (r.latent.cpu() - cpu_mean) / cpu_std;
+      if (!at::equal(round_tripped, ref_fixture.load("latent_raw"))) {
+        const double err = (round_tripped.to(at::kFloat) - ref_fixture.load("latent_raw"))
+                               .abs()
+                               .max()
+                               .item<double>();
+        std::fprintf(stderr, "sampler latent diverged from the python reference (max abs %.6g)\n",
+                     err);
+        return 1;
+      }
+      std::printf("sampler latent bitwise == python reference\n");
     }
     return 0;
   } catch (const std::exception &e) {

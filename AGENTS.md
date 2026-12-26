@@ -244,15 +244,47 @@ doctest 也无法 stringify `at::ScalarType`（enum 的 `operator<<` 让 binary 
 、txt2img 实形状单步（M=4148）、img2img 实形状单步（M=8250, raw-ref 探针喂入）全部
 **逐位 = 0**。1.76 s/it 未回退。
 
-**img2img 残余（未解，33.6 dB / 0.99927）**：e2e img2img 的 DiT 首步输入（x/t/ctx/
-process_in 后的 ref）已全部逐位对齐 fixture，但 M=8250 的 DiT 输出与 python 差
-0.5625。定位证据：M=4148（txt2img 实形状）逐位；同代码 M=8250 不逐位；段级 probe
-显示 ref/text2/target 行的 q/k/v 差 0.125-6.8（text 行逐位）。嫌疑 = comfy_kitchen 的
-**triton rms_rope 内核**（python 侧 dispatch 到 triton/rms_rope.py:191——native CUDA
-op 需要 cu130 不可用）：其 rms 归约顺序随 M 的 autotune 配置变化，与 C++ 的
-ATen rms_norm + draw_rope_pairs 链在 M=8250 处不可逐位（合成对照实验里 triton 与
-eager 链在该 M 差 8.34，非末位差异）。后续工作：按 triton/rms_rope.py 的确切归约
-顺序复刻（注意其 freqs 布局校验与 split_half=False 的 interleaved 语义）。
+**img2img 残余（第十轮已解，33.65 → 52.95 dB / SSIM 1.0000）**：e2e img2img 的 DiT 首步输入
+（x/t/ctx/process_in 后的 ref）已全部逐位对齐 fixture。第十轮（任务 #1352 收尾）先证伪了
+"triton rms_rope autotune" 假说，再定位到两个真 bug：
+
+- **假说证伪（数据链）**：DiT 路径的 rms_rope 根本不走 triton。`ck.rms_rope` 是
+  `torch.ops.comfy_kitchen.rms_rope` → registry 分派：cuda 后端在 cu126 被
+  comfy/quant_ops.py:26 关闭（"native CUDA op 需要 cu130"只影响后端注册，不影响其它）、
+  triton 后端默认 opt-in 未开 → **eager 实现**（F.rms_norm + apply_rope1，即 C++ 复刻的链）
+  在服务所有调用（探针实测 backend = comfy_kitchen.backends.eager.rope）。安装包里确有
+  native 融合核（backends/cuda/_C.*.so，源码在 GitHub comfy-kitchen 仓库
+  ops/rms_rope.cu，`--use_fast_math` 构建），但本机不被选中；triton/rms_rope.py 无
+  autotune。三者逐行探针均 **M 无关**（4148 行嵌入 8250 张量逐位相等）。"triton 与
+  eager 差 8.34" 是上轮合成实验的布局错位 artifact（真实差 ≤1 bf16 ulp、~0.25% 行）。
+- **真 bug 1（pipeline.cpp）**：C++ VAE encode 返回 bf16 mu，process_in 的 mean/std 表
+  按 `latent.scalar_type()` 跟着转 bf16 → 减/除每步 bf16 舍入，处理后的 ref 每元素差
+  1 ulp（262144 中 112918 个）。comfy 的 mu 在 sd.py:1418 被 `.to(vae_output_dtype())`
+  升到 fp32 才进 process_latent_in。修复 = encode 后 `.to(at::kFloat)`。
+- **真 bug 2（sampler.cpp）**：to_d 的除数。python 是 append_dims(sigma) 广播 CUDA 张量
+  （逐元素真除法）；C++ 传 double 标量会走 ATen 的 div-by-CPU-scalar 折叠成
+  "先取倒数再乘"，从 step 4 起差 1 fp32 ulp（step 1 的 sigma=1.0 掩盖了它——1/x 精确）。
+  修复 = 除数物化为 (1,1,1,1) CUDA 张量。
+- **image_slots 教训（本轮探针踩过）**：重建 conditioning 必须带上 `image_slots`
+  （TE 的 encode_token_weights 写进 extra dict，qwen_image21.py:76）。丢了它
+  build_sequence 的分段布局从 [text0(8), ref(4096), text1(50), target(4096)] 变成
+  [text(58), ref, target]——前 8 行逐位相同、其余全错，完美伪装成"逐行数值噪声"。
+  上轮"ref/text2/target 行差 0.125-6.8、text 行逐位"的段级 probe 现象即此。
+- **新锚点**：tools/align/dump_dit_ref.py 从真采样器首步抓 M=8250 逐阶段张量
+  （hidden/pe/rms in-out/block0），python 侧跨进程逐位稳定（两次独立运行全部相等；
+  prefix K/V cache 在 dump 路径关闭，prefix_cache_enabled=False）。test_dit 新增
+  "img2img 实形状单步逐位"用例（含 rms_rope 算子级逐位钉死）；test_ref_pipeline 新增
+  **采样器最终 latent 逐位门**——注意 python fixture 的 latent_raw 是
+  process_out + 再归一化的往返值（dump_sample.py:173），C++ 侧要做同样的往返再比，
+  直接比 sampler 裸 x 会差 7e-7（往返的两次舍入）。
+- **结果**：img2img e2e 52.95 dB / SSIM 1.0000（原 33.65 / 0.9993），**采样器 50 个
+  forward 与 python 逐位相等**（fwd 级逐比对账，DRAW_DUMP_STEPS 环境变量可复现），
+  最终 latent 往返逐位相等；txt2img 46.76 未动，1.77 s/it 未回退（+0.01 属噪声；
+  修复本身只是一次 fp32 升格和一个除数物化）。
+- **耦合声明**：本机逐位一致锚定 libtorch 2.14.0+cu126（C++ 与 venv214 同版同核）+
+  此 venv + 此 GPU 上的 eager rms_rope / ATen SDPA / cuBLAS 内核选择。换卡、换
+  torch/libtorch 版本、ComfyUI 更新（comfy_kitchen 版本变化可能启用 native/triton 路径）
+  都会破坏逐位性，需重跑 dump + 锚点测试重验。
 **教训**：(1) 对拍用的 python 捕获脚本必须走与被测管线完全相同的输入处理
 （reference_latents 只能喂 raw vae.encode mu，让 comfy 自己 process_latent_in——
 手写 process_in 会被 extra_conds 二次处理）；(2) llama 系 block 会把输出原地写进
