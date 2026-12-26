@@ -62,8 +62,13 @@ at::Tensor sample(const DenoiseFn &denoise, const at::Tensor &context_pos,
       // predictions rather than the raw model outputs.
       denoised = uncond_pred + (cond_pred - uncond_pred) * cfg;
     }
-    // to_d, then the Euler step (sampling.py:207-213).
-    const at::Tensor d = (x - denoised) / sigma_hat;
+    // to_d (sampling.py:63-64): python divides by append_dims(sigma) - a broadcast CUDA
+    // tensor - so each element takes a true fp32 division. Feeding a C++ double scalar
+    // instead goes through ATen's div-by-CPU-scalar fold into a reciprocal multiply,
+    // which rounds 1 ulp differently from step 4 onward (sigma 1.0 hides it; 1/x is
+    // exact there), so the divisor is materialized as the same broadcast tensor.
+    const at::Tensor d = (x - denoised) /
+                         at::tensor({sigma_hat}, x.options()).view({1, 1, 1, 1});
     x = x + d * (sigmas[i + 1] - sigma_hat);
   }
   return x;
