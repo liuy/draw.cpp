@@ -18,6 +18,11 @@ constexpr int32_t kVisionStart = 151652;
 constexpr int32_t kVisionEnd = 151653;
 constexpr int32_t kImagePad = 151655;
 
+// The literal spellings the templates carry (qwen_image21.py:8, qwen3vl.py:160).
+constexpr const char *kVisionStartText = "<|vision_start|>";
+constexpr const char *kVisionEndText = "<|vision_end|>";
+constexpr const char *kImagePadText = "<|image_pad|>";
+
 // qwen_image21.py:5-7. The {} is where the user prompt goes.
 extern const char *const kT2ITemplate;
 
@@ -31,5 +36,11 @@ std::string t2i_text(const std::string &prompt, bool thinking = true);
 
 /** The token ids of a txt2img prompt, template included. */
 std::vector<int32_t> tokenize_prompt(const Qwen2Tokenizer &tok, const std::string &prompt);
+
+/** The ids for one reference image: "<image1><|vision_start|><|image_pad|><|vision_end|>"
+ *  sits where the template's {} was (qwen_image21.py:22-24); the pad's index marks the
+ *  vision span, which the caller replaces with the merged tower output. */
+std::vector<int32_t> tokenize_prompt_with_image(const Qwen2Tokenizer &tok,
+                                                const std::string &prompt);
 
 }  // namespace draw

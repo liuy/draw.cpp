@@ -62,13 +62,13 @@ std::pair<at::Tensor, at::Tensor> vision_preprocess(const at::Tensor &image,
   return {pixel.reshape({grid_h * grid_w, ch * tps * ps * ps}), grid};
 }
 
-at::Tensor vision_mrope_position_ids(int64_t seq, int64_t start, const at::Tensor &grid,
+at::Tensor vision_mrope_position_ids(int64_t seq, int64_t start, int64_t size, const at::Tensor &grid,
                                      at::Device device) {
-  // qwen_vl.py:91-114 for exactly one image span.
+  // qwen_vl.py:91-114 for exactly one image span; grid is the (t, gh, gw) patch grid and
+  // size the merged token count embeds_info carries.
   const auto f32 = at::TensorOptions().dtype(at::kFloat).device(device);
-  // qwen_vl.py:97-113 with the (1, 3) grid: size = t*h*w, len_max = max(h, w)//2.
+  // qwen_vl.py:97-113: len_max = grid.max()//2, per-axis spans tile arange(grid//2).
   const int64_t gh = grid[0][1].item<int64_t>(), gw = grid[0][2].item<int64_t>();
-  const int64_t size = grid[0][0].item<int64_t>() * gh * gw;
   const int64_t end = start + size;
   const int64_t len_max = grid.max().item<int64_t>() / 2;
   const int64_t start_next = len_max + start;

@@ -43,11 +43,12 @@ struct VisionOutput {
   std::vector<at::Tensor> deepstack;  // one entry per deepstack_indexes, (n_merged, out_hidden)
 };
 
-/** qwen3vl.py:70-92: (3, S) T/H/W MRoPE position ids over the full prompt sequence with the
- *  vision span spliced in at `start`. Text runs sequentially, the span carries grid
- *  positions, and everything after restarts at start + max(grid)//2 - the vision rows
- *  advance the position by the merged grid's longest side, not by their token count. */
-at::Tensor vision_mrope_position_ids(int64_t seq, int64_t start, const at::Tensor &grid,
+/** qwen_vl.py:91-114 for exactly one image span: (3, S) T/H/W MRoPE position ids over the
+ *  full prompt sequence with the span spliced in at `start`. `size` is the span's token
+ *  count (the MERGED rows, not the patch grid area); text runs sequentially, the span
+ *  carries grid positions, and everything after restarts at start + max(grid)//2 - the
+ *  vision rows advance the position by the merged grid's longest side, not by size. */
+at::Tensor vision_mrope_position_ids(int64_t seq, int64_t start, int64_t size, const at::Tensor &grid,
                                      at::Device device);
 
 class Qwen3VLVisionModel {

@@ -27,12 +27,10 @@ std::string t2i_text(const std::string &prompt, bool thinking) {
   return out;
 }
 
-std::vector<int32_t> tokenize_prompt(const Qwen2Tokenizer &tok, const std::string &prompt) {
-  // sd1_clip.py:573-575 runs escape_important then unescape_important over the text. That
-  // pair is not the identity: escape maps "\)" and "\(" to control-byte pairs and unescape
-  // puts back a bare ")" / "(" — so a prompt's "\(" escapes lose the backslash before the
-  // tokenizer sees them, and the ids differ if you skip it.
-  std::string text = t2i_text(prompt);
+namespace {
+
+// sd1_clip.py:573-575: "\" (" and "\)" collapse to bare parens before tokenization.
+std::string escape_important(const std::string &text) {
   std::string out;
   out.reserve(text.size());
   for (size_t i = 0; i < text.size(); i++) {
@@ -43,7 +41,33 @@ std::vector<int32_t> tokenize_prompt(const Qwen2Tokenizer &tok, const std::strin
     }
     out += text[i];
   }
-  return tok.encode(out);
+  return out;
+}
+
+}  // namespace
+
+std::vector<int32_t> tokenize_prompt(const Qwen2Tokenizer &tok, const std::string &prompt) {
+  return tok.encode(escape_important(t2i_text(prompt)));
+}
+
+std::vector<int32_t> tokenize_prompt_with_image(const Qwen2Tokenizer &tok,
+                                                const std::string &prompt) {
+  // qwen_image21.py:22-24: the first template slot gets "<image1>" plus the vision block,
+  // no space between them; one reference image is the only supported form.
+  std::string text = prompt;
+  if (text.empty()) text = " ";
+  if (text.rfind("<|im_start|>", 0) == 0) return tok.encode(escape_important(text));
+  const std::string refs = "<image1>" + std::string(kVisionStartText) + kImagePadText +
+                           kVisionEndText;
+  std::string tmpl = kT2ITemplate;
+  const size_t at = tmpl.find("{}");
+  std::string out;
+  out.reserve(tmpl.size() + refs.size() + text.size());
+  out.append(tmpl, 0, at);
+  out += refs;
+  out += text;
+  out.append(tmpl, at + 2, std::string::npos);
+  return tok.encode(escape_important(out));
 }
 
 }  // namespace draw

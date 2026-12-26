@@ -9,6 +9,7 @@
 #include "ops.h"
 #include "quant.h"
 #include "text_encode.h"
+#include "vision.h"
 
 namespace draw {
 namespace {
@@ -52,6 +53,44 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> te_freqs_cis(int64_t seq_len, at:
   return {cos, sin.slice(-1, 0, split), -sin.slice(-1, split, sin.size(-1))};
 }
 
+std::tuple<at::Tensor, at::Tensor, at::Tensor> te_freqs_cis(const at::Tensor &position_ids,
+                                                            const TEConfig &cfg) {
+  // llama.py:529-541 for (3, S) ids with rope_dims [24, 20, 20]: T fills all dims, H
+  // overwrites 1::3 of the first 60, W 2::3; dims 60..63 keep T.
+  const int64_t axes = position_ids.size(0);
+  at::Tensor numerator =
+      at::arange(0, cfg.head_dim, 2, at::TensorOptions().device(position_ids.device())).to(at::kFloat);
+  at::Tensor inv_freq =
+      1.0 / at::pow(at::scalar_tensor(cfg.rope_theta, at::TensorOptions().dtype(at::kFloat)
+                                                                 .device(position_ids.device())),
+                    numerator / cfg.head_dim);  // (head_dim/2,)
+  at::Tensor freqs =
+      at::matmul(inv_freq.expand({axes, -1}).unsqueeze(2), position_ids.unsqueeze(1))
+          .transpose(1, 2);  // (3, S, head_dim/2)
+  at::Tensor inter = freqs.select(0, 0).clone();
+  for (const auto &[axis, offset] : {std::pair<int, int>{1, 1}, std::pair<int, int>{2, 2}}) {
+    const int64_t length = cfg.rope_dims[axis] * 3;
+    inter.slice(-1, offset, length, /*step=*/3) = freqs.select(0, axis).slice(-1, offset, length, 3);
+  }
+  at::Tensor emb = at::cat({inter, inter}, -1);  // (S, head_dim)
+  at::Tensor cos = emb.cos().unsqueeze(0);       // (1, S, head_dim)
+  at::Tensor sin = emb.sin().unsqueeze(0);
+  const int64_t split = sin.size(-1) / 2;
+  return {cos, sin.slice(-1, 0, split), -sin.slice(-1, split, sin.size(-1))};
+}
+
+/** qwen3vl.py:70-92 for one image: (position_ids (3, S) fp32, mask (S) bool over the
+ *  merged span). S is the expanded prompt length; merged_tokens = (gh/m)*(gw/m). */
+std::pair<at::Tensor, at::Tensor> te_image_inputs(int64_t seq, int64_t start,
+                                                  int64_t merged_tokens, const at::Tensor &grid,
+                                                  at::Device device) {
+  // qwen_vl.py:91-114 via the shared mrope builder, plus the span mask of qwen3vl.py:81-86.
+  at::Tensor position_ids = vision_mrope_position_ids(seq, start, merged_tokens, grid, device);
+  at::Tensor mask = at::zeros({seq}, at::TensorOptions().dtype(at::kBool).device(device));
+  mask.slice(0, start, start + merged_tokens).fill_(true);
+  return {position_ids, mask};
+}
+
 at::Tensor te_rope_matrix(const at::Tensor &cos, const at::Tensor &sin,
                           const at::Tensor &neg_sin) {
   const int64_t half = sin.size(-1);
@@ -74,6 +113,31 @@ at::Tensor te_slice_context(const at::Tensor &hidden, const std::vector<int32_t>
     }
   }
   return hidden.slice(1, keep_from, hidden.size(1));
+}
+
+TEContext te_slice_context_with_images(const at::Tensor &hidden,
+                                       const std::vector<int32_t> &tokens,
+                                       const std::vector<std::pair<int64_t, int64_t>> &spans) {
+  // qwen_image21.py:52-71: drop the system turn, then each vision span; every image's slot
+  // is the number of kept tokens ahead of it.
+  int seen = 0;
+  int64_t keep_from = static_cast<int64_t>(tokens.size());
+  for (size_t i = 0; i < tokens.size(); i++) {
+    if (tokens[i] == kImStart && ++seen == 2) {
+      keep_from = static_cast<int64_t>(i);
+      break;
+    }
+  }
+  const int64_t total = hidden.size(1);
+  at::Tensor keep = at::ones({total}, at::TensorOptions().dtype(at::kBool).device(hidden.device()));
+  if (keep_from < total) keep.slice(0, 0, keep_from).fill_(false);
+  TEContext out;
+  for (const auto &[start, size] : spans) {
+    keep.slice(0, start, start + size).fill_(false);
+    out.slots.push_back(static_cast<int>(keep.slice(0, 0, start).sum().item<int64_t>()));
+  }
+  out.context = hidden.index_select(1, at::nonzero(keep).flatten());
+  return out;
 }
 
 Qwen3VL8B::Qwen3VL8B(const TEConfig &cfg, at::Device device, SafeFile &weights)
@@ -102,20 +166,47 @@ at::Tensor Qwen3VL8B::layer_weight(const std::string &name) const {
 }
 
 TEOutput Qwen3VL8B::encode(const std::vector<int32_t> &tokens,
-                           const std::vector<int> &prelayer_blocks) const {
+                           const std::vector<int> &prelayer_blocks,
+                           const TEImageInput *image) const {
   const int64_t S = static_cast<int64_t>(tokens.size());
   if (S == 0) throw std::runtime_error("TE encode: empty token sequence");
   at::Tensor ids =
       at::tensor(tokens, at::TensorOptions().dtype(at::kLong)).to(device_);  // (S,)
   at::Tensor x = dequant_embedding(embed_q_, embed_scale_, ids, cfg_.group);  // (S, hidden) fp32
-  x = x.unsqueeze(0);
 
-  auto [cos, sin, neg_sin] = te_freqs_cis(S, device_, cfg_);
+  at::Tensor mask;
+  if (image) {
+    // sd1_clip.py:216-219: the merged vision rows REPLACE the <|image_pad|> token - the
+    // dict entry never reaches tokens_temp, so the pad's own embedding row is skipped.
+    const int64_t n = image->merged.size(0);
+    x = at::cat({x.slice(0, 0, image->start), image->merged.to(device_),
+                 x.slice(0, image->start + 1, S)},
+                0);
+    mask = at::zeros({S - 1 + n}, at::TensorOptions().dtype(at::kBool).device(device_));
+    mask.slice(0, image->start, image->start + n).fill_(true);
+    x = x.unsqueeze(0);
+  } else {
+    x = x.unsqueeze(0);
+  }
+  const int64_t total = x.size(1);
+
+  auto [cos, sin, neg_sin] =
+      image ? te_freqs_cis(te_image_inputs(total, image->start, image->merged.size(0), image->grid,
+                                           device_)
+                               .first,
+                           cfg_)
+            : te_freqs_cis(total, device_, cfg_);
   const at::Tensor matrix = te_rope_matrix(cos, sin, neg_sin);
   // llama.py:937: the causal mask is a float bias at finfo.min / 4 above the diagonal.
   const float bias = std::numeric_limits<float>::lowest() / 4.0f;
-  const at::Tensor mask =
-      at::full({S, S}, bias, at::TensorOptions().dtype(at::kFloat).device(device_)).triu(1);
+  const at::Tensor attn_mask =
+      at::full({total, total}, bias, at::TensorOptions().dtype(at::kFloat).device(device_)).triu(1);
+  // The deepstack features land on the vision rows after the first decoder layers
+  // (llama.py:1006-1008); index_add_ is the masked add x[visual_pos_masks] += d.
+  at::Tensor vision_rows;
+  if (image && !image->deepstack.empty()) {
+    vision_rows = at::nonzero(mask).flatten();
+  }
 
   TEOutput out;
   std::vector<at::Tensor> pres;
@@ -132,21 +223,25 @@ TEOutput Qwen3VL8B::encode(const std::vector<int32_t> &tokens,
     at::Tensor q = layer_weight(p + "self_attn.q_proj");
     at::Tensor k = layer_weight(p + "self_attn.k_proj");
     at::Tensor v = layer_weight(p + "self_attn.v_proj");
-    q = at::linear(h, q).view({1, S, cfg_.heads, cfg_.head_dim}).transpose(1, 2);
-    k = at::linear(h, k).view({1, S, cfg_.kv_heads, cfg_.head_dim}).transpose(1, 2);
-    v = at::linear(h, v).view({1, S, cfg_.kv_heads, cfg_.head_dim}).transpose(1, 2);
+    q = at::linear(h, q).view({1, total, cfg_.heads, cfg_.head_dim}).transpose(1, 2);
+    k = at::linear(h, k).view({1, total, cfg_.kv_heads, cfg_.head_dim}).transpose(1, 2);
+    v = at::linear(h, v).view({1, total, cfg_.kv_heads, cfg_.head_dim}).transpose(1, 2);
     q = rms(q, n.qn, cfg_.norm_eps);
     k = rms(k, n.kn, cfg_.norm_eps);
     q = apply_rope_split_half1(q, matrix);
     k = apply_rope_split_half1(k, matrix);
-    at::Tensor o = at::scaled_dot_product_attention(q, k, v, mask, 0.0, false, std::nullopt, true);
-    o = o.transpose(1, 2).reshape({1, S, cfg_.heads * cfg_.head_dim});
+    at::Tensor o = at::scaled_dot_product_attention(q, k, v, attn_mask, 0.0, false, std::nullopt, true);
+    o = o.transpose(1, 2).reshape({1, total, cfg_.heads * cfg_.head_dim});
     x = x + at::linear(o, layer_weight(p + "self_attn.o_proj"));
 
     h = rms(x, n.ln2, cfg_.norm_eps);
     at::Tensor gate = at::linear(h, layer_weight(p + "mlp.gate_proj"));
     at::Tensor up = at::linear(h, layer_weight(p + "mlp.up_proj"));
     x = x + at::linear(at::silu(gate) * up, layer_weight(p + "mlp.down_proj"));
+
+    if (image && i < static_cast<int>(image->deepstack.size())) {
+      x.index_add_(1, vision_rows, image->deepstack[i].to(device_).unsqueeze(0));
+    }
   }
 
   out.hidden = x;

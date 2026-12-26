@@ -22,6 +22,18 @@ struct TEConfig {
   double norm_eps = 1e-6;
   double rope_theta = 5000000.0;
   int group = 256;
+  // Qwen3VL_8BConfig (llama.py:346-347): the interleaved-MRoPE section table.
+  std::vector<int> rope_dims = {24, 20, 20};
+};
+
+/** One reference image wired into an encode() call. `start` is the expanded-sequence
+ *  index of the first merged vision row (the raw <|image_pad|> position); merged and
+ *  deepstack come from the vision tower, all fp32. */
+struct TEImageInput {
+  int64_t start = 0;
+  at::Tensor grid;                    // (1, 3) int64: (t, h, w) of the patch grid
+  at::Tensor merged;                  // (n, hidden) fp32
+  std::vector<at::Tensor> deepstack;  // one entry per decoder layer 0..n-1
 };
 
 struct TEOutput {
@@ -29,18 +41,38 @@ struct TEOutput {
   at::Tensor prelayers;  // (1, n, S, hidden) fp32, only when prelayer_blocks was non-empty
 };
 
+struct TEContext {
+  at::Tensor context;      // (1, S', hidden) fp32, the encode_token_weights slice
+  std::vector<int> slots;  // kept-token index each image splice goes back into
+};
+
 /** rope tables for a (1, S) position run (llama.py:543-556 normal branch):
- *  (cos (1,1,S,128), sin (1,1,S,64), -sin[..., 64:]). Walking the interleaved-MRoPE
- *  branch would need (3,S) image position ids (P2). */
+ *  (cos (1,1,S,128), sin (1,1,S,64), -sin[..., 64:]). */
 std::tuple<at::Tensor, at::Tensor, at::Tensor> te_freqs_cis(int64_t seq_len, at::Device device,
                                                             const TEConfig &cfg);
+
+/** The interleaved-MRoPE branch (llama.py:532-541) for (3, S) T/H/W position ids: T fills
+ *  every dim, H overwrites 1::3 of the first 60, W 2::3; the 60..63 tail stays T. */
+std::tuple<at::Tensor, at::Tensor, at::Tensor> te_freqs_cis(const at::Tensor &position_ids,
+                                                            const TEConfig &cfg);
+
+/** qwen3vl.py:70-92 for one image: (position_ids (3, S) fp32, mask (S) bool over the
+ *  merged span). S is the expanded prompt length; merged_tokens = (gh/m)*(gw/m). */
+std::pair<at::Tensor, at::Tensor> te_image_inputs(int64_t seq, int64_t start, int64_t merged_tokens,
+                                                  const at::Tensor &grid, at::Device device);
+
+/** drop everything before the second <|im_start|> (qwen_image21.py:71-79, no image spans). */
+at::Tensor te_slice_context(const at::Tensor &hidden, const std::vector<int32_t> &tokens);
+
+/** qwen_image21.py:47-77 with image spans (expanded coordinates): drops the system turn
+ *  and each vision span, and records where in the kept sequence each image goes. */
+TEContext te_slice_context_with_images(const at::Tensor &hidden,
+                                       const std::vector<int32_t> &tokens,
+                                       const std::vector<std::pair<int64_t, int64_t>> &spans);
 
 /** llama.py:561-567: the split-half rotation matrices from the freqs_cis triple. */
 at::Tensor te_rope_matrix(const at::Tensor &cos, const at::Tensor &sin,
                           const at::Tensor &neg_sin);
-
-/** drop everything before the second <|im_start|> (qwen_image21.py:71-79, no image spans). */
-at::Tensor te_slice_context(const at::Tensor &hidden, const std::vector<int32_t> &tokens);
 
 /**
  * The int8 layer weights stay in the page cache (the mmap view); each encode() streams
@@ -52,7 +84,8 @@ class Qwen3VL8B {
   Qwen3VL8B(const TEConfig &cfg, at::Device device, SafeFile &weights);
 
   TEOutput encode(const std::vector<int32_t> &tokens,
-                  const std::vector<int> &prelayer_blocks = {}) const;
+                  const std::vector<int> &prelayer_blocks = {},
+                  const TEImageInput *image = nullptr) const;
 
  private:
   /** One quantized [N,K] weight, dequantized to fp32 on the GPU. */
