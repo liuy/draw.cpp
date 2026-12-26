@@ -24,12 +24,13 @@ void draw_rescale_int32(const void *acc_i32, const void *sx, const void *ws, voi
 void draw_swiglu_act(const void *x_bf16, void *out_bf16, int64_t total, int64_t k,
                      cudaStream_t stream);
 
-/** rms_rope's rotation half for q and k in one launch: qn/kn are the ATen rms_norm
- *  outputs (bf16 [1, S, heads, 128] contiguous), pe the fp32 [1, S, 1, 64, 2, 2] table.
- *  Bitwise apply_rope1. */
-void draw_rope_pairs(const void *q_norm, const void *k_norm, const void *pe_f32, void *q_out,
-                     void *k_out, int64_t total_pairs, int64_t pairs_per_head, int64_t row_stride,
-                     int64_t head_stride, cudaStream_t stream);
+/** Full rms_rope in one launch: q/k bf16 [1, S, heads, 128] contiguous, per-head bf16
+ *  gamma vectors, pe fp32 [1, S, 1, 64, 2, 2]. Replicates the ATen v2.14.0 vectorized
+ *  rms_norm reduction (warp shuffle-down sum of squares over vec4 lanes) in-register,
+ *  then ropes the normalized values - one memory pass, bitwise the ATen chain. */
+void draw_rms_rope_fused(const void *q_bf16, const void *k_bf16, const void *pe_f32,
+                         const void *q_gamma, const void *k_gamma, void *q_out, void *k_out,
+                         int64_t rows, int64_t heads, float eps, cudaStream_t stream);
 
 /** adaln's mul + add (bf16 x * bf16 s + bf16 shift) in one pass, bitwise ATen. */
 void draw_affine_add(const void *x_bf16, const void *s_bf16, const void *sh_bf16, void *out_bf16,

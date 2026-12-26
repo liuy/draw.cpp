@@ -96,26 +96,27 @@ std::pair<at::Tensor, at::Tensor> rms_rope(const at::Tensor &q, const at::Tensor
   // eager/rope.py:110-118. F.rms_norm runs on x in its own dtype (fp32 accumulation inside
   // the kernel, bf16 result), and only the rope step upcasts to the fp32 frequency table.
   // Casting x to fp32 first would round the normalized value differently before the rotation.
-  const at::Tensor q_norm = at::rms_norm(q, {q.size(-1)}, q_scale.to(q.scalar_type()), eps);
-  const at::Tensor k_norm = at::rms_norm(k, {k.size(-1)}, k_scale.to(k.scalar_type()), eps);
-  // The rotation is four fp32 FMAs per pair; one kernel replaces the fp32 materialization
-  // chain of apply_rope1. The rms_norm stays in ATen because its block-reduction order is
-  // part of the value.
-  if (q_norm.is_cuda() && q_norm.is_contiguous() && k_norm.is_contiguous() && pe.is_contiguous() &&
-      q_norm.scalar_type() == at::kBFloat16 && k_norm.scalar_type() == at::kBFloat16 &&
-      pe.scalar_type() == at::kFloat && pe.dim() == 6 && pe.size(0) == 1 && pe.size(2) == 1 &&
-      pe.size(4) == 2 && pe.size(5) == 2 && pe.size(1) == q_norm.size(1) &&
-      pe.size(3) == q_norm.size(3) / 2 && q_norm.size(0) == 1 && k_norm.size(0) == 1 &&
-      q_norm.size(1) == k_norm.size(1) && q_norm.size(2) == k_norm.size(2) &&
-      q_norm.size(3) == k_norm.size(3)) {
-    const int64_t s = q_norm.size(1), heads = q_norm.size(2), hd = q_norm.size(3);
-    at::Tensor q_out = at::empty_like(q_norm);
-    at::Tensor k_out = at::empty_like(k_norm);
-    draw_rope_pairs(q_norm.const_data_ptr(), k_norm.const_data_ptr(), pe.const_data_ptr(),
-                    q_out.data_ptr(), k_out.data_ptr(), s * heads * hd / 2, hd / 2, heads * hd,
-                    hd, at::cuda::getCurrentCUDAStream());
+  const bool fast = q.is_cuda() && q.is_contiguous() && k.is_contiguous() && pe.is_contiguous() &&
+                    q.scalar_type() == at::kBFloat16 && k.scalar_type() == at::kBFloat16 &&
+                    q_scale.scalar_type() == at::kBFloat16 && k_scale.scalar_type() == at::kBFloat16 &&
+                    pe.scalar_type() == at::kFloat && pe.dim() == 6 && pe.size(0) == 1 &&
+                    pe.size(2) == 1 && pe.size(4) == 2 && pe.size(5) == 2 && q.size(0) == 1 &&
+                    k.size(0) == 1 && q.sizes() == k.sizes() && q.size(3) == 128 &&
+                    pe.size(1) == q.size(1) && pe.size(3) == q.size(3) / 2;
+  if (fast) {
+    // One kernel replaces both rms_norms and the rotation: the ATen rms_norm reduction
+    // (whose order is part of the value) runs in-register per warp, so the fused values
+    // are bitwise the ATen chain with a single memory pass.
+    at::Tensor q_out = at::empty_like(q);
+    at::Tensor k_out = at::empty_like(k);
+    draw_rms_rope_fused(q.const_data_ptr(), k.const_data_ptr(), pe.const_data_ptr(),
+                        q_scale.const_data_ptr(), k_scale.const_data_ptr(), q_out.data_ptr(),
+                        k_out.data_ptr(), q.size(1) * q.size(2), q.size(2),
+                        static_cast<float>(eps), at::cuda::getCurrentCUDAStream());
     return {q_out, k_out};
   }
+  const at::Tensor q_norm = at::rms_norm(q, {q.size(-1)}, q_scale.to(q.scalar_type()), eps);
+  const at::Tensor k_norm = at::rms_norm(k, {k.size(-1)}, k_scale.to(k.scalar_type()), eps);
   return {apply_rope1(q_norm, pe), apply_rope1(k_norm, pe)};
 }
 

@@ -102,37 +102,93 @@ __global__ void swiglu_act_kernel(const __nv_bfloat16 *__restrict__ x,
   }
 }
 
-/** One rope pair at a time: out_even = f0*xe + f1*xo, out_odd = f2*xe + f3*xo, where pe
- *  rows hold (cos, -sin, sin, cos) for each of the 64 pairs - exactly apply_rope1's
- *  select(-1,0) mul + select(-1,1) addcmul in fp32, with no FMA contraction and a bf16
- *  RN store. q and k share one launch. */
-__global__ void rope_pairs_kernel(const __nv_bfloat16 *__restrict__ qn,
-                                  const __nv_bfloat16 *__restrict__ kn, const float *__restrict__ pe,
-                                  __nv_bfloat16 *__restrict__ qo, __nv_bfloat16 *__restrict__ ko,
-                                  int64_t total_pairs, int64_t pairs_per_head, int64_t row_stride,
-                                  int64_t head_stride) {
-  // total_pairs = S * heads * pairs_per_head; the pe row for position s is 4 floats per
-  // pair: (cos, -sin, sin, cos) of pair i live at pe[s][4i .. 4i+3].
-  const int64_t pairs_per_row = row_stride / 2;
-  const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
-  for (int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-       idx < total_pairs; idx += stride) {
-    const int64_t s = idx / pairs_per_row;
-    const int64_t rem = idx % pairs_per_row;
-    const int64_t h = rem / pairs_per_head;
-    const int64_t i = rem % pairs_per_head;
-    const float *pf = pe + s * (pairs_per_head * 4);
-    const int64_t off = s * row_stride + h * head_stride + 2 * i;
-    const float f0 = pf[4 * i], f1 = pf[4 * i + 1], f2 = pf[4 * i + 2], f3 = pf[4 * i + 3];
-    // apply_rope1 materializes the fp32 mul, then addcmul_ contracts t1*t2 + self into an
-    // FMA; replicate exactly that two-rounding sequence.
-    const float qe = __bfloat162float(qn[off]), qo_v = __bfloat162float(qn[off + 1]);
-    qo[off] = __float2bfloat16(__fmaf_rn(f1, qo_v, __fmul_rn(f0, qe)));
-    qo[off + 1] = __float2bfloat16(__fmaf_rn(f3, qo_v, __fmul_rn(f2, qe)));
-    const float ke = __bfloat162float(kn[off]), ko_v = __bfloat162float(kn[off + 1]);
-    ko[off] = __float2bfloat16(__fmaf_rn(f1, ko_v, __fmul_rn(f0, ke)));
-    ko[off + 1] = __float2bfloat16(__fmaf_rn(f3, ko_v, __fmul_rn(f2, ke)));
+namespace {
+
+// ATen v2.14.0 vectorized rms_norm geometry (layer_norm_kernel.cu): for a 128-wide bf16
+// row, warp lane l loads vec4 l and folds its squares sequentially; a shuffle-down tree
+// (16,8,4,2,1) reduces the 32 partials and the other three warps of the 128-thread block
+// contribute exact zeros. The bf16 squares are exact in fp32, so FMA contraction is
+// value-neutral there. rstd = rsqrtf(sum/128 + eps) and the store is gamma * (rstd * x),
+// the kernel's mul order, then one bf16 round.
+struct Bf16x4 {
+  __nv_bfloat16 v[4];
+};
+
+__device__ __forceinline__ float warp_sum_sq(float v) {
+#pragma unroll
+  for (int off = 16; off > 0; off >>= 1) {
+    v = __fadd_rn(v, __shfl_down_sync(0xffffffffu, v, off));
   }
+  return v;
+}
+
+// norm+rope for one tensor's row; returns the four rotated bf16 values.
+__device__ __forceinline__ Bf16x4 norm_rope_row(const Bf16x4 &x, const __nv_bfloat16 *gamma,
+                                                const float *pf, float eps) {
+  float xf[4];
+#pragma unroll
+  for (int j = 0; j < 4; j++) xf[j] = __bfloat162float(x.v[j]);
+  // sequential per-lane fold: ((v0^2 + v1^2) + v2^2) + v3^2; the bf16 squares are exact,
+  // only the adds round (ATen's online sum order).
+  float s = __fmul_rn(xf[0], xf[0]);
+#pragma unroll
+  for (int j = 1; j < 4; j++) s = __fadd_rn(s, __fmul_rn(xf[j], xf[j]));
+  s = warp_sum_sq(s);
+  s = __shfl_sync(0xffffffffu, s, 0);
+  const float rstd = rsqrtf(__fadd_rn(__fdiv_rn(s, 128.0f), eps));
+  Bf16x4 nb;
+#pragma unroll
+  for (int j = 0; j < 4; j++) {
+    const float gf = __bfloat162float(gamma[4 * (threadIdx.x & 31) + j]);
+    nb.v[j] = __float2bfloat16(__fmul_rn(gf, __fmul_rn(rstd, xf[j])));
+  }
+  // lane l holds elements 4l..4l+3, i.e. rope pairs 2l and 2l+1; each pair's pe row is
+  // 4 floats of (cos,-sin,sin,cos).
+  const int lane = threadIdx.x & 31;
+  const float4 fa = *reinterpret_cast<const float4 *>(pf + 8 * lane);
+  const float4 fb = *reinterpret_cast<const float4 *>(pf + 8 * lane + 4);
+  const float xe0 = __bfloat162float(nb.v[0]), xo0 = __bfloat162float(nb.v[1]);
+  const float xe1 = __bfloat162float(nb.v[2]), xo1 = __bfloat162float(nb.v[3]);
+  Bf16x4 out;
+  out.v[0] = __float2bfloat16(__fmaf_rn(fa.y, xo0, __fmul_rn(fa.x, xe0)));
+  out.v[1] = __float2bfloat16(__fmaf_rn(fa.w, xo0, __fmul_rn(fa.z, xe0)));
+  out.v[2] = __float2bfloat16(__fmaf_rn(fb.y, xo1, __fmul_rn(fb.x, xe1)));
+  out.v[3] = __float2bfloat16(__fmaf_rn(fb.w, xo1, __fmul_rn(fb.z, xe1)));
+  return out;
+}
+
+__global__ void rms_rope_fused_kernel(const __nv_bfloat16 *__restrict__ q,
+                                      const __nv_bfloat16 *__restrict__ k,
+                                      const float *__restrict__ pe,
+                                      const __nv_bfloat16 *__restrict__ qg,
+                                      const __nv_bfloat16 *__restrict__ kg,
+                                      __nv_bfloat16 *__restrict__ qo, __nv_bfloat16 *__restrict__ ko,
+                                      int rows, int heads, float eps) {
+  const int lane = threadIdx.x & 31;
+  const int64_t w = static_cast<int64_t>(blockIdx.x) * (blockDim.x >> 5) + (threadIdx.x >> 5);
+  if (w >= rows) return;
+  const int64_t off = w * 128;
+  const float *pf = pe + (w / heads) * 256;
+  const Bf16x4 qx = *reinterpret_cast<const Bf16x4 *>(q + off + 4 * lane);
+  const Bf16x4 kx = *reinterpret_cast<const Bf16x4 *>(k + off + 4 * lane);
+  *reinterpret_cast<Bf16x4 *>(qo + off + 4 * lane) = norm_rope_row(qx, qg, pf, eps);
+  *reinterpret_cast<Bf16x4 *>(ko + off + 4 * lane) = norm_rope_row(kx, kg, pf, eps);
+}
+
+}  // namespace
+
+extern "C" void draw_rms_rope_fused(const void *q_bf16, const void *k_bf16, const void *pe_f32,
+                                    const void *q_gamma, const void *k_gamma, void *q_out,
+                                    void *k_out, int64_t rows, int64_t heads, float eps,
+                                    cudaStream_t stream) {
+  constexpr int kWarpsPerBlock = 8;
+  const int64_t blocks = (rows + kWarpsPerBlock - 1) / kWarpsPerBlock;
+  rms_rope_fused_kernel<<<static_cast<unsigned int>(blocks), kWarpsPerBlock * 32, 0, stream>>>(
+      static_cast<const __nv_bfloat16 *>(q_bf16), static_cast<const __nv_bfloat16 *>(k_bf16),
+      static_cast<const float *>(pe_f32), static_cast<const __nv_bfloat16 *>(q_gamma),
+      static_cast<const __nv_bfloat16 *>(k_gamma), static_cast<__nv_bfloat16 *>(q_out),
+      static_cast<__nv_bfloat16 *>(k_out), static_cast<int>(rows), static_cast<int>(heads), eps);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
 /** out = bf16( bf16(x * s[c]) + sh[c] ): the mul and the add of adaln's second half as
@@ -154,20 +210,6 @@ extern "C" void draw_swiglu_act(const void *x_bf16, void *out_bf16, int64_t tota
   swiglu_act_kernel<<<static_cast<unsigned int>(blocks), kThreads, 0, stream>>>(
       static_cast<const __nv_bfloat16 *>(x_bf16), static_cast<__nv_bfloat16 *>(out_bf16),
       total, k);
-  C10_CUDA_KERNEL_LAUNCH_CHECK();
-}
-
-extern "C" void draw_rope_pairs(const void *q_norm, const void *k_norm, const void *pe_f32,
-                                void *q_out, void *k_out, int64_t total_pairs,
-                                int64_t pairs_per_head, int64_t row_stride, int64_t head_stride,
-                                cudaStream_t stream) {
-  const int64_t blocks =
-      std::min<int64_t>((total_pairs + kThreads - 1) / kThreads, 32768);
-  rope_pairs_kernel<<<static_cast<unsigned int>(blocks), kThreads, 0, stream>>>(
-      static_cast<const __nv_bfloat16 *>(q_norm), static_cast<const __nv_bfloat16 *>(k_norm),
-      static_cast<const float *>(pe_f32), static_cast<__nv_bfloat16 *>(q_out),
-      static_cast<__nv_bfloat16 *>(k_out), total_pairs, pairs_per_head, row_stride,
-      head_stride);
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 

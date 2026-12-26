@@ -132,25 +132,27 @@ TEST_CASE("adaln matches eager/adaln.py:7-10") {
 
 TEST_CASE("the CUDA rms_rope kernel is bitwise the ATen chain at the sampler's shapes") {
   if (!at::cuda::is_available()) return;
-  const int64_t s = 4148, heads = 32, hd = 128;
-  at::Tensor q = (at::randn({1, s, heads, hd}) * 2).to(at::kBFloat16).to(at::kCUDA);
-  at::Tensor k = (at::randn({1, s, heads, hd}) * 2).to(at::kBFloat16).to(at::kCUDA);
-  // The DiT's pe layout: [1, S, 1, 64, 2, 2] fp32 (the ops fixture carries the heads dim
-  // instead, which is why the fallback path exists).
-  at::Tensor pe = at::randn({1, s, 1, hd / 2, 2, 2}, at::TensorOptions().dtype(at::kFloat))
-                      .to(at::kCUDA);
-  at::Tensor q_scale = (at::rand({hd}) * 0.1).to(at::kBFloat16).to(at::kCUDA);
-  at::Tensor k_scale = (at::rand({hd}) * 0.1).to(at::kBFloat16).to(at::kCUDA);
-
   const double eps = 1e-6;
-  at::Tensor q_norm = at::rms_norm(q, {hd}, q_scale, eps);
-  at::Tensor k_norm = at::rms_norm(k, {hd}, k_scale, eps);
-  at::Tensor want_q = draw::apply_rope1(q_norm, pe);
-  at::Tensor want_k = draw::apply_rope1(k_norm, pe);
+  for (const int64_t s : {4148, 8250}) {
+    const int64_t heads = 32, hd = 128;
+    at::Tensor q = (at::randn({1, s, heads, hd}) * 2).to(at::kBFloat16).to(at::kCUDA);
+    at::Tensor k = (at::randn({1, s, heads, hd}) * 2).to(at::kBFloat16).to(at::kCUDA);
+    // The DiT's pe layout: [1, S, 1, 64, 2, 2] fp32 (the ops fixture carries the heads dim
+    // instead, which is why the fallback path exists).
+    at::Tensor pe = at::randn({1, s, 1, hd / 2, 2, 2}, at::TensorOptions().dtype(at::kFloat))
+                        .to(at::kCUDA);
+    at::Tensor q_scale = (at::rand({hd}) * 0.1).to(at::kBFloat16).to(at::kCUDA);
+    at::Tensor k_scale = (at::rand({hd}) * 0.1).to(at::kBFloat16).to(at::kCUDA);
 
-  auto [got_q, got_k] = draw::rms_rope(q, k, pe, q_scale, k_scale, eps);
-  CHECK(at::equal(got_q, want_q));
-  CHECK(at::equal(got_k, want_k));
+    at::Tensor q_norm = at::rms_norm(q, {hd}, q_scale, eps);
+    at::Tensor k_norm = at::rms_norm(k, {hd}, k_scale, eps);
+    at::Tensor want_q = draw::apply_rope1(q_norm, pe);
+    at::Tensor want_k = draw::apply_rope1(k_norm, pe);
+
+    auto [got_q, got_k] = draw::rms_rope(q, k, pe, q_scale, k_scale, eps);
+    CHECK(at::equal(got_q, want_q));
+    CHECK(at::equal(got_k, want_k));
+  }
 }
 
 TEST_CASE("zero_centered_rms matches ZeroCenteredRMSNorm (weight is scale - 1)") {

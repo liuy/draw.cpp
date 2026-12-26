@@ -62,7 +62,7 @@ void bench_m(int64_t m) {
                                                                       : "prefix=52";
   const double eps = 1e-6;
 
-  // rms_rope: draw::rms_rope = at::rms_norm x2 + draw_rope_pairs, the exact forward path.
+  // rms_rope: draw::rms_rope = one fused norm+rope launch, the exact forward path.
   at::Tensor q = at::randn({1, m, kHeads, kHeadDim}, opts);
   at::Tensor k = at::randn_like(q);
   at::Tensor pe = at::randn({1, m, 1, kHeadDim / 2, 2, 2},
