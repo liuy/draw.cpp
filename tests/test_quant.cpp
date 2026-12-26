@@ -192,6 +192,48 @@ TEST_CASE("the CUDA fused path is bitwise the ATen chain at the sampler's real s
   }
 }
 
+TEST_CASE("a non-bf16 CUDA input takes the ATen chain, not the bf16 fused kernels") {
+  if (!at::cuda::is_available()) return;
+  auto iopts = at::TensorOptions().dtype(at::kChar);
+  const int64_t m = 128, k = 512, n = 256;
+  at::Tensor x = at::randn({m, k}).to(at::kCUDA);  // fp32
+  at::Tensor w = at::randint(-127, 128, {n, k}, iopts).to(at::kCUDA);
+  at::Tensor ws = (at::rand({n, 1}) * 0.01).to(at::kCUDA);
+
+  draw::QuantLinear layer{w, ws, {}, 256, draw::QuantMode::INT8_MM};
+  at::Tensor got = layer.forward(x);
+  CHECK_EQ(drawtest::dtype_str(got.scalar_type()), drawtest::dtype_str(at::kFloat));
+
+  // Op-by-op reference on the same device; quant_rowwise runs in the input's dtype, so the
+  // fp32 chain is self-consistent and the forward must reproduce it exactly.
+  at::Tensor x_rot = draw::rotate_act(x, draw::hadamard(256, at::kCUDA, at::kFloat));
+  at::Tensor q, xs;
+  std::tie(q, xs) = draw::quant_rowwise(x_rot);
+  at::Tensor acc = draw::int8_mm(q, w.t().contiguous());
+  at::Tensor want = acc.to(at::kFloat) * (xs * ws.reshape({1, -1}));
+
+  CHECK(sizes(got) == std::vector<int64_t>({m, n}));
+  CHECK(at::equal(got, want));
+
+  // forward_swiglu on fp32 goes through the same fallback (after the plain ATen activation).
+  at::Tensor x2 = at::randn({m, 2 * k}).to(at::kCUDA);
+  at::Tensor w2 = at::randint(-127, 128, {n, k}, iopts).to(at::kCUDA);
+  at::Tensor ws2 = (at::rand({n, 1}) * 0.01).to(at::kCUDA);
+  draw::QuantLinear layer2{w2, ws2, {}, 256, draw::QuantMode::INT8_MM};
+  at::Tensor got2 = layer2.forward_swiglu(x2);
+  CHECK_EQ(drawtest::dtype_str(got2.scalar_type()), drawtest::dtype_str(at::kFloat));
+
+  at::Tensor act = draw::swiglu(x2);
+  at::Tensor x_rot2 = draw::rotate_act(act, draw::hadamard(256, at::kCUDA, at::kFloat));
+  at::Tensor q2, xs2;
+  std::tie(q2, xs2) = draw::quant_rowwise(x_rot2);
+  at::Tensor acc2 = draw::int8_mm(q2, w2.t().contiguous());
+  at::Tensor want2 = acc2.to(at::kFloat) * (xs2 * ws2.reshape({1, -1}));
+
+  CHECK(sizes(got2) == std::vector<int64_t>({m, n}));
+  CHECK(at::equal(got2, want2));
+}
+
 TEST_CASE("forward_swiglu folds the activation bitwise at the sampler's real shapes") {
   if (!at::cuda::is_available()) return;
   auto iopts = at::TensorOptions().dtype(at::kChar);

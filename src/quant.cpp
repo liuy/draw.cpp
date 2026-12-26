@@ -399,6 +399,18 @@ at::Tensor QuantLinear::forward(const at::Tensor &x) const {
     at::Tensor w_d = w_deq.to(x.dtype());
     return at::linear(x, w_d);
   }
+  // The fused CUDA kernels read bf16 payloads; anything else stays on the ATen chain,
+  // same guard as forward_swiglu.
+  if (!x.is_cuda() || x.scalar_type() != at::kBFloat16) {
+    at::Tensor x_rot = rotate_act(x.reshape({-1, k}), hadamard(group, x.device(), x.scalar_type()));
+    at::Tensor q, x_scale;
+    std::tie(q, x_scale) = quant_rowwise(x_rot);
+    at::Tensor result = int8_gemm_lt(q, w);
+    at::Tensor out = (result.to(at::kFloat) * (x_scale * w_scale.reshape({1, -1}))).to(x.dtype());
+    std::vector<int64_t> out_shape = x.sizes().vec();
+    out_shape.back() = n;
+    return out.reshape(out_shape);
+  }
 
   // int8_linear (quantization.py:1036-1042): rotate the activation into the weight's basis.
   at::Tensor x2d = x.reshape({-1, k});
@@ -406,27 +418,18 @@ at::Tensor QuantLinear::forward(const at::Tensor &x) const {
   at::Tensor h = hadamard(group, x.device(), x.scalar_type());
   at::Tensor x_rot = rotate_act(x2d, h);
 
-  at::Tensor out;
-  if (x.is_cuda()) {
-    // The fused kernels compute the identical value sequence in one pass where the ATen
-    // chain would spend several; test_quant.cpp pins them bitwise to that chain.
-    const int64_t m = x2d.size(0);
-    at::Tensor q = at::empty({m, k}, x.options().dtype(at::kChar));
-    at::Tensor x_scale = at::empty({m, 1}, x.options().dtype(at::kFloat));
-    const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
-    draw_quant_rowwise(x_rot.const_data_ptr(), q.data_ptr(), x_scale.data_ptr(), m, k, stream);
-    at::Tensor result = int8_gemm_lt(q, w);  // [M, N] int32, exact integer accumulation
-    out = at::empty({m, n}, x.options());
-    draw_rescale_int32(result.const_data_ptr(), x_scale.const_data_ptr(),
-                       w_scale.reshape({1, -1}).const_data_ptr(), out.data_ptr(), m * n, n,
-                       stream);
-  } else {
-    // CPU keeps the plain ATen chain: the exact reference the kernels are pinned against.
-    at::Tensor q, x_scale;
-    std::tie(q, x_scale) = quant_rowwise(x_rot);
-    at::Tensor result = int8_gemm_lt(q, w);
-    out = (result.to(at::kFloat) * (x_scale * w_scale.reshape({1, -1}))).to(x.dtype());
-  }
+  // The fused kernels compute the identical value sequence in one pass where the ATen
+  // chain would spend several; test_quant.cpp pins them bitwise to that chain.
+  const int64_t m = x2d.size(0);
+  at::Tensor q = at::empty({m, k}, x.options().dtype(at::kChar));
+  at::Tensor x_scale = at::empty({m, 1}, x.options().dtype(at::kFloat));
+  const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+  draw_quant_rowwise(x_rot.const_data_ptr(), q.data_ptr(), x_scale.data_ptr(), m, k, stream);
+  at::Tensor result = int8_gemm_lt(q, w);  // [M, N] int32, exact integer accumulation
+  at::Tensor out = at::empty({m, n}, x.options());
+  draw_rescale_int32(result.const_data_ptr(), x_scale.const_data_ptr(),
+                     w_scale.reshape({1, -1}).const_data_ptr(), out.data_ptr(), m * n, n,
+                     stream);
 
   std::vector<int64_t> out_shape = x.sizes().vec();
   out_shape.back() = n;
