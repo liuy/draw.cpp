@@ -232,6 +232,12 @@ TE 相逐层流式（int8 权重 CPU→GPU→fp32 反量化→算→释放，峰
   此 GPU（eager rms_rope / ATen SDPA / cuBLAS、cudnn kernel 选择）+ zlib 1.2.11（python 与
   系统同版）。换卡、换 torch/libtorch 版本、换 zlib、ComfyUI 更新（comfy_kitchen 版本变化
   可能启用 native/triton 路径）都会破坏逐位性——重跑 dump + 锚点测试 + `make bench` 重验。
+- **锚现状（第十七轮，2026-12-27）**：ComfyUI 受控升级 643 commits（3dd559d8→42fcf290，ck
+  0.2.45/aimdo 0.6.2）后，C++ 仍逐字节复现冻结基线（`draw dump sample` PNG == 16e195ec 已验）。
+  上游 `1d61dcc3` 起启用 qwen21 prefix-KV 拆分路径，python 参照数值变为 43/41 dB 级——draw.cpp
+  维持 0.36.0 语义（用户裁决见 docs/backport-eval.md）。注意：venv214 里的 python 参照重跑对
+  环境残留敏感（老栈 25 步重跑曾现 59 dB 未解漂移），锚测试一律以 C++ 输出对照冻结 PNG 字节
+  为准；`make fixtures` 重生成必须整集重跑并重验锚点。
 - **comfy_kitchen 后端可达性**：DiT 路径的 rms_rope 实际走 **eager 实现**（F.rms_norm +
   apply_rope1，即 C++ 复刻的链，M 无关逐位稳定）——cuda 后端被 registry 策略禁用
   （quant_ops.py: cu126 < cu130），triton 需 `--enable-triton-backend` opt-in。这只是 ComfyUI
