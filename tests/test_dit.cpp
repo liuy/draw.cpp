@@ -1,9 +1,9 @@
 // Step 5 e2e-level check: one full 32-block DiT forward against ComfyUI's dumped tensors
 // (tools/align/dump_dit.py: 8x8 latent, sigma = 1.0, real TE context, reference forward
 // on cuda:0 unless DRAW_ALIGN_DEVICE=cpu).
-// The 5e-2 rel-err budget is the int8/bf16 GEMM reduction-order allowance from the plan's
-// Test Design; a wrong rope sign, an unclipped K/V segment or a swapped modulation split
-// moves the output by orders of magnitude more, so this one comparison gates the whole DiT.
+// Both comparisons gate bitwise (AGENTS.md 数值对齐铁律): a wrong rope sign, an unclipped
+// K/V segment or a swapped modulation split moves the output by orders of magnitude more,
+// so this one comparison gates the whole DiT.
 #include <fstream>
 
 #include "test_util.h"
@@ -46,13 +46,13 @@ TEST_CASE("one DiT step on the GPU matches ComfyUI's reference forward") {
   // failure here localises to txt_in/img_in/pe before the 32 blocks run.
   at::Tensor xc = x.to(at::kCUDA), cc = context.to(at::kCUDA);
   auto seq = dit.build_sequence(xc, cc, {}, {});
-  CHECK(drawtest::rel_err(seq.hidden.cpu(), want_hidden, 1e-6) <= 5e-2);
+  MESSAGE("hidden bitwise: " << at::equal(seq.hidden.cpu(), want_hidden));
+  CHECK(at::equal(seq.hidden.cpu(), want_hidden));
 
   at::Tensor out = dit.forward(xc, t.to(at::kCUDA), cc);
   REQUIRE(sizes(out) == drawtest::json_ints(drawtest::load_json("dit_meta.json")["out_shape"]));
-  const double err = drawtest::rel_err(out.cpu(), want_out, 1e-6);
-  MESSAGE("DiT single-step rel err = " << err);
-  CHECK(err <= 5e-2);
+  MESSAGE("out bitwise: " << at::equal(out.cpu(), want_out));
+  CHECK(at::equal(out.cpu(), want_out));
 }
 
 TEST_CASE("img2img real-shape DiT step (M=8250) is bitwise the python sampler probe") {
