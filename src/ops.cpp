@@ -122,14 +122,26 @@ std::pair<at::Tensor, at::Tensor> rms_rope(const at::Tensor &q, const at::Tensor
 
 at::Tensor adaln(const at::Tensor &x, const at::Tensor &scale, const at::Tensor &shift, double eps) {
   // eager/adaln.py:7-10.
-  at::Tensor ln = at::layer_norm(x, at::IntArrayRef{x.size(-1)}, {}, {}, eps);
   at::Tensor s2 = 1 + scale;
+  const int64_t d = x.size(-1);
+  // The fused kernel is the ATen vectorized layer_norm geometry for 4096-wide rows
+  // (the DiT's hidden size); other widths keep the ATen chain, whose affine half the
+  // affine_add kernel already folds bitwise.
+  if (x.is_cuda() && x.is_contiguous() && s2.is_contiguous() && shift.is_contiguous() &&
+      x.scalar_type() == at::kBFloat16 && s2.scalar_type() == at::kBFloat16 &&
+      shift.scalar_type() == at::kBFloat16 && d == 4096) {
+    at::Tensor out = at::empty_like(x);
+    draw_adaln_fused(x.const_data_ptr(), s2.const_data_ptr(), shift.const_data_ptr(),
+                     out.data_ptr(), x.numel() / d, static_cast<float>(eps),
+                     at::cuda::getCurrentCUDAStream());
+    return out;
+  }
+  at::Tensor ln = at::layer_norm(x, at::IntArrayRef{d}, {}, {}, eps);
   // The mul and the add are two separately rounded ATen ops; one kernel keeps that exact
   // value sequence without the two intermediate full-tensor writes.
   if (ln.is_cuda() && ln.is_contiguous() && s2.is_contiguous() && shift.is_contiguous() &&
       ln.scalar_type() == at::kBFloat16 && s2.scalar_type() == at::kBFloat16 &&
       shift.scalar_type() == at::kBFloat16) {
-    const int64_t d = ln.size(-1);
     at::Tensor out = at::empty_like(ln);
     draw_affine_add(ln.const_data_ptr(), s2.const_data_ptr(), shift.const_data_ptr(),
                     out.data_ptr(), ln.numel(), d, at::cuda::getCurrentCUDAStream());

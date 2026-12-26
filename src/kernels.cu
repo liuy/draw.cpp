@@ -191,6 +191,116 @@ extern "C" void draw_rms_rope_fused(const void *q_bf16, const void *k_bf16, cons
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
+namespace {
+
+// ATen v2.14.0 vectorized layer_norm geometry for a 4096-wide bf16 row (adaln): a
+// (32x,4y)=128-thread block per row, each thread folding 8 vec4s (32 elements) into
+// Welford moments. nvcc's default -fmad contracts every mul+add of that chain into a
+// single-rounding FMA (torch.addcmul-verified bitwise against ATen in
+// tools/bench/probe_native_eager.py), so every step here is an explicit __fmaf_rn /
+// __fdiv_rn. Reduce: shuffle-down Welford-combine tree within each warp, then the
+// 4-warp shared-memory combine (offsets 2,1). sigma2/4096 -> rsqrtf(+eps); the store is
+// rstd * (x - mean), then the adaln affine as two separately rounded ops.
+constexpr int kLnVecs = 8;  // vec4 loads per thread = 4096 / (32x * 4y threads * 4)
+
+__device__ __forceinline__ void welford_online(float v, float &m, float &s2, float &c) {
+  const float delta = __fsub_rn(v, m);
+  c = __fadd_rn(c, 1.0f);
+  m = __fmaf_rn(delta, __fdiv_rn(1.0f, c), m);
+  s2 = __fmaf_rn(delta, __fsub_rn(v, m), s2);
+}
+
+// cuWelfordCombine(dataB, dataA) in place on B.
+__device__ __forceinline__ void welford_combine(float &mB, float &s2B, float &cB, float mA,
+                                                float s2A, float cA) {
+  const float delta = __fsub_rn(mB, mA);
+  const float count = __fadd_rn(cA, cB);
+  const float coef = __fdiv_rn(1.0f, count);
+  const float nA = __fmul_rn(cA, coef);
+  const float nB = __fmul_rn(cB, coef);
+  mB = __fmaf_rn(nB, mB, __fmul_rn(nA, mA));
+  s2B = __fmaf_rn(__fmul_rn(__fmul_rn(delta, delta), cA), nB, __fadd_rn(s2A, s2B));
+  cB = count;
+}
+
+__global__ void adaln_fused_kernel(const __nv_bfloat16 *__restrict__ x,
+                                   const __nv_bfloat16 *__restrict__ s2,
+                                   const __nv_bfloat16 *__restrict__ sh,
+                                   __nv_bfloat16 *__restrict__ out, int rows, float eps) {
+  __shared__ float buf[4][3];
+  const int thrx = threadIdx.x + threadIdx.y * 32;
+  const int64_t row = blockIdx.x;
+  if (row >= rows) return;
+  const __nv_bfloat16 *xr = x + row * 4096;
+  __nv_bfloat16 *yr = out + row * 4096;
+
+  float m = 0.0f, s2v = 0.0f, c = 0.0f;
+#pragma unroll
+  for (int kk = 0; kk < kLnVecs; kk++) {
+    const Bf16x4 v4 = *reinterpret_cast<const Bf16x4 *>(xr + 4 * (thrx + 128 * kk));
+#pragma unroll
+    for (int j = 0; j < 4; j++) welford_online(__bfloat162float(v4.v[j]), m, s2v, c);
+  }
+  for (int off = 16; off > 0; off >>= 1) {
+    const float pm = __shfl_down_sync(0xffffffffu, m, off);
+    const float ps = __shfl_down_sync(0xffffffffu, s2v, off);
+    const float pc = __shfl_down_sync(0xffffffffu, c, off);
+    welford_combine(m, s2v, c, pm, ps, pc);
+  }
+  // inter-warp: only lane 0 of each warp carries its warp total; upper warps write the
+  // shared slots, lower warps merge, exactly the layer_norm_kernel.cu loop.
+  for (int off = 2; off > 0; off >>= 1) {
+    if (threadIdx.x == 0 && threadIdx.y >= off && threadIdx.y < 2 * off) {
+      buf[threadIdx.y - off][0] = m;
+      buf[threadIdx.y - off][1] = s2v;
+      buf[threadIdx.y - off][2] = c;
+    }
+    __syncthreads();
+    if (threadIdx.x == 0 && threadIdx.y < off) {
+      welford_combine(m, s2v, c, buf[threadIdx.y][0], buf[threadIdx.y][1], buf[threadIdx.y][2]);
+    }
+    __syncthreads();
+  }
+  if (threadIdx.x == 0 && threadIdx.y == 0) {
+    // compute_stats divides by N before returning; rstd comes from the divided value.
+    buf[0][0] = m;
+    buf[0][1] = __fdiv_rn(s2v, 4096.0f);
+  }
+  __syncthreads();
+  const float mean = buf[0][0];
+  const float rstd = rsqrtf(__fadd_rn(buf[0][1], eps));
+#pragma unroll
+  for (int kk = 0; kk < kLnVecs; kk++) {
+    const int vec = thrx + 128 * kk;
+    const Bf16x4 v4 = *reinterpret_cast<const Bf16x4 *>(xr + 4 * vec);
+    Bf16x4 o4;
+#pragma unroll
+    for (int j = 0; j < 4; j++) {
+      const float xf = __bfloat162float(v4.v[j]);
+      const __nv_bfloat16 ln = __float2bfloat16(__fmul_rn(rstd, __fsub_rn(xf, mean)));
+      const int64_t col = 4 * vec + j;
+      const __nv_bfloat16 mu = __float2bfloat16(
+          __fmul_rn(__bfloat162float(ln), __bfloat162float(s2[col])));
+      o4.v[j] = __float2bfloat16(
+          __fadd_rn(__bfloat162float(mu), __bfloat162float(sh[col])));
+    }
+    *reinterpret_cast<Bf16x4 *>(yr + 4 * vec) = o4;
+  }
+}
+
+}  // namespace
+
+extern "C" void draw_adaln_fused(const void *x_bf16, const void *s2_bf16, const void *shift_bf16,
+                                 void *out_bf16, int64_t rows, float eps, cudaStream_t stream) {
+  if (rows == 0) return;
+  const dim3 threads(32, 4);
+  adaln_fused_kernel<<<static_cast<unsigned int>(rows), threads, 0, stream>>>(
+      static_cast<const __nv_bfloat16 *>(x_bf16), static_cast<const __nv_bfloat16 *>(s2_bf16),
+      static_cast<const __nv_bfloat16 *>(shift_bf16), static_cast<__nv_bfloat16 *>(out_bf16),
+      static_cast<int>(rows), eps);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
 /** out = bf16( bf16(x * s[c]) + sh[c] ): the mul and the add of adaln's second half as
  *  two separately rounded ATen ops, one pass. */
 __global__ void affine_add_kernel(const __nv_bfloat16 *__restrict__ x, const __nv_bfloat16 *__restrict__ s,
@@ -204,6 +314,7 @@ __global__ void affine_add_kernel(const __nv_bfloat16 *__restrict__ x, const __n
     out[i] = __float2bfloat16(__fadd_rn(__bfloat162float(m), __bfloat162float(sh[c])));
   }
 }
+
 extern "C" void draw_swiglu_act(const void *x_bf16, void *out_bf16, int64_t total, int64_t k,
                                 cudaStream_t stream) {
   const int64_t blocks = std::min<int64_t>((total + kThreads - 1) / kThreads, 32768);

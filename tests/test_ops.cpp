@@ -155,6 +155,26 @@ TEST_CASE("the CUDA rms_rope kernel is bitwise the ATen chain at the sampler's s
   }
 }
 
+TEST_CASE("the fused adaln kernel is bitwise the ATen chain at the sampler's shapes") {
+  if (!at::cuda::is_available()) return;
+  for (const int64_t m : {4148, 8250}) {
+    at::Tensor x = (at::randn({1, m, 4096}) * 2).to(at::kBFloat16).to(at::kCUDA);
+    at::Tensor scale = (at::rand({1, 1, 4096}) * 2).to(at::kBFloat16).to(at::kCUDA);
+    at::Tensor shift = (at::rand({1, 1, 4096}) * 2).to(at::kBFloat16).to(at::kCUDA);
+    at::Tensor want = at::layer_norm(x, {4096}, {}, {}, 1e-6) * (1 + scale) + shift;
+    at::Tensor got = draw::adaln(x, scale, shift, 1e-6);
+    CHECK(at::equal(got, want));
+  }
+  // prefix shapes run the same kernel on fewer rows
+  for (const int64_t p : {4154, 52}) {
+    at::Tensor x = (at::randn({1, p, 4096}) * 2).to(at::kBFloat16).to(at::kCUDA);
+    at::Tensor scale = (at::rand({1, 1, 4096}) * 2).to(at::kBFloat16).to(at::kCUDA);
+    at::Tensor shift = (at::rand({1, 1, 4096}) * 2).to(at::kBFloat16).to(at::kCUDA);
+    at::Tensor want = at::layer_norm(x, {4096}, {}, {}, 1e-6) * (1 + scale) + shift;
+    CHECK(at::equal(draw::adaln(x, scale, shift, 1e-6), want));
+  }
+}
+
 TEST_CASE("zero_centered_rms matches ZeroCenteredRMSNorm (weight is scale - 1)") {
   const auto &f = ops_fixture();
   at::Tensor got = draw::zero_centered_rms(f.load("zc_x"), f.load("zc_weight"), 1e-6);

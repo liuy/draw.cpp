@@ -35,6 +35,13 @@ void draw_rms_rope_fused(const void *q_bf16, const void *k_bf16, const void *pe_
 /** adaln's mul + add (bf16 x * bf16 s + bf16 shift) in one pass, bitwise ATen. */
 void draw_affine_add(const void *x_bf16, const void *s_bf16, const void *sh_bf16, void *out_bf16,
                      int64_t total, int64_t d, cudaStream_t stream);
+/** Full adaln in one launch: x bf16 [rows, 4096] contiguous, s2/shift bf16 [4096].
+ *  Replicates the ATen v2.14.0 vectorized layer_norm (Welford with -fmad single-rounding
+ *  FMAs, warp shuffle-down tree, 4-warp shared combine) and the affine mul+add in the
+ *  same pass - bitwise the ATen chain with one memory pass. */
+void draw_adaln_fused(const void *x_bf16, const void *s2_bf16, const void *shift_bf16,
+                      void *out_bf16, int64_t rows, float eps, cudaStream_t stream);
+
 /** Number of compiled CUTLASS tile configs for the fused-scale int8 GEMM. */
 int draw_scaled_mm_num_configs(void);
 /** bf16 out [M,N] = (int8 a [M,K] @ int8 w [N,K]^T) * xs[m] * ws[n], the scales fp32
