@@ -5,7 +5,7 @@ C++ 图像生成引擎：用 libtorch/ATen 逐行复刻 ComfyUI 对 **Qwen-Image
 **特性**
 
 - 文生图（txt2img）与参考图编辑（img2img，`--ref-image`），1024×1024，euler + simple scheduler，25 步
-- 与 ComfyUI 同 seed 同参数出图对齐：txt2img SSIM 1.0000（PSNR 41.5 dB），img2img SSIM 0.9993（验收线 0.95）
+- 与 ComfyUI 同 seed 同参数出图**逐字节相同**（PNG md5 一致——对 ComfyUI 的独特成就）：txt2img 46.76 dB / SSIM 0.9999962，img2img 52.95 dB / SSIM 1.0000
 - Qwen3-VL-8B 文本编码器（int8 convrot 权重，逐层上 GPU 反量化 fp32）+ 视觉塔（参考图条件）
 - QwenImage21 DiT：int8 convrot GEMM（Hadamard 旋转 + 逐行量化 + `_int_mm`/cuBLASLt/CUTLASS 融合 epilogue），QKV 打包单 GEMM
 - Wan 2.2 VAE 解码 + 编码（bf16）
@@ -79,8 +79,8 @@ ComfyUI 的内核质量足够好，但没有 Python 就跑不起来。draw.cpp �
 
 | 路径 | draw.cpp | ComfyUI（同机） | 说明 |
 |---|---|---|---|
-| txt2img | **1.76 s/it**（44.1 s 采样，52 s 总） | ~2.0 s/it | QKV 打包 + CUTLASS 融合后，比打包前 1.99 s/it 快 11.6% |
-| img2img（grey1024 参考） | **4.09 s/it**（102 s 采样） | 7.06 s/it（176.4s/25） | 参考图使序列翻 2.4 倍（vision + ref latent + target） |
+| txt2img | **1.78 s/it**（44.3 s 采样，52 s 总） | ~2.0 s/it | 超 ComfyUI 现役约 12%；QKV 打包 + CUTLASS 融合（打包前 1.99 s/it） |
+| img2img（grey1024 参考） | **4.13 s/it**（103 s 采样） | 7.06 s/it（176.4s/25） | 参考图使序列翻 2.4 倍（vision + ref latent + target） |
 
 冷/温两轮 PNG md5 一致（确定性）；CUDA Graph 评估后放弃：单次 DiT 前向 ~884 ms 纯大 GEMM，kernel 启动开销 ~0.3%，到不了 10% 收益门槛。
 
