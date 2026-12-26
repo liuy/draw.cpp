@@ -147,3 +147,53 @@ doctest 也无法 stringify `at::ScalarType`（enum 的 `operator<<` 让 binary 
 - 纯文生图（`tests/fixtures/workflow_txt2img.json`，**不带参考图**）同 seed 出图 vs ComfyUI：SSIM ≥0.95。
 - 分层容差：tokenizer 逐 id、TE context ≤1e-3、DiT 单步 ≤5e-2、VAE PSNR ≥40dB、sigmas/noise 逐位。
 - 速度 ≤2.2s/it（ComfyUI eager 基线 ~2s/it，带参考图工作流 69-75s 是保守上界）。
+
+## img2img（第五轮实测笔记，2026-12-26）
+
+### 视觉塔（qwen35.py + qwen_vl.py 移植的坑）
+- **image_grid_thw 是 (n_images, 3)**，行 = (t, h, w)；不是 (1, gh, gw)。下游全部走
+  `grid[0][1]` 取 gh。vision_meta.json 的 "grid" 存的是值列表 [1,64,64]。
+- **interpolated pos_embed 走 bf16**（qwen35.py:652 用模块权重自身 dtype 造 weight_tensor），
+  lookup 与四角求和都在 bf16，最后加进 fp32 hidden 才提升——全 fp32 会差 0.087。
+- **rot_pos_emb 的坐标展开必须逐维对齐 python**：row_idx 是 (mh,1,ms,1)、col_idx 是
+  (1,mw,1,ms)——expand 从左侧补维，C++ 里写成 3 维 (mh,ms,1) 会静默错位（嵌段/行内互换）。
+- **freq_table[pos_ids] 是索引**，得到 (tokens, 2, 18)；C++ 的 stack 必须用 dim=1，
+  用 dim=-1 会变成 (tokens,18,2) 行内交错，rope 全错（误差量级 ~60）。
+- **SDPA 输出 (B, heads, T, D) 要先 transpose(1,2) 再 reshape**——直接 reshape (T, hid)
+  会把 token 打乱，merged rel err 3.5 这种量级基本都是这个病。
+- 主 merger 的 LayerNorm 在 2x2 reshape **之前**（over 1152）；deepstack merger 在 reshape
+  **之后**（over 4608, postshuffle）。两者不一样。
+
+### TE 图像路径（qwen_vl.py:91-114 / qwen3vl.py / qwen_image21.py）
+- **deepstack 注入在 LLM 第 0/1/2 层之后**（llama.py:1006-1008 `i < len(deepstack_embeds)`），
+  不是视觉塔的 8/16/24——那三个数字只选哪些视觉块产出特征。
+- **vision span 的大小是 merged 数（1024）**，不是 patch 数（4096）。
+  qwen_vl 的 `end = e["size"] + start`，size 来自 embeds_info。
+- **<|image_pad|> 的 embedding 行不进序列**：python 的 tokens_temp 不含 dict 项，
+  splice 是 cat([:ind], merged, [ind+1:])。保留 pad 行会多一行（1097 vs 1096）。
+- 交错 MRoPE（llama.py:532-541）：T 铺满 64 维，H 覆盖 1::3、W 覆盖 2::3（前 60），
+  60..63 保持 T。测试的期望值必须含 inv_freq[d] = theta^(-d/64)，只有 dim 0 是纯位置。
+- 图像模板：`<image1><|vision_start|><|image_pad|><|vision_end|>`（无空格），pad 的
+  raw index == 展开后的 span start；slot = start - 14（prefix）= 8。
+- position_ids 构造可逐位对拍（fixture diff = 0）；context rel ≤ 1e-3。
+
+### VAE 编码器（vae2_2.py Encoder3d）
+- **bf16 编码链不可逐位复现**：同机同权重同输入，python 重跑 vs fixture 差 19.9 abs
+  （cudnn kernel 选择），C++ 移植差 0.06——比参照自身的 run-to-run 噪声小 300 倍。
+  这条链的门只能设 rel ≤ 1e-2，1e-3 是假门。
+- 编码器跑 5D（AvgDown3D 需要时间轴做零填充）；权重要保持 5D（load_conv drop_t=false），
+  4D 权重喂 conv3d 会报 padding 维度错误。
+- encoder.conv1 in_channels=4：RGB 输入由 sd.py pad_channel_value=1.0 补不透明 alpha
+  （在 process_input 的 *2-1 之前）。
+- Down 组结构：组 0-3 有 Resample（pad(0,1,0,1)+conv stride2），组 4 无；
+  downsample3d 的 time_conv 在 feat_cache=None 时整段跳过，downsample2d/3d 数学等价。
+- ref_latents 进 DiT 前**必须 process_latent_in**（model_base.py:2633-2637）；
+  空目标 latent 跳 process_in 的规则只管 target。
+
+### e2e 数字（4060Ti）
+- img2img（grey1024, seed42, 25 步）：SSIM 0.9993 / PSNR 33.9 dB，4.09 s/it；
+  ComfyUI 同工作流 ~6.9 s/it（prefix cache 关闭的 dump 路径）。
+- txt2img：1.76 s/it（QKV 打包 + CUTLASS 之后），比 1.99 基线 -11.6%。
+- **CUDA Graph 放弃**：44.3s/50 次 forward ≈ 884ms/forward，纯大 GEMM 计算；
+  ~500 kernel × 5µs ≈ 2.5ms/forward ≈ 0.3%——到不了 10% 门槛，带数据放弃。
+- 非 1024 参考图需要 lanczos：pipeline 里显式报错拒绝，未实现。
