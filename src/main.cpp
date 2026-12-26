@@ -19,6 +19,7 @@
 #include <torch/torch.h>
 
 #include "cli.h"
+#include "image.h"
 #include "pipeline.h"
 #include "safetensors.h"
 #include "serve.h"
@@ -70,7 +71,8 @@ void usage() {
       "draw %s - Qwen-Image-2.1 image generation\n"
       "usage:\n"
       "  draw gen -p PROMPT [-n NEG] [-o out.png] [--width N] [--height N]\n"
-      "             [--steps N] [--cfg F] [--seed N] [--models-dir DIR] [--device D]\n"
+      "             [--steps N] [--cfg F] [--seed N] [--ref-image PATH]\n"
+      "             [--models-dir DIR] [--device D]\n"
       "  draw info [--models-dir DIR]\n"
       "  draw dump {tokens,te,dit,vae,sample} --out-dir DIR [same gen options]\n"
       "  draw serve [--host H --port N] [--models-dir DIR]\n",
@@ -109,6 +111,11 @@ void cmd_gen(GenArgs a) {
   p.steps = a.steps;
   p.cfg = a.cfg;
   p.seed = a.seed;
+  if (!a.ref_image.empty()) {
+    p.ref_image = draw::load_png_rgb(a.ref_image);
+    p.width = static_cast<int>(p.ref_image.size(2));
+    p.height = static_cast<int>(p.ref_image.size(1));
+  }
   draw::Pipeline pipeline(models_dir(a.models), tokenizer_dir(models_dir(a.models)),
                           at::Device(a.device == "cpu" ? at::kCPU : at::kCUDA));
   const draw::GenResult r = pipeline.generate(p);

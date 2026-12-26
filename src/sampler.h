@@ -18,6 +18,10 @@ struct SampleParams {
   int width = 1024, height = 1024, steps = 25;
   double cfg = 1.0;
   int64_t seed = 0;
+  // Reference image, [1, H, W, 3] fp32 0-1 on the CPU (LoadImage's layout). Undefined
+  // means txt2img; the pipeline resizes to the node's 1024-resolution grid, runs it
+  // through the vision tower and the VAE, and splices both into the sequence.
+  at::Tensor ref_image;
 };
 
 /**

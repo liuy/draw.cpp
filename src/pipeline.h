@@ -14,6 +14,7 @@
 #include "te.h"
 #include "tokenizer.h"
 #include "vae.h"
+#include "vision.h"
 
 namespace draw {
 

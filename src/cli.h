@@ -15,6 +15,7 @@ struct GenArgs {
   std::string out = "draw.png", models, device = "cuda";
   std::string out_dir;  // dump target directory
   int side = 8;         // dit/vae dump latent side
+  std::string ref_image;  // --ref-image path; empty means txt2img
 };
 
 /** Parses the option tail of `gen` (or of `dump`, with dump_mode). In dump mode -o/--out

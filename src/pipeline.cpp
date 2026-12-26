@@ -103,19 +103,77 @@ GenResult Pipeline::generate(const SampleParams &params) {
   if (params.width % 16 != 0 || params.height % 16 != 0) {
     throw std::runtime_error("width and height must be multiples of 16 (latent /16)");
   }
+  const bool has_ref = params.ref_image.defined() && params.ref_image.numel() > 0;
   GenResult res;
   res.seed = params.seed;
   const int64_t lh = params.height / 16, lw = params.width / 16;
-
   // TE phase: both prompts, streaming int8 -> fp32 layers (D4), context after the slice.
+  // With a reference image the vision tower (bf16 weights, fp32 compute) and one VAE
+  // encode join the phase; both drop before the DiT lands (D4's peak = one component).
   auto t0 = std::chrono::steady_clock::now();
   enter(Stage::TE);
-  const std::vector<int32_t> pos_ids = tokenize_prompt(tok_, params.prompt);
-  const std::vector<int32_t> neg_ids = tokenize_prompt(tok_, params.negative);
-  const at::Tensor ctx_pos = te_slice_context(te_->encode(pos_ids).hidden, pos_ids);
-  const at::Tensor ctx_neg = te_slice_context(te_->encode(neg_ids).hidden, neg_ids);
+  // The reference side of TextEncodeQwenImage21.execute (nodes_qwen.py:149-173): the
+  // image is resized to resolution^2 at 32-multiples - the identity for the 1024 fixture,
+  // and every other size is rejected until a lanczos resize exists here.
+  std::vector<int32_t> pos_ids, neg_ids;
+  std::vector<int> slots;
+  at::Tensor ctx_pos, ctx_neg, ref_latent_raw, grid;
+  if (has_ref) {
+    at::Tensor ref_rgb = params.ref_image;
+    const int64_t h = ref_rgb.size(1), w = ref_rgb.size(2);
+    const auto round32 = [](double v) {
+      return (std::llround(v / 32.0)) * 32;
+    };
+    const int64_t rw = std::max<int64_t>(32, round32(std::sqrt(1024.0 * 1024.0 * static_cast<double>(w) / h)));
+    const int64_t rh = std::max<int64_t>(32, round32(std::sqrt(1024.0 * 1024.0 * static_cast<double>(h) / w)));
+    if (rw != w || rh != h) {
+      throw std::runtime_error("reference image must already be " + std::to_string(rw) + "x" +
+                               std::to_string(rh) + " (the lanczos resize is not implemented; the " +
+                               "1024x1024 acceptance path needs none)");
+    }
+    // process_qwen2vl_images + the tower: the merged rows and deepstack features.
+    auto [patches, g] = vision_preprocess(ref_rgb, VisionConfig{});
+    grid = g.to(device_);
+    {
+      Qwen3VLVisionModel vision(VisionConfig{}, device_, *te_file_);
+      VisionOutput vout = vision.forward(patches.to(device_), grid);
+      pos_ids = tokenize_prompt_with_image(tok_, params.prompt);
+      neg_ids = tokenize_prompt_with_image(tok_, params.negative);
+      const auto span = [](const std::vector<int32_t> &ids) {
+        for (size_t i = 0; i < ids.size(); i++) {
+          if (ids[i] == kImagePad) return static_cast<int64_t>(i);
+        }
+        throw std::runtime_error("no image pad in the tokenized prompt");
+      };
+      TEImageInput in;
+      in.start = span(pos_ids);
+      in.grid = grid;
+      in.merged = vout.merged;
+      in.deepstack = vout.deepstack;
+      const int64_t merged = vout.merged.size(0);
+      TEContext p = te_slice_context_with_images(te_->encode(pos_ids, {}, &in).hidden, pos_ids,
+                                                 {{in.start, merged}});
+      TEContext n = te_slice_context_with_images(te_->encode(neg_ids, {}, &in).hidden, neg_ids,
+                                                 {{span(neg_ids), merged}});
+      if (p.slots != n.slots) throw std::runtime_error("pos/neg image slots diverged");
+      slots = p.slots;
+      ctx_pos = p.context;
+      ctx_neg = n.context;
+    }
+    // vae.encode(s) on the same resized pixels (nodes_qwen.py:173): RGB grows an opaque
+    // alpha channel inside encode; process_latent_in lands right before the DiT sees it.
+    at::Tensor pixels = ref_rgb.permute({0, 3, 1, 2}).to(device_);
+    pixels = at::constant_pad_nd(pixels, {0, 0, 0, 0, 0, static_cast<int64_t>(4) - pixels.size(1)}, 1.0);
+    pixels = pixels * 2.0 - 1.0;
+    VAE enc_vae(VAEConfig{}, device_, *vae_file_);
+    ref_latent_raw = enc_vae.encode(pixels);
+  } else {
+    pos_ids = tokenize_prompt(tok_, params.prompt);
+    neg_ids = tokenize_prompt(tok_, params.negative);
+    ctx_pos = te_slice_context(te_->encode(pos_ids).hidden, pos_ids);
+    ctx_neg = te_slice_context(te_->encode(neg_ids).hidden, neg_ids);
+  }
   res.te_ms = ms_since(t0);
-
   // DiT + sampling phase. The DiT build (6.9 GB copy + WT transpose) is part of this
   // phase's timing: it happens once per image, per plan D4.
   t0 = std::chrono::steady_clock::now();
@@ -124,22 +182,24 @@ GenResult Pipeline::generate(const SampleParams &params) {
   // empty-latent shift), so sampling runs in the VAE's own latent space (D1).
   at::Tensor noise = make_noise(params.seed, {1, 64, lh, lw}).to(device_);
   const std::vector<double> sigmas = simple_sigmas(0.69, params.steps);
+  // model_base.py:2633-2637: extra_conds runs process_latent_in on each reference; the
+  // diffusion model consumes it cast like everything else.
+  std::vector<at::Tensor> ref_latents;
+  if (has_ref) ref_latents.push_back(QwenImage21Latent::process_in(ref_latent_raw).to(at::kBFloat16));
   auto denoise = [&](const at::Tensor &x, double sigma, const at::Tensor &ctx) {
     at::Tensor t = at::tensor({sigma}, x.options());
-    at::Tensor out = dit_->forward(x.to(at::kBFloat16), t, ctx.to(at::kBFloat16));
+    at::Tensor out = dit_->forward(x.to(at::kBFloat16), t, ctx.to(at::kBFloat16), ref_latents, slots);
     return x - out.to(at::kFloat) * sigma;  // CONST.calculate_denoised
   };
   res.latent_raw = sample(denoise, ctx_pos, ctx_neg, noise, sigmas, params.cfg);
   res.latent = QwenImage21Latent::process_out(res.latent_raw);
   res.sample_ms = ms_since(t0);
-
   // VAE phase.
   t0 = std::chrono::steady_clock::now();
   enter(Stage::VAE);
   at::Tensor img = vae_->decode(res.latent).to(at::kFloat).cpu();
   res.vae_ms = ms_since(t0);
   release_all();
-
   img = (img + 1.0) / 2.0;  // sd.py:513 process_output, clamped at the PNG encode
   res.png = encode_png(img);
   return res;

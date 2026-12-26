@@ -32,6 +32,7 @@ from safetensors.torch import save_file  # noqa: E402
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 OUTDIR = os.path.join(ROOT, "tests", "fixtures", "large")
 WORKFLOW = os.path.join(ROOT, "tests", "fixtures", "workflow_txt2img.json")
+REF_IMAGE = os.path.join(os.path.expanduser("~/apps/ComfyUI"), "input", "grey1024.png")
 
 
 def latent_mean():
@@ -49,14 +50,57 @@ def latent_std():
     return lf.latents_std.view(1, -1, 1, 1).float()
 
 
-def prompts_from_workflow():
-    with open(WORKFLOW) as f:
+def prompts_from_workflow(path=None):
+    with open(path or WORKFLOW) as f:
         wf = json.load(f)
     te_node = next(v for v in wf.values() if v["class_type"] == "TextEncodeQwenImage21")
     sampler_node = next(v for v in wf.values() if v["class_type"] == "KSampler")
     s = sampler_node["inputs"]
     return (te_node["inputs"]["prompt"], te_node["inputs"]["negative_prompt"],
             s["seed"], s["steps"], s["cfg"])
+
+
+def encode_with_ref(clip, pos_text, neg_text):
+    """TextEncodeQwenImage21.execute's conditioning: the vision block in both prompts and
+    the raw vae.encode mu as reference_latents (nodes_qwen.py:149-181)."""
+    import math
+
+    import comfy.utils
+    from PIL import Image
+
+    import nodes
+
+    img = Image.open(REF_IMAGE).convert("RGB")
+    import numpy as np
+
+    image = torch.from_numpy(np.array(img).astype("float32") / 255.0).unsqueeze(0)
+    samples = image[:1].movedim(-1, 1)
+    ratio = samples.shape[3] / samples.shape[2]
+    width = round(math.sqrt(1024 * 1024 * ratio) / 32) * 32
+    height = round(math.sqrt(1024 * 1024 / ratio) / 32) * 32
+    width, height = max(32, width), max(32, height)
+    if (width, height) == (samples.shape[3], samples.shape[2]):
+        s = image[:1]
+    else:
+        s = comfy.utils.common_upscale(samples, width, height, "lanczos", "disabled").movedim(1, -1)
+    rgb = s[:, :, :, :3].clone()
+    images_vl = [rgb]
+    vae_sd = comfy.utils.load_torch_file(comfy_env.VAE_PATH)
+    vae = comfy.sd.VAE(sd=vae_sd)
+    with torch.no_grad():
+        ref_latent = vae.encode(s)
+    del vae
+
+    import node_helpers
+
+    out = {}
+    for tag, text in (("pos", pos_text), ("neg", neg_text)):
+        tokens = clip.tokenize(text, images=images_vl, prevent_empty_text=True)
+        cond = clip.encode_from_tokens_scheduled(tokens)
+        cond = node_helpers.conditioning_set_values(cond, {"reference_latents": [ref_latent]},
+                                                    append=True)
+        out[tag] = cond
+    return out["pos"], out["neg"]
 
 
 def save_png(image, path):
@@ -136,23 +180,33 @@ def main():
     ap.add_argument("--cfg", type=float, default=None, help="default: the workflow's cfg")
     ap.add_argument("--seed", type=int, default=None, help="default: the workflow's seed")
     ap.add_argument("--size", type=int, default=1024)
-    ap.add_argument("--tag", default="full")
+    ap.add_argument("--tag", default=None, help="default: full, or fullref with --ref")
     ap.add_argument("--runs", type=int, default=2, help="2 stores a run-to-run noise floor")
     ap.add_argument("--no-vae", action="store_true")
+    ap.add_argument("--ref", action="store_true",
+                    help="the reference-image workflow: grey1024 conditions both the TE and the DiT")
     args = ap.parse_args()
+    if args.ref:
+        if args.tag is None:
+            args.tag = "fullref"
 
     device = comfy_env.setup()
     import comfy.sd  # noqa: E402
 
-    pos_text, neg_text, wf_seed, wf_steps, wf_cfg = prompts_from_workflow()
+    wf_path = os.path.join(ROOT, "tests", "fixtures",
+                           "workflow_reference.json" if args.ref else "workflow_txt2img.json")
+    pos_text, neg_text, wf_seed, wf_steps, wf_cfg = prompts_from_workflow(wf_path)
     seed = wf_seed if args.seed is None else args.seed
     steps = wf_steps if args.steps is None else args.steps
     cfg = wf_cfg if args.cfg is None else args.cfg
 
     t_te = time.perf_counter()
     clip = comfy_env.load_clip()
-    pos = comfy_env.encode(clip, pos_text)
-    neg = comfy_env.encode(clip, neg_text)
+    if args.ref:
+        pos, neg = encode_with_ref(clip, pos_text, neg_text)
+    else:
+        pos = comfy_env.encode(clip, pos_text)
+        neg = comfy_env.encode(clip, neg_text)
     te_ms = (time.perf_counter() - t_te) * 1000.0
     del clip  # 8-9 GB of TE weights; free before the diffusion model loads
 
@@ -168,6 +222,8 @@ def main():
 
     result = {}
     timings = {"te_ms": te_ms, "sample_ms": sample_ms}
+    if args.tag is None:
+        args.tag = "full"
 
     os.makedirs(OUTDIR, exist_ok=True)
     # "latent_raw" is the sampler's own space (the C++ sampler compares in it); "latent"
@@ -179,6 +235,8 @@ def main():
                "latent": (latents[0] * latent_std() + latent_mean()).contiguous(),
                "context_pos": pos[0][0].detach().float().cpu().contiguous(),
                "context_neg": neg[0][0].detach().float().cpu().contiguous()}
+    if args.ref:
+        tensors["ref_latent"] = pos[0][1]["reference_latents"][0].detach().float().cpu()
     for key in ("x_bf16", "t_bf16", "ctx_bf16", "out_bf16", "x_fp32", "den_fp32"):
         if key in capture:
             tensors[key] = capture[key].contiguous()
@@ -201,7 +259,8 @@ def main():
             image = vae.decode((latents[0] * latent_std() + latent_mean()).to(device))
         timings["vae_ms"] = (time.perf_counter() - t_vae) * 1000.0
         # vae.decode returns (B,H,W,C) float in [0,1]; SaveImage stores HWC uint8.
-        png_path = os.path.join(OUTDIR, "baseline.png" if args.tag == "full" else f"{args.tag}.png")
+        png_path = os.path.join(OUTDIR, {"full": "baseline.png", "fullref": "baseline_ref.png"}.get(
+            args.tag, f"{args.tag}.png"))
         save_png(image, png_path)
         result["png_path"] = png_path
         timings["image_shape"] = list(image.shape)
@@ -209,7 +268,7 @@ def main():
     meta = {
         "steps": steps, "cfg": cfg, "seed": seed, "size": args.size,
         "sampler": "euler", "scheduler": "simple", "denoise": 1.0,
-        "prompt_source": "workflow_txt2img.json",
+        "prompt_source": "workflow_reference.json" if args.ref else "workflow_txt2img.json",
         "timings": timings,
         **result,
     }

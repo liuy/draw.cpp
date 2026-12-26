@@ -18,6 +18,7 @@
 #include <httplib.h>
 #include <nlohmann/json.hpp>
 
+#include "image.h"
 #include "pipeline.h"
 #include "version.h"
 
@@ -35,6 +36,25 @@ std::string timestamp() {
 }
 
 void log_line(const std::string &msg) { std::fprintf(stderr, "%s %s\n", timestamp().c_str(), msg.c_str()); }
+
+std::vector<uint8_t> base64_decode(const std::string &text) {
+  static const std::string table = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  std::vector<uint8_t> out;
+  out.reserve(text.size() / 4 * 3);
+  int acc = 0, bits = 0;
+  for (char c : text) {
+    if (c == '=' || c == '\n' || c == '\r') continue;
+    const size_t v = table.find(c);
+    if (v == std::string::npos) throw std::runtime_error("invalid base64 character");
+    acc = (acc << 6) | static_cast<int>(v);
+    bits += 6;
+    if (bits >= 8) {
+      bits -= 8;
+      out.push_back(static_cast<uint8_t>((acc >> bits) & 0xff));
+    }
+  }
+  return out;
+}
 
 std::string base64(const std::vector<uint8_t> &raw) {
   static const char *table = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -78,6 +98,7 @@ struct GenRequest {
   int width = 1024, height = 1024, steps = 25;
   double cfg = 2.5;
   int64_t seed = -1;  // < 0: pick one from random_device
+  std::vector<std::string> images;  // base64 PNGs; the first one is the reference
 };
 
 /** D6's validation table; a violation becomes a 400 with OpenAI's error shape. */
@@ -151,6 +172,11 @@ int serve(const std::string &models_dir, const std::string &tokenizer_dir,
       if (body.contains("steps")) r.steps = body["steps"].get<int>();
       if (body.contains("cfg")) r.cfg = body["cfg"].get<double>();
       if (body.contains("seed")) r.seed = body["seed"].get<int64_t>();
+      if (body.contains("images") && body["images"].is_array()) {
+        for (const auto &img : body["images"]) {
+          r.images.push_back(img.get<std::string>());
+        }
+      }
     } catch (const std::exception &e) {
       res.status = 400;
       res.set_content(error_json(std::string("invalid JSON body: ") + e.what(), "invalid_request_error").dump(),
@@ -170,6 +196,11 @@ int serve(const std::string &models_dir, const std::string &tokenizer_dir,
     }
     SampleParams p;
     p.prompt = r.prompt;
+    if (!r.images.empty()) {
+      p.ref_image = decode_png_rgb(base64_decode(r.images[0]));
+      p.width = static_cast<int>(p.ref_image.size(2));
+      p.height = static_cast<int>(p.ref_image.size(1));
+    }
     p.negative = r.negative;
     p.width = r.width;
     p.height = r.height;
