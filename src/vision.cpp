@@ -146,11 +146,13 @@ Qwen3VLVisionModel::Qwen3VLVisionModel(const VisionConfig &cfg, at::Device devic
 
 at::Tensor Qwen3VLVisionModel::deepstack_merger(int i, const at::Tensor &x) const {
   // Qwen3VLDeepstackMerger (qwen3vl.py:34-36): LayerNorm AFTER the 2x2 reshape.
+  // F.gelu's default is erf - unlike the block MLPs, which pass approximate="tanh".
+  (void)i;
   const Merger &m = deepstack_mergers_[i];
   const int64_t merge_dim =
       static_cast<int64_t>(cfg_.hidden) * cfg_.spatial_merge * cfg_.spatial_merge;
   at::Tensor h = at::layer_norm(x.view({-1, merge_dim}), {merge_dim}, m.norm_w, m.norm_b, 1e-6);
-  return at::linear(at::gelu(at::linear(h, m.fc1_w, m.fc1_b), "tanh"), m.fc2_w, m.fc2_b);
+  return at::linear(at::gelu(at::linear(h, m.fc1_w, m.fc1_b)), m.fc2_w, m.fc2_b);
 }
 
 VisionOutput Qwen3VLVisionModel::forward(const at::Tensor &patches, const at::Tensor &grid) const {
@@ -213,9 +215,13 @@ VisionOutput Qwen3VLVisionModel::forward(const at::Tensor &patches, const at::Te
                               .reshape(-1);
   const int64_t max_hw = std::max(gh, gw);
   const int64_t rope_dim = cfg_.head_dim() / 2;
+  // qwen35.py:486-492 builds inv_freq at module init with no device on the arange, i.e.
+  // on the CPU - CUDA's pow kernel rounds the last ulp differently, and the error grows
+  // through the freq table into every block's rope (3.8e-6 on the matrix, 2e-5 by mid).
   at::Tensor inv_freq =
-      1.0 / at::pow(10000.0, at::arange(0, rope_dim, 2, f32) / static_cast<double>(rope_dim));
-  at::Tensor freqs = at::outer(at::arange(max_hw, f32), inv_freq);  // (max_hw, rope_dim/2)
+      1.0 / at::pow(10000.0, at::arange(0, rope_dim, 2, at::TensorOptions().dtype(at::kFloat)) /
+                                    static_cast<double>(rope_dim));
+  at::Tensor freqs = at::outer(at::arange(max_hw, f32), inv_freq.to(f32.device()));  // (max_hw, rope_dim/2)
   // freq_table[pos_ids] with pos_ids (tokens, 2) = (row, col): (tokens, 2, 18), then the
   // per-axis halves are concatenated by flatten(1).
   at::Tensor embeds =
@@ -275,10 +281,11 @@ VisionOutput Qwen3VLVisionModel::forward(const at::Tensor &patches, const at::Te
   }
   // Main merger (qwen35.py:548-560): LayerNorm over hidden BEFORE the 2x2 reshape, so the
   // norm sees single-patch rows; the deepstack mergers norm the reshaped 4608 instead.
+  // F.gelu default (erf) here too - only the block MLPs opt into tanh (qwen35.py:479).
   out.merged = at::linear(
       at::gelu(at::linear(at::layer_norm(x, {cfg_.hidden}, merger_.norm_w, merger_.norm_b, 1e-6)
                               .view({-1, cfg_.hidden * ms * ms}),
-                          merger_.fc1_w, merger_.fc1_b), "tanh"),
+                          merger_.fc1_w, merger_.fc1_b)),
       merger_.fc2_w, merger_.fc2_b);
   return out;
 }

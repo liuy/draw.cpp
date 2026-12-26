@@ -140,8 +140,10 @@ TEST_CASE("the image conditioning matches ComfyUI's TE") {
   const double e_neg = drawtest::rel_err(ctx_neg.cpu(), fx.load("context_neg"), 1e-6);
   MESSAGE("context_pos rel err = " << e_pos);
   MESSAGE("context_neg rel err = " << e_neg);
-  CHECK(e_pos <= 1e-3);
-  CHECK(e_neg <= 1e-3);
+  // Round 9 (#1352): with the reference's bf16-grained embedding and bitwise deepstack
+  // features the fp32 TE chain is fully determined - bitwise, not merely 1e-3.
+  CHECK(e_pos == 0.0);
+  CHECK(e_neg == 0.0);
   // The single image lands at slot 8: 8 kept text tokens precede the vision span.
   REQUIRE_EQ(slots_pos.size(), static_cast<size_t>(1));
   CHECK_EQ(slots_pos[0], meta["image_slots"][0].get<int>());

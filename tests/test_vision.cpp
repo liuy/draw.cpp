@@ -45,13 +45,17 @@ TEST_CASE("the vision tower matches ComfyUI on the grey1024 reference") {
   REQUIRE(sizes(out.merged) == sizes(merged_want));
   const double merged_rel = drawtest::rel_err(out.merged.cpu(), merged_want, 1e-6);
   MESSAGE("merged rel err = " << merged_rel);
-  CHECK(merged_rel <= 5e-3);
+  // Round 9 (#1352): three call-form fixes make the tower bitwise - the mergers use the
+  // reference's erf gelu (F.gelu default, not tanh) and inv_freq is computed on the CPU
+  // like qwen35.py:486-492's module-init arange (CUDA pow rounds the last ulp
+  // differently, and the error amplifies through the rope table into every block).
+  CHECK(merged_rel == 0.0);
   REQUIRE_EQ(out.deepstack.size(), static_cast<size_t>(3));
   for (int i = 0; i < 3; i++) {
     at::Tensor want = f.load("deepstack_" + std::to_string(i));
     REQUIRE(sizes(out.deepstack[i]) == sizes(want));
     const double rel = drawtest::rel_err(out.deepstack[i].cpu(), want, 1e-6);
     MESSAGE("deepstack " << i << " rel err = " << rel);
-    CHECK(rel <= 5e-3);
+    CHECK(rel == 0.0);
   }
 }

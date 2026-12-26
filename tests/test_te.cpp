@@ -74,12 +74,15 @@ TEST_CASE("contexts and pre-layer tensors match ComfyUI's TE") {
   const double e_neg = drawtest::rel_err(ctx_neg.cpu(), fx.load("context_neg"), 1e-6);
   MESSAGE("context_pos rel err = " << e_pos);
   MESSAGE("context_neg rel err = " << e_neg);
-  CHECK(e_pos <= 1e-3);
-  CHECK(e_neg <= 1e-3);
+  // Round 9 (#1352): every op in the TE chain is bitwise-exact against ComfyUI once the
+  // embedding keeps the reference's bf16 grain - the fp32 stream has no reduction-order
+  // freedom left, so the contexts must be bitwise equal, not merely close.
+  CHECK(e_pos == 0.0);
+  CHECK(e_neg == 0.0);
 
   // The pre-layer inputs (llama.py appends at the top of the layer loop): (1, 3, 66, 4096).
   REQUIRE(sizes(pos.prelayers) == std::vector<int64_t>({1, 3, 66, 4096}));
   const double e_pre = drawtest::rel_err(pos.prelayers.cpu(), fx.load("prelayer_pos"), 1e-6);
   MESSAGE("prelayer rel err = " << e_pre);
-  CHECK(e_pre <= 1e-3);
+  CHECK(e_pre == 0.0);
 }

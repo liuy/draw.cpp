@@ -15,8 +15,31 @@
 
 #include "ops.h"
 
+
 namespace draw {
 namespace {
+// ATen/SDPBackend.h values, in comfy.ops's SDPA_BACKEND_PRIORITY order (ops.py:70):
+// flash first, cudnn second. ATen's built-in default puts cudnn fourth, so for any call
+// that flash refuses the reference lands on cudnn attention while a default-order
+// dispatch picks mem-efficient - different kernels, different bits. comfy.ops also
+// bypasses the priority wrapper entirely for small inputs (ops.py:74: < 128K elements
+// runs on the plain global order), which matters for the short text segments of the
+// reference-image path - mirror both branches. The guard restores the library default.
+class SdpPriority {
+ public:
+  explicit SdpPriority(int64_t nelements) {
+    small_ = nelements < 1024 * 128;
+    if (!small_) at::globalContext().setSDPPriorityOrder({1, 3, 2, 0});
+  }
+  ~SdpPriority() {
+    if (!small_) at::globalContext().setSDPPriorityOrder({1, 2, 0, 3, 4});
+  }
+  SdpPriority(const SdpPriority &) = delete;
+  SdpPriority &operator=(const SdpPriority &) = delete;
+
+ private:
+  bool small_ = false;
+};
 
 double ms_since_(std::chrono::steady_clock::time_point t) {
   return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t).count();
@@ -201,7 +224,8 @@ at::Tensor DiT::attention(const Block &block, const at::Tensor &x, const at::Ten
   std::tie(q, k) = rms_rope(q, k, pe, block.norm_q, block.norm_k, config_.eps);
 
   // block_causal_attention (model.py:170-172): one SDPA per segment, K/V cut at the
-  // segment's own end so no segment can see a later token.
+  // segment's own end so no segment can see a later token. The backend order follows
+  // comfy.ops per call, and the small-input branch is per segment too.
   std::vector<at::Tensor> outs;
   outs.reserve(segments.size());
   for (const Segment &seg : segments) {
@@ -212,6 +236,7 @@ at::Tensor DiT::attention(const Block &block, const at::Tensor &x, const at::Ten
     if (seg.mask.defined()) {
       mask = seg.mask.reshape({1, 1, seg.mask.size(0), seg.mask.size(1)});
     }
+    SdpPriority comfy_order(qs.numel());
     at::Tensor o = at::scaled_dot_product_attention(qs, ks, vs, mask, 0.0, false,
                                                     std::nullopt, false);
     outs.push_back(o.permute({0, 2, 1, 3}).reshape({B, seg.end - seg.start, heads * hd}));
@@ -247,7 +272,6 @@ at::Tensor DiT::forward(const at::Tensor &x, const at::Tensor &t, const at::Tens
                         const std::vector<int> &image_slots) const {
   const int64_t B = x.size(0), H = x.size(-2), W = x.size(-1);
   const at::ScalarType dtype = x.scalar_type();
-
   Sequence seq = build_sequence(x, context, ref_latents, image_slots);
   const int64_t prefix_len = seq.prefix_len;
 

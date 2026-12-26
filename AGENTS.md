@@ -215,3 +215,48 @@ doctest 也无法 stringify `at::ScalarType`（enum 的 `operator<<` 让 binary 
 - **CUDA Graph 放弃**：44.3s/50 次 forward ≈ 884ms/forward，纯大 GEMM 计算；
   ~500 kernel × 5µs ≈ 2.5ms/forward ≈ 0.3%——到不了 10% 门槛，带数据放弃。
 - 非 1024 参考图需要 lanczos：pipeline 里显式报错拒绝，未实现。
+
+### 逐位隔离（第九轮实验，任务 #1352，2026-12-26）
+继 #1347 的 VAE 之后，本轮把 TE / vision tower / DiT 也推到位级。方法同 #1347：
+逐 stage 找第一个分岔 op → bitwise 对比输入 → 归类。**全部四处 SDPA 调用形式差已消除**：
+
+- **TE embedding 的 bf16 颗粒**（te.cpp）：ComfyUI 的 embedding 模块保持 checkpoint 的
+  bf16 dtype（ops.py:771：weight 为 bf16 时禁用 fp32 out_dtype），文本行的 embedding 是
+  **bf16 算术的结果**（先 bf16 后升 fp32）；C++ 之前全程 fp32。修复 = dequant_embedding
+  后 `.to(kBFloat16).to(kFloat)`。TE 上下文从此逐位（test_te / test_te_img2img = 0.0，
+  fixture 需用当前 python 重新生成——dump_te 的旧 fixture 与当前 python 差 9e-3）。
+- **vision 两个 merger 的 gelu 是 erf**（vision.cpp）：qwen35.py 的
+  Qwen35VisionPatchMerger / Qwen3VLDeepstackMerger 都用 F.gelu 默认（erf），只有
+  block MLP 显式传 approximate="tanh"。C++ 之前两处都写成了 tanh（deepstack 误差
+  1.5e-3、随深度放大）。
+- **vision 的 inv_freq 在 CPU 上计算**（vision.cpp）：qwen35.py:486-492 的 arange 无
+  device，模块初始化在 CPU 上跑 pow——CUDA pow 内核在最后一位 ulp 上不同（5.96e-8），
+  经 freq 表放大成 rope 矩阵 3.8e-6、逐 block 放大到 merged 1.2e-4。修复 = CPU 计算
+  后 `.to(device)`。此后 tower 全逐位（merged/deepstack = 0.0）。
+- **DiT 的 SDPA 按 comfy.ops 的后端顺序**（dit.cpp）：ATen 默认优先级是
+  {flash, efficient, math, cudnn}，comfy.ops 用 sdpa_kernel([flash, cudnn, efficient,
+  math], set_priority=True)——带 bool mask 的段（flash 拒收 mask）两边会落到不同内核
+  （python=cudnn，C++=efficient，段级差 2e-3，32 块放大）。同时 comfy.ops 对
+  nelement < 128K 的调用完全绕过优先级包装（ops.py:74，走全局默认序）——img2img 的
+  短文本段（8/24 行）必须走这个分支。SdpPriority 按段构造，析构恢复默认序。
+
+**结果**：txt2img **46.76 dB / SSIM 0.9999962**（原 41.5 / 0.999967）；DiT side-8 单步
+、txt2img 实形状单步（M=4148）、img2img 实形状单步（M=8250, raw-ref 探针喂入）全部
+**逐位 = 0**。1.76 s/it 未回退。
+
+**img2img 残余（未解，33.6 dB / 0.99927）**：e2e img2img 的 DiT 首步输入（x/t/ctx/
+process_in 后的 ref）已全部逐位对齐 fixture，但 M=8250 的 DiT 输出与 python 差
+0.5625。定位证据：M=4148（txt2img 实形状）逐位；同代码 M=8250 不逐位；段级 probe
+显示 ref/text2/target 行的 q/k/v 差 0.125-6.8（text 行逐位）。嫌疑 = comfy_kitchen 的
+**triton rms_rope 内核**（python 侧 dispatch 到 triton/rms_rope.py:191——native CUDA
+op 需要 cu130 不可用）：其 rms 归约顺序随 M 的 autotune 配置变化，与 C++ 的
+ATen rms_norm + draw_rope_pairs 链在 M=8250 处不可逐位（合成对照实验里 triton 与
+eager 链在该 M 差 8.34，非末位差异）。后续工作：按 triton/rms_rope.py 的确切归约
+顺序复刻（注意其 freqs 布局校验与 split_half=False 的 interleaved 语义）。
+**教训**：(1) 对拍用的 python 捕获脚本必须走与被测管线完全相同的输入处理
+（reference_latents 只能喂 raw vae.encode mu，让 comfy 自己 process_latent_in——
+手写 process_in 会被 extra_conds 二次处理）；(2) llama 系 block 会把输出原地写进
+输入缓冲（qwen35.py:428 `torch.add(x, h, out=output)`），hook 捕获"层输入"时
+forward 返回后再读 x 拿到的是输出——捕获必须用 `.clone()` 在调用前拷贝或换
+register_forward_pre_hook 之外的时机；(3) 比较 dtype 必须显式对齐（fp32-vs-bf16 的
+torch.equal 恒 False，`.to(bf16)` 单向 cast 会制造假差异）。
