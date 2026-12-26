@@ -10,6 +10,10 @@
 #include <sys/wait.h>
 #include <thread>
 #include <unistd.h>
+#include <utility>
+#include <vector>
+
+#include <stb_image_write.h>
 
 #define DOCTEST_CONFIG_IMPLEMENT
 #include <doctest/doctest.h>
@@ -133,6 +137,59 @@ std::string b64_decode(const std::string &in) {
   return out;
 }
 
+std::string b64_encode(const std::vector<uint8_t> &raw) {
+  static const char *table = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  std::string out;
+  out.reserve((raw.size() + 2) / 3 * 4);
+  size_t i = 0;
+  for (; i + 3 <= raw.size(); i += 3) {
+    const uint32_t v = (raw[i] << 16) | (raw[i + 1] << 8) | raw[i + 2];
+    out += table[(v >> 18) & 63];
+    out += table[(v >> 12) & 63];
+    out += table[(v >> 6) & 63];
+    out += table[v & 63];
+  }
+  if (i + 1 == raw.size()) {
+    const uint32_t v = raw[i] << 16;
+    out += table[(v >> 18) & 63];
+    out += table[(v >> 12) & 63];
+    out += "==";
+  } else if (i + 2 == raw.size()) {
+    const uint32_t v = (raw[i] << 16) | (raw[i + 1] << 8);
+    out += table[(v >> 18) & 63];
+    out += table[(v >> 12) & 63];
+    out += table[(v >> 6) & 63];
+    out += "=";
+  }
+  return out;
+}
+
+/// A solid mid-grey w*h RGB PNG, built in-process so the images-field cases need no
+/// external asset.
+std::vector<uint8_t> make_png(int w, int h) {
+  std::vector<uint8_t> pixels(static_cast<size_t>(w) * h * 3, 128);
+  std::vector<uint8_t> png;
+  const auto append = [](void *ctx, void *data, int size) {
+    auto *v = static_cast<std::vector<uint8_t> *>(ctx);
+    const auto *first = static_cast<const uint8_t *>(data);
+    v->insert(v->end(), first, first + size);
+  };
+  REQUIRE(stbi_write_png_to_func(append, &png, w, h, 3, pixels.data(), w * 3));
+  return png;
+}
+
+/// IHDR: big-endian width at byte 16, height at byte 20.
+std::pair<int, int> png_dimensions(const std::string &png) {
+  REQUIRE(png.size() >= 24);
+  const auto be32 = [&png](size_t o) {
+    return static_cast<int>(static_cast<unsigned char>(png[o]) << 24 |
+                            static_cast<unsigned char>(png[o + 1]) << 16 |
+                            static_cast<unsigned char>(png[o + 2]) << 8 |
+                            static_cast<unsigned char>(png[o + 3]));
+  };
+  return {be32(16), be32(20)};
+}
+
 httplib::Result generate(int port, const nlohmann::json &body) {
   httplib::Client c = client(port);
   return c.Post("/v1/images/generations", body.dump(), "application/json");
@@ -163,6 +220,34 @@ TEST_CASE("draw serve serves, phases VRAM, and recovers") {
     CHECK_EQ(r->status, 400);
     const auto err = nlohmann::json::parse(r->body)["error"];
     CHECK(err["message"].get<std::string>().find("width") != std::string::npos);
+  }
+
+  // The images field: the output size follows the first reference, because ComfyUI sizes
+  // the empty latent from the resized reference (nodes_qwen.py). Both violations below
+  // are client errors rejected before any GPU work.
+  {
+    // A 512x512 reference sits off its resize target (1024x1024 at resolution^2) and the
+    // lanczos resize is not implemented, so the request cannot be served as sent.
+    nlohmann::json body = {{"prompt", "a red apple"}, {"steps", 4}};
+    body["images"] = nlohmann::json::array({b64_encode(make_png(512, 512))});
+    auto r = generate(server.port, body);
+    REQUIRE(r != nullptr);
+    CHECK_EQ(r->status, 400);
+    const auto err = nlohmann::json::parse(r->body)["error"];
+    CHECK(err["type"].get<std::string>() == "invalid_request_error");
+    CHECK(err["message"].get<std::string>().find("resize target is 1024x1024") != std::string::npos);
+  }
+  {
+    // An explicit size that disagrees with the reference would silently shift the edit;
+    // it is rejected, not overridden by the reference.
+    nlohmann::json body = {{"prompt", "a red apple"}, {"steps", 4}, {"width", 512}, {"height", 512}};
+    body["images"] = nlohmann::json::array({b64_encode(make_png(1024, 1024))});
+    auto r = generate(server.port, body);
+    REQUIRE(r != nullptr);
+    CHECK_EQ(r->status, 400);
+    const auto err = nlohmann::json::parse(r->body)["error"];
+    CHECK(err["type"].get<std::string>() == "invalid_request_error");
+    CHECK(err["message"].get<std::string>().find("follows the reference") != std::string::npos);
   }
 
   // One request at a time: a second request while one runs gets 503 + Retry-After.
@@ -215,6 +300,23 @@ TEST_CASE("draw serve serves, phases VRAM, and recovers") {
     CHECK(now_mem <= b0 + 40 * 1024 * 1024);
     MESSAGE("request " << i << ": seed " << body["seed"].get<int64_t>() << ", mem " << now_mem
                        << " (b0 " << b0 << ")");
+  }
+
+  // The positive images path: a reference already at its resize target (1024x1024) with
+  // no explicit size generates AT the reference's dimensions - the PNG that comes back
+  // must be 1024x1024, and the memory envelope still holds after the vision-tower/VAE
+  // encode detour.
+  {
+    nlohmann::json body = {{"prompt", "a red apple"}, {"steps", 4}};
+    body["images"] = nlohmann::json::array({b64_encode(make_png(1024, 1024))});
+    const auto r = generate(server.port, body);
+    REQUIRE(r != nullptr);
+    REQUIRE_EQ(r->status, 200);
+    const auto png = b64_decode(nlohmann::json::parse(r->body)["png_base64"].get<std::string>());
+    CHECK(png_dimensions(png) == std::make_pair(1024, 1024));
+    const int64_t now_mem = health(server.port)["memory_allocated"].get<int64_t>();
+    CHECK(now_mem <= b0 + 40 * 1024 * 1024);
+    MESSAGE("reference request: mem " << now_mem << " (b0 " << b0 << ")");
   }
 
   CHECK(server.term());

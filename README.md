@@ -71,7 +71,7 @@ ComfyUI 的内核质量足够好，但没有 Python 就跑不起来。draw.cpp �
 | `steps` | int | 1-100 |
 | `cfg` | float | 1-20 |
 | `seed` | int | 缺省每请求随机（响应回显实际 seed） |
-| `images` | string[] | base64 PNG 参考图，取第一个 |
+| `images` | string[] | base64 PNG 参考图，取第一个；输出尺寸跟随参考图（ComfyUI 空 latent 从 resize 后参考图推导），显式 `width`/`height` 与之冲突或参考图不在 resize 目标尺寸时返回 400 |
 
 响应：`{"seed", "png_base64", "timings":{...}}`。错误为 OpenAI 风格 `{"error":{"message",...}}`（400 参数 / 503 忙）。`GET /health` 报告进程与显存水位。
 

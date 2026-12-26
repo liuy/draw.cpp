@@ -23,6 +23,12 @@ namespace draw {
  *  this, so the dump subcommands get the same fallback the Pipeline has. */
 std::string weights_root(const std::string &models_dir);
 
+/** TextEncodeQwenImage21's resize target for a reference image (nodes_qwen.py:171-176):
+ *  aspect-preserving at resolution^2 (1024 here), on 32-multiples, floor 32. The empty
+ *  latent is sized from this target, so the server derives request dimensions from it;
+ *  generate() only accepts references already at it (the lanczos resize is unported). */
+std::pair<int64_t, int64_t> ref_target_size(int64_t width, int64_t height);
+
 struct GenResult {
   std::vector<uint8_t> png;  // RGB, 8-bit, W*3 stride
   int64_t seed = 0;

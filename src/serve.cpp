@@ -96,6 +96,7 @@ int64_t allocated_bytes() {
 struct GenRequest {
   std::string prompt, negative;
   int width = 1024, height = 1024, steps = 25;
+  bool explicit_size = false;  // width and/or height came in the body
   double cfg = 2.5;
   int64_t seed = -1;  // < 0: pick one from random_device
   std::vector<std::string> images;  // base64 PNGs; the first one is the reference
@@ -167,8 +168,14 @@ int serve(const std::string &models_dir, const std::string &tokenizer_dir,
       const nlohmann::json body = nlohmann::json::parse(req.body);
       if (body.contains("prompt")) r.prompt = body["prompt"].get<std::string>();
       if (body.contains("negative_prompt")) r.negative = body["negative_prompt"].get<std::string>();
-      if (body.contains("width")) r.width = body["width"].get<int>();
-      if (body.contains("height")) r.height = body["height"].get<int>();
+      if (body.contains("width")) {
+        r.width = body["width"].get<int>();
+        r.explicit_size = true;
+      }
+      if (body.contains("height")) {
+        r.height = body["height"].get<int>();
+        r.explicit_size = true;
+      }
       if (body.contains("steps")) r.steps = body["steps"].get<int>();
       if (body.contains("cfg")) r.cfg = body["cfg"].get<double>();
       if (body.contains("seed")) r.seed = body["seed"].get<int64_t>();
@@ -196,17 +203,46 @@ int serve(const std::string &models_dir, const std::string &tokenizer_dir,
     }
     SampleParams p;
     p.prompt = r.prompt;
-    if (!r.images.empty()) {
-      p.ref_image = decode_png_rgb(base64_decode(r.images[0]));
-      p.width = static_cast<int>(p.ref_image.size(2));
-      p.height = static_cast<int>(p.ref_image.size(1));
-    }
     p.negative = r.negative;
     p.width = r.width;
     p.height = r.height;
     p.steps = r.steps;
     p.cfg = r.cfg;
     p.seed = r.seed;
+    if (!r.images.empty()) {
+      // ComfyUI sizes the empty latent from the resized first reference (nodes_qwen.py),
+      // so the output dimensions follow images[0]; the CLI does the same (main.cpp
+      // cmd_gen). An explicit size that disagrees would silently shift the edit, and a
+      // reference off its target cannot be served (the lanczos resize is unported) -
+      // both are rejected here, before the pipeline can turn them into a 500.
+      p.ref_image = decode_png_rgb(base64_decode(r.images[0]));
+      const auto [tw, th] = ref_target_size(p.ref_image.size(2), p.ref_image.size(1));
+      const int64_t ref_w = p.ref_image.size(2), ref_h = p.ref_image.size(1);
+      if (r.explicit_size && (r.width != tw || r.height != th)) {
+        res.status = 400;
+        res.set_content(error_json(
+            "with images, the output size follows the reference (" + std::to_string(tw) + "x" +
+                std::to_string(th) + " here); the explicit " + std::to_string(r.width) + "x" +
+                std::to_string(r.height) +
+                " conflicts - the empty latent is sized from the first reference (nodes_qwen.py)",
+            "invalid_request_error").dump(),
+            "application/json");
+        return;
+      }
+      if (tw != ref_w || th != ref_h) {
+        res.status = 400;
+        res.set_content(error_json("images[0] is " + std::to_string(ref_w) + "x" +
+                                       std::to_string(ref_h) + " but its resize target is " +
+                                       std::to_string(tw) + "x" + std::to_string(th) +
+                                       " and the lanczos resize is not implemented - pre-resize "
+                                       "the reference",
+                                   "invalid_request_error").dump(),
+                        "application/json");
+        return;
+      }
+      p.width = static_cast<int>(ref_w);
+      p.height = static_cast<int>(ref_h);
+    }
 
     const auto t0 = std::chrono::steady_clock::now();
     GenResult out = pipeline.generate(p);
@@ -227,7 +263,7 @@ int serve(const std::string &models_dir, const std::string &tokenizer_dir,
     // component (release_all), so a /health poll right after sees the baseline again.
     log_line("POST /v1/images/generations 200 " +
              std::to_string(static_cast<int>(total_ms)) + " ms seed=" + std::to_string(r.seed) +
-             " " + std::to_string(r.width) + "x" + std::to_string(r.height));
+             " " + std::to_string(p.width) + "x" + std::to_string(p.height));
   });
 
   // An escaped handler exception becomes the D6 error object, not a bare 500.

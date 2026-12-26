@@ -63,6 +63,14 @@ std::string weights_root(const std::string &models_dir) {
   return models_dir + "/models";
 }
 
+std::pair<int64_t, int64_t> ref_target_size(const int64_t width, const int64_t height) {
+  const auto round32 = [](double v) {
+    return (std::llround(v / 32.0)) * 32;
+  };
+  return {std::max<int64_t>(32, round32(std::sqrt(1024.0 * 1024.0 * static_cast<double>(width) / height))),
+          std::max<int64_t>(32, round32(std::sqrt(1024.0 * 1024.0 * static_cast<double>(height) / width)))};
+}
+
 Pipeline::Pipeline(const std::string &models_dir, const std::string &tokenizer_dir,
                    at::Device device)
     : models_dir_(models_dir), device_(device), tok_(tokenizer_dir) {
@@ -121,11 +129,7 @@ GenResult Pipeline::generate(const SampleParams &params) {
   if (has_ref) {
     at::Tensor ref_rgb = params.ref_image;
     const int64_t h = ref_rgb.size(1), w = ref_rgb.size(2);
-    const auto round32 = [](double v) {
-      return (std::llround(v / 32.0)) * 32;
-    };
-    const int64_t rw = std::max<int64_t>(32, round32(std::sqrt(1024.0 * 1024.0 * static_cast<double>(w) / h)));
-    const int64_t rh = std::max<int64_t>(32, round32(std::sqrt(1024.0 * 1024.0 * static_cast<double>(h) / w)));
+    const auto [rw, rh] = ref_target_size(w, h);
     if (rw != w || rh != h) {
       throw std::runtime_error("reference image must already be " + std::to_string(rw) + "x" +
                                std::to_string(rh) + " (the lanczos resize is not implemented; the " +
