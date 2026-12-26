@@ -177,9 +177,10 @@ at::Tensor VAE::attention(const at::Tensor &x) const {
   const int64_t b = x.size(0), c = x.size(1), h = x.size(2), w = x.size(3);
   at::Tensor n = vae_rms_norm(x, attn_gamma_, static_cast<double>(attn_gamma_.numel()));
   at::Tensor qkv = conv(attn_qkv_, n, 0);
-  // pytorch_attention (model.py:306-319): one head over the whole channel dim.
+  // Same contiguous q/k/v as the encoder's block: ComfyUI's AttentionBlock runs the
+  // same pytorch_attention (vae.py:207).
   auto head = [&](int64_t off) {
-    return qkv.narrow(1, off, c).reshape({b, 1, c, h * w}).transpose(2, 3);
+    return qkv.narrow(1, off, c).reshape({b, 1, c, h * w}).transpose(2, 3).contiguous();
   };
   at::Tensor out = at::scaled_dot_product_attention(head(0), head(c), head(2 * c),
                                                     std::nullopt, 0.0, false);
@@ -266,7 +267,11 @@ at::Tensor VAE::enc_attention(const at::Tensor &x) const {
                                                         : std::nullopt,
                               1, at::IntArrayRef{0});
   auto head = [&](int64_t off) {
-    return qkv.narrow(1, off, c).reshape({b, 1, c, hh * w}).transpose(2, 3);
+    // pytorch_attention (model.py:306-310) maps q/k/v to (B,1,C,hw).transpose(2,3)
+    // then .contiguous(); the SDPA math kernel (the only one for head_dim 768) picks
+    // its reduction order from the input strides, so the view form silences different
+    // bits than ComfyUI.
+    return qkv.narrow(1, off, c).reshape({b, 1, c, hh * w}).transpose(2, 3).contiguous();
   };
   at::Tensor out = at::scaled_dot_product_attention(head(0), head(c), head(2 * c), std::nullopt,
                                                     0.0, false);

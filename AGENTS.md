@@ -178,12 +178,22 @@ doctest 也无法 stringify `at::ScalarType`（enum 的 `operator<<` 让 binary 
 - position_ids 构造可逐位对拍（fixture diff = 0）；context rel ≤ 1e-3。
 
 ### VAE 编码器（vae2_2.py Encoder3d）
-- **bf16 编码链容差**：python 参照位级可复现——三次独立实测全部差 0.0（fixture vs
-  fullref ref_latent、新鲜 python 编码 vs fixture、采样器 run-to-run；ComfyUI 默认不开
-  cudnn.benchmark（model_management.py:563-565，仅 --fast 开启），kernel 选择是稳定
-  启发式）。C++ 移植差 ~0.4% rel（bf16 卷积链归约顺序），门 rel ≤ 1e-2 区分结构性错误
-  与链噪声。早前记录的 "python 重跑差 19.9 abs（cudnn kernel 选择）" 未能复现，已废弃
-  （ref_latent max abs 15.1，19.9 = 相对 1.32，数学上不可能）。
+- **编码链是位级可对齐的（第八轮实验，任务 #1347）**：python 参照位级可复现——三次独立实测
+  全部差 0.0（fixture vs fullref ref_latent、新鲜 python 编码 vs fixture、采样器
+  run-to-run；ComfyUI 默认不开 cudnn.benchmark，model_management.py:563-565，kernel 选择
+  是稳定启发式）。逐 stage 对拍（tools/align/dump_vae_encode_stages.py）证明 input →
+  conv1 → 5 组 down → middle.0 全部位级相同；第一个分岔点是 **middle.1（AttentionBlock）
+  里的 SDPA**：C++ 把 transpose 后的 q/k/v view 直接喂 SDPA，而 ComfyUI 的
+  pytorch_attention（model.py:306-310）强制 `.contiguous()`。head_dim=768 让
+  flash/cudnn/efficient 全部不可用，两边都落到 math kernel——math 的归约顺序跟着输入
+  stride 走，view 与 contiguous 位不同（attention 输出 0.04% 位差），proj conv 和下游
+  每一级把它放大成 mu 的 ~0.4% rel。修复 = head lambda 加 `.contiguous()`（enc_attention
+  与解码侧 attention 同改）；修后 **ref_latent 与 fixture 位级相同（rel err 0）**，测试
+  闸门从 rel ≤ 1e-2 收紧到逐位相等。早前 "bf16 卷积链归约顺序 ~0.4%" 的解释已证伪：
+  卷积链本身每一位都对得上。
+- **输入 memory format 不是分岔源**：ComfyUI 的 encode 输入是 movedim(-1,1) 的
+  channels_last 视图，但 python 对 input.contiguous() 重跑（--contig）逐 stage 位级相同
+  ——conv3d/conv2d 的 kernel 选择对该布局不敏感。修 attention 时不需要模仿 CL 布局。
 - 编码器跑 5D（AvgDown3D 需要时间轴做零填充）；权重要保持 5D（load_conv drop_t=false），
   4D 权重喂 conv3d 会报 padding 维度错误。
 - encoder.conv1 in_channels=4：RGB 输入由 sd.py pad_channel_value=1.0 补不透明 alpha
@@ -192,10 +202,15 @@ doctest 也无法 stringify `at::ScalarType`（enum 的 `operator<<` 让 binary 
   downsample3d 的 time_conv 在 feat_cache=None 时整段跳过，downsample2d/3d 数学等价。
 - ref_latents 进 DiT 前**必须 process_latent_in**（model_base.py:2633-2637）；
   空目标 latent 跳 process_in 的规则只管 target。
+- 解码侧残留 56.7dB 未动（第八轮实测：attention 修复后 PSNR 56.72 不变）——解码的
+  分岔在 middle.0 **之前**且与 attention 无关（该 stage 修前就差 0.65% rel），是另一条
+  独立线索，不影响 img2img 主路径。
 
 ### e2e 数字（4060Ti）
-- img2img（grey1024, seed42, 25 步）：SSIM 0.9993 / PSNR 33.9 dB，4.09 s/it；
-  ComfyUI 同工作流 7.06 s/it（176.4s/25，prefix cache 关闭的 dump 路径）。
+- img2img（grey1024, seed42, 25 步）：**attention 修复后** SSIM 0.999963 / PSNR 43.8 dB
+  （修复前 0.9993 / 33.9 dB），4.09 s/it；ComfyUI 同工作流 7.06 s/it（176.4s/25，
+  prefix cache 关闭的 dump 路径）。txt2img 同批实测 SSIM 0.999967 / PSNR 41.5 dB——两条
+  路径落在同一地板上，残余 4e-5 是 DiT/TE 链的公共噪声，不再有 VAE 编码项。
 - txt2img：1.76 s/it（QKV 打包 + CUTLASS 之后），比 1.99 基线 -11.6%。
 - **CUDA Graph 放弃**：44.3s/50 次 forward ≈ 884ms/forward，纯大 GEMM 计算；
   ~500 kernel × 5µs ≈ 2.5ms/forward ≈ 0.3%——到不了 10% 门槛，带数据放弃。

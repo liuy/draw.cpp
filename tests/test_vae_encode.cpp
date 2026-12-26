@@ -33,14 +33,15 @@ TEST_CASE("the VAE encoder reproduces the reference latent") {
 
   at::Tensor mu = vae.encode(pixels);
   REQUIRE(sizes(mu) == sizes(want));
-  // The python reference is bit-reproducible: three independent reruns measured 0.0
-  // (fixture vs fullref ref_latent, fresh python encode vs fixture, sampler run-to-run;
-  // ComfyUI only enables cudnn.benchmark under --fast, model_management.py:563-565, so
-  // kernel selection is a stable heuristic). The C++ port differs by ~0.4% rel from
-  // reduction order on the bf16 conv chain; the 1e-2 gate separates structural bugs from
-  // that chain noise. An earlier "19.9 abs from cudnn kernel selection" claim was not
-  // reproducible and is retracted (ref_latent max abs is 15.1; 19.9 would be rel 1.32).
+  // The python reference is bit-reproducible (three independent reruns measured 0.0:
+  // fixture vs fullref ref_latent, fresh python encode vs fixture, sampler run-to-run;
+  // ComfyUI only enables cudnn.benchmark under --fast, model_management.py:563-565).
+  // The C++ port is expected to match BITWISE once every op form mirrors python. The
+  // historically observed ~0.4% rel was not conv-chain noise: it was the attention
+  // blocks feeding SDPA transposed views where ComfyUI's pytorch_attention forces
+  // contiguous q/k/v (model.py:306-310) -- the math kernel's reduction order differs,
+  // and the projection conv + every downstream stage amplify the residue.
   const double rel = drawtest::rel_err(mu.cpu(), want, 1e-6);
   MESSAGE("ref_latent rel err = " << rel << " (max abs " << drawtest::max_abs(mu.cpu(), want) << ")");
-  CHECK(rel <= 1e-2);
+  CHECK(mu.cpu().equal(want));
 }
