@@ -18,8 +18,9 @@ if(NOT CMAKE_BUILD_TYPE)
   set(CMAKE_BUILD_TYPE Release)
 endif()
 
-# libtorch ships prebuilt cubins for sm_50..sm_90; we compile no CUDA sources, so
-# TORCH_CUDA_ARCH_LIST must stay unset (setting it makes ATen's device build fail).
+# libtorch ships prebuilt cubins for sm_50..sm_90; TORCH_CUDA_ARCH_LIST must stay unset
+# (setting it makes ATen's device build fail). kernels.cu is built separately with the
+# explicit CUDA_ARCHITECTURES list above.
 find_package(Torch REQUIRED PATHS ${CMAKE_SOURCE_DIR}/third_party/libtorch NO_DEFAULT_PATH)
 
 # quant.cpp talks to cuBLASLt directly for the int8 GEMM (see int8_gemm_lt).
