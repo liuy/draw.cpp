@@ -178,9 +178,12 @@ doctest 也无法 stringify `at::ScalarType`（enum 的 `operator<<` 让 binary 
 - position_ids 构造可逐位对拍（fixture diff = 0）；context rel ≤ 1e-3。
 
 ### VAE 编码器（vae2_2.py Encoder3d）
-- **bf16 编码链不可逐位复现**：同机同权重同输入，python 重跑 vs fixture 差 19.9 abs
-  （cudnn kernel 选择），C++ 移植差 0.06——比参照自身的 run-to-run 噪声小 300 倍。
-  这条链的门只能设 rel ≤ 1e-2，1e-3 是假门。
+- **bf16 编码链容差**：python 参照位级可复现——三次独立实测全部差 0.0（fixture vs
+  fullref ref_latent、新鲜 python 编码 vs fixture、采样器 run-to-run；ComfyUI 默认不开
+  cudnn.benchmark（model_management.py:563-565，仅 --fast 开启），kernel 选择是稳定
+  启发式）。C++ 移植差 ~0.4% rel（bf16 卷积链归约顺序），门 rel ≤ 1e-2 区分结构性错误
+  与链噪声。早前记录的 "python 重跑差 19.9 abs（cudnn kernel 选择）" 未能复现，已废弃
+  （ref_latent max abs 15.1，19.9 = 相对 1.32，数学上不可能）。
 - 编码器跑 5D（AvgDown3D 需要时间轴做零填充）；权重要保持 5D（load_conv drop_t=false），
   4D 权重喂 conv3d 会报 padding 维度错误。
 - encoder.conv1 in_channels=4：RGB 输入由 sd.py pad_channel_value=1.0 补不透明 alpha

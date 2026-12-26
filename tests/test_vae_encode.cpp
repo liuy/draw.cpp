@@ -33,10 +33,13 @@ TEST_CASE("the VAE encoder reproduces the reference latent") {
 
   at::Tensor mu = vae.encode(pixels);
   REQUIRE(sizes(mu) == sizes(want));
-  // The bf16 encoder chain is not run-to-run reproducible even inside ComfyUI (cudnn
-  // kernel selection): a fresh python re-encode of the same pixels differs from this
-  // fixture by up to 19.9 abs, while this port lands at ~0.06. The gate therefore only
-  // has to separate structural bugs (rel >= 0.5) from kernel noise.
+  // The python reference is bit-reproducible: three independent reruns measured 0.0
+  // (fixture vs fullref ref_latent, fresh python encode vs fixture, sampler run-to-run;
+  // ComfyUI only enables cudnn.benchmark under --fast, model_management.py:563-565, so
+  // kernel selection is a stable heuristic). The C++ port differs by ~0.4% rel from
+  // reduction order on the bf16 conv chain; the 1e-2 gate separates structural bugs from
+  // that chain noise. An earlier "19.9 abs from cudnn kernel selection" claim was not
+  // reproducible and is retracted (ref_latent max abs is 15.1; 19.9 would be rel 1.32).
   const double rel = drawtest::rel_err(mu.cpu(), want, 1e-6);
   MESSAGE("ref_latent rel err = " << rel << " (max abs " << drawtest::max_abs(mu.cpu(), want) << ")");
   CHECK(rel <= 1e-2);
