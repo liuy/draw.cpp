@@ -292,3 +292,48 @@ doctest 也无法 stringify `at::ScalarType`（enum 的 `operator<<` 让 binary 
 forward 返回后再读 x 拿到的是输出——捕获必须用 `.clone()` 在调用前拷贝或换
 register_forward_pre_hook 之外的时机；(3) 比较 dtype 必须显式对齐（fp32-vs-bf16 的
 torch.equal 恒 False，`.to(bf16)` 单向 cast 会制造假差异）。
+
+### VAE 解码 + PNG 逐字节（第十一轮实验，2026-12-26）
+
+采样 50 forward 已逐位（第十轮），本轮把最后两段推到逐字节，PNG md5 与 ComfyUI 相同。
+
+- **decode 的第一个分岔不在 conv 形式，在 strip_apply**（vae2_2.py:121-143）。
+  feat_cache=None 的单图 decode 里每个 ResidualBlock（`strip_apply(…, halo=2)`）、
+  upsample 的 Resample（`scale=2, halo=1`）、DupUp shortcut（`scale=2, halo=0,
+  out=x_main` 就地 add）都在 `ceil(numel*scale²/2^24)`>1 时按行分条跑 conv——
+  64x64 latent（1024² 图）从 group 0 的 resample（n=2）开始一路分条到 1024²，
+  conv 看到的是带 halo 的小窗口，cudnn 算法与整图不同。C++ 照抄分条循环后逐位。
+  旧 4D conv2d 链在 16x16 random fixture 上 conv1 曾位级相等（该形状 4D/5D 选了
+  同一 kernel），掩盖了真线索——"第一个分岔在 middle.0 之前"其实是 strip 从
+  middle 之后才生效。正确形态：backbone 保持 5D（t=1，causal_zero 快路径
+  ops.py:613-622 只留空间 padding 的 F.conv3d），AttentionBlock/Resample 用 4D
+  conv2d（python 同构），分条窗口逐条对齐。
+- **head RMS_norm 的 4D gamma 喂 5D 张量会静默广播爆内存**：gamma (1,C,1,1) 右对齐
+  成 (1,1,C,1,1)，结果变成 (1,C,C,H,W)——decode OOM 40.5GiB 的真相不是 cudnn 算法
+  而是 torch 的广播不报错。必须 reshape (1,C,1,1,1)。
+- **验证工具**：tools/align/dump_vae_decode_stages.py 从冻结的采样终 latent
+  （fullref_latent.safetensors "latent"）逐模块采集 decode 链（in:/out 共 1785 firing，
+  重复 firing 加 #k 后缀，53GB）；C++ 侧 VAE::decode(z, sink) 在同样的模块边界埋点，
+  `DRAW_VAE_STAGE_REF=<py.safetensors> ctest -R test_vae` 流式对拍（mmap 逐 key，
+  DRAW_VAE_TRACE 打点定位 OOM）。修后 1783 个 C++ firing 全部位级相等（"out"/"final"
+  是 python 包装层自己的采集，C++ 的返回值即 out）。
+- **PNG 逐字节 = PIL 复刻，不是 stb**：SaveImage（nodes.py:1698-1699）是
+  `(255*v).round().clip(0,255).astype(uint8)` 的 **RGBA 四通道直接存**（不做 alpha
+  合成——旧 encode_png 的 rgb*a+(1-a) 是臆造，已删）；压缩侧完全复刻
+  PngImagePlugin/ZipEncode.c：zlib level 6 / Z_FILTERED / windowBits 15 / memLevel 9，
+  每行 deflate(Z_NO_FLUSH)，自适应 filter 顺序 None→Up→Sub→Paeth、严格 `<`、
+  Average 仅 optimize=True（SaveImage 不开），IDAT 64KiB 分块。本机逐字节一致
+  依赖 python 与系统同版 zlib（都是 1.2.11）。round 两侧都是 half-to-even
+  （numpy/torch.round 一致；不能用 std::lround——half away from zero）。
+- **crc32(NULL, 0) 是重置不是续算**：IEND 空 body 的 chunk CRC 必须跳过第二次
+  crc32 调用，否则末 4 字节为 0——PNG 只有最后 4 字节不同的坑。
+- **结果**：test_vae 5/5——decode 输出逐位（rel err = 0）；draw 出的 PNG 与
+  baseline.png（txt2img）和 baseline_ref.png（img2img）**逐字节相同**（md5
+  16e195ec… / e6efcfa6…）。e2e 两条（test_pipeline / test_ref_pipeline）新增 PNG
+  逐字节闸门：PSNR 100.00 / SSIM 1.0000（compare.py 对 0 误差的封顶值）。旧
+  dump_vae.py 的 0.15-rel stage fixture 被 vae_decode.safetensors 位级 fixture 取代；
+  dump_vae_decode_stages.py 进 make fixtures。
+- **decode 性能**：txt2img vae 相 1235 ms、img2img 1101 ms（python 自身 1166-1185 ms，
+  旧 C++ ~1.2 s）——分条没有构成回退；采样 1.78 s/it 未动（img2img 4.13 s/it）。
+- **耦合声明**：decode 逐位锚定 libtorch 2.14.0+cu126 + zlib 1.2.11 + 此 GPU 的
+  cudnn kernel 选择；换卡/换版本需重跑 dump 重验。

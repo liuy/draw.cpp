@@ -1,8 +1,13 @@
 // Step 7: the Wan 2.2 decoder chain — checkpoint structure, the DupUp3D scatter, and
 // stage-by-stage + full-size decodes against ComfyUI's own (tools/align/dump_vae.py,
 // dump_sample.py).
+#include <algorithm>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <fstream>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -12,10 +17,8 @@
 
 #include "vae.h"
 #include "ops.h"
+#include "pipeline.h"
 #include "safetensors.h"
-
-#define STB_IMAGE_IMPLEMENTATION
-#include <stb_image.h>
 
 namespace {
 
@@ -92,86 +95,149 @@ TEST_CASE("dup_up_shortcut equals the 5-D reference transcription") {
   }
 }
 
-TEST_CASE("decode's stages match ComfyUI's hooked decoder") {
-  const std::string path = drawtest::fixture_dir() + "/large/vae.safetensors";
-  std::ifstream probe(path);
-  REQUIRE_MESSAGE(probe, "missing fixture: " << path << " (run tools/align/dump_vae.py)");
-  draw::SafeFile fx(path);
+TEST_CASE("the staged decode matches the python hook dump op by op") {
+  // Investigation gate for dump_vae_decode_stages.py's per-op captures: run the decode
+  // with the stage sink and diff every firing against the python reference (same names,
+  // same "#k" firing suffixes, "in:" keys for module inputs). A 64x1024 decode dumps
+  // ~50 GB, so the reference is streamed from the mmap one key at a time.
+  const char *ref_path = std::getenv("DRAW_VAE_STAGE_REF");
+  if (ref_path == nullptr) {
+    std::printf("DRAW_VAE_STAGE_REF unset; skipping the per-op stage diff\n");
+    return;
+  }
+  const std::string latent_path = drawtest::fixture_dir() + "/large/vae_decode.safetensors";
+  std::ifstream probe(latent_path);
+  REQUIRE_MESSAGE(probe, "missing fixture: " << latent_path);
+  draw::SafeFile fx(latent_path);
   draw::SafeFile wf(VAE_PATH);
   draw::VAE vae(draw::VAEConfig{}, at::Device(at::kCUDA), wf);
+  draw::SafeFile ref(ref_path);
 
-  at::Tensor x = fx.load("latent").to(at::kBFloat16).to(at::kCUDA);
-  // 0.15, not tighter: ComfyUI's 5-D tensors reduce the RMS norm with a different kernel
-  // config than our 4-D ones, so a 1-ulp bf16 difference enters at the first norm and
-  // compounds through ~15 convs (measured 0.0079 -> 0.085 on the random fixture latent;
-  // the real acceptance latent decodes at 56.7 dB, i.e. at the PNG quantization ceiling).
-  // A structural bug — a wrong width pair, a missing shortcut, a bad scatter — is O(1).
-  constexpr double kStageRelErr = 0.15;
-  const auto check = [&](const at::Tensor &got, const char *key) {
-    at::Tensor want = fx.load(key).to(at::kBFloat16).to(at::kCUDA);
-    const double e = drawtest::rel_err(got, want, 1e-6);
-    MESSAGE(std::string(key), " rel err = ", e);
-    CHECK(e <= kStageRelErr);
+  int checked = 0, bad = 0;
+  std::vector<std::string> fired;
+  // The python dump counts FIRINGS per module (the output capture advances the counter,
+  // the "in:" view shares its suffix), so "in:conv2"/"conv2", "conv2#1" on repeats.
+  std::map<std::string, int64_t> counts;
+  const auto resolve = [&](const std::string &name) {
+    const bool is_input = name.rfind("in:", 0) == 0;
+    const std::string base = is_input ? name.substr(3) : name;
+    const int64_t k = counts[base];
+    std::string s = base;
+    if (k != 0) s += "#" + std::to_string(k);
+    if (!is_input) counts[base] = k + 1;
+    return (is_input ? "in:" : "") + s;
   };
-
-  auto conv = [&](const draw::Conv &c, const at::Tensor &t, int pad) {
-    return vae.conv(c, t, pad);
-  };
-
-  at::Tensor h = conv(vae.conv2_, x, 0);
-  h = conv(vae.conv1_, h, 1);
-  check(h, "stage_conv1");
-  h = vae.res_block(vae.middle_[0], h);
-  check(h, "stage_middle0");
-  h = vae.attention(h);
-  check(h, "stage_middle1");
-  h = vae.res_block(vae.middle_[1], h);
-  check(h, "stage_middle");
-  for (size_t i = 0; i < vae.up_.size(); i++) {
-    const draw::VAE::UpGroup &g = vae.up_[i];
-    at::Tensor main = h;
-    for (const draw::VAE::ResBlock &rb : g.blocks) main = vae.res_block(rb, main);
-    if (g.resample.w.defined()) {
-      main = at::_upsample_nearest_exact2d(main, at::IntArrayRef{main.size(2) * 2, main.size(3) * 2},
-                                           std::nullopt);
-      main = conv(g.resample, main, 1);
+  const auto sink = [&](const std::string &name, const at::Tensor &t) {
+    static const bool trace = std::getenv("DRAW_VAE_TRACE") != nullptr;
+    if (trace) std::printf("[vae-trace] %s\n", name.c_str());
+    const std::string key = resolve(name);
+    fired.push_back(key);
+    if (!ref.has(key)) {
+      MESSAGE("MISSING IN REF: " << key << " shape " << t.sizes());
+      bad++;
+      return;
     }
-    if (g.resample.w.defined()) main = main + draw::dup_up_shortcut(h, g.out_dim, g.factor_t);
-    h = main;
-    check(h, ("stage_up" + std::to_string(i)).c_str());
+    at::Tensor want = ref.load(key);
+    at::Tensor got = t.cpu();
+    checked++;
+    if (got.sizes() != want.sizes() ||
+        static_cast<int>(got.scalar_type()) != static_cast<int>(want.scalar_type())) {
+      MESSAGE("SHAPE/DTYPE MISMATCH: " << key << " got " << got.sizes() << " want "
+                                       << want.sizes());
+      bad++;
+      return;
+    }
+    if (!got.equal(want)) {
+      const double e = drawtest::rel_err(got, want, 1e-6);
+      MESSAGE("BITWISE MISMATCH: " << key << " rel err " << e);
+      bad++;
+    }
+  };
+  at::Tensor img = vae.decode(fx.load("latent"), sink);
+  for (const draw::SafeTensor &st : ref.tensors()) {
+    // "z"/"out"/"final" belong to the python wrapper's own captures: the C++ decode's
+    // return value IS "out" and "final" is the pipeline-level fp32 process_output image.
+    if (st.key == "out" || st.key == "final") continue;
+    if (std::find(fired.begin(), fired.end(), st.key) == fired.end()) {
+      MESSAGE("NOT FIRED BY C++: " << st.key);
+      bad++;
+    }
   }
-  h = draw::vae_rms_norm(h, vae.head_gamma_, 144.0);
-  h = at::silu(h);
-  h = conv(vae.head_conv_, h, 1);
-  check(h, "stage_head");
-  // patch_size 1 makes unpatchify the identity: the head output IS the image.
-  check(h, "image");
+  MESSAGE("compared " << checked << " firings, " << bad << " bad");
+  CHECK(bad == 0);
 }
 
-TEST_CASE("decoding the acceptance latent reproduces the ComfyUI PNG") {
-  const std::string path = drawtest::fixture_dir() + "/large/full_latent.safetensors";
-  const std::string png_path = drawtest::fixture_dir() + "/large/baseline.png";
+TEST_CASE("decode reproduces the python reference's raw output bitwise") {
+  // vae_decode.safetensors comes from tools/align/dump_vae_decode_stages.py: "latent" is
+  // the frozen final sampler latent (fp32, post process_latent_out), "out" is WanVAE.decode's
+  // raw bf16 image before sd.py's fp32 copy + process_output. The sampler forward chain is
+  // already bitwise, so the decode is the last delta on the road to byte-identical PNGs.
+  const std::string path = drawtest::fixture_dir() + "/large/vae_decode.safetensors";
   std::ifstream probe(path);
-  REQUIRE_MESSAGE(probe, "missing fixture: " << path << " (run tools/align/dump_sample.py)");
+  REQUIRE_MESSAGE(probe, "missing fixture: " << path << " (run tools/align/dump_vae_decode_stages.py)");
   draw::SafeFile fx(path);
   draw::SafeFile wf(VAE_PATH);
   draw::VAE vae(draw::VAEConfig{}, at::Device(at::kCUDA), wf);
 
-  at::Tensor img = vae.decode(fx.load("latent")).to(at::kFloat).cpu();
-  img = (img + 1.0) / 2.0;  // sd.py process_output; clamp after the comparison anyway
-  REQUIRE(sizes(img) == std::vector<int64_t>({1, 4, 1024, 1024}));
+  at::Tensor got;
+  if (std::getenv("DRAW_VAE_TRACE") != nullptr) {
+    // Same values, but every module firing is announced so a crash mid-decode points at
+    // the op that follows the last firing.
+    const auto trace_sink = [](const std::string &name, const at::Tensor &) {
+      std::printf("[vae-trace] %s\n", name.c_str());
+      std::fflush(stdout);
+    };
+    got = vae.decode(fx.load("latent"), trace_sink);
+  } else {
+    got = vae.decode(fx.load("latent"));
+  }
+  at::Tensor want = fx.load("out");
+  REQUIRE(sizes(got) == sizes(want));
+  // doctest cannot stringify at::ScalarType (see AGENTS.md); cast to int.
+  REQUIRE(static_cast<int>(got.scalar_type()) == static_cast<int>(want.scalar_type()));
+  MESSAGE("rel err = " << drawtest::rel_err(got.cpu(), want.cpu(), 1e-6));
+  CHECK(got.cpu().equal(want.cpu()));
+}
 
-  int w = 0, h = 0, comp = 0;
-  unsigned char *ref = stbi_load(png_path.c_str(), &w, &h, &comp, 4);
-  REQUIRE_MESSAGE(ref, "cannot read " << png_path);
-  REQUIRE(w == 1024);
-  REQUIRE(h == 1024);
-  at::Tensor ref_img =
-      at::from_blob(ref, {h, w, 4}, at::TensorOptions().dtype(at::kByte)).to(at::kFloat) / 255.0;  // HWC RGBA in [0,1]
-  at::Tensor got_rgb = img.squeeze(0).slice(0, 0, 3).clamp(0.0, 1.0);   // CHW RGB
-  at::Tensor ref_rgb = ref_img.permute({2, 0, 1}).slice(0, 0, 3);
-  const double p = drawtest::psnr(got_rgb, ref_rgb);
-  MESSAGE("RGB PSNR vs baseline.png = " << p << " dB");
-  stbi_image_free(ref);
-  CHECK(p >= 40.0);
+TEST_CASE("decoding the sampler latents reproduces ComfyUI's PNG bytes") {
+  // The terminal gate: decode is bitwise AND the PNG encoder is PIL-identical, so the
+  // emitted bytes must equal the python fixture PNGs (dump_sample.py save_png's RGBA
+  // uint8 rounding + PIL compression). txt2img and img2img both had decode residuals.
+  draw::SafeFile wf(VAE_PATH);
+  struct Case {
+    const char *latent_fixture;
+    const char *latent_key;
+    const char *png;
+  };
+  const std::string large = drawtest::fixture_dir() + "/large/";
+  const std::vector<Case> cases = {
+      {"full_latent.safetensors", "latent", "baseline.png"},
+      {"fullref_latent.safetensors", "latent", "baseline_ref.png"},
+  };
+  for (const Case &tc : cases) {
+    CAPTURE(tc.png);
+    const std::string latent_path = large + tc.latent_fixture;
+    std::ifstream probe(latent_path);
+    REQUIRE_MESSAGE(probe, "missing fixture: " << latent_path << " (run tools/align/dump_sample.py)");
+    draw::SafeFile fx(latent_path);
+    draw::VAE vae(draw::VAEConfig{}, at::Device(at::kCUDA), wf);
+
+    at::Tensor img = vae.decode(fx.load(tc.latent_key)).to(at::kFloat).cpu();
+    img = img.add_(1.0).div_(2.0).clamp_(0.0, 1.0);  // sd.py:513 process_output
+    REQUIRE(sizes(img) == std::vector<int64_t>({1, 4, 1024, 1024}));
+    const std::vector<uint8_t> got = draw::encode_png(img);
+
+    const std::string png_path = large + tc.png;
+    std::ifstream png_file(png_path, std::ios::binary);
+    REQUIRE_MESSAGE(png_file, "cannot read " << tc.png);
+    const std::vector<uint8_t> want((std::istreambuf_iterator<char>(png_file)),
+                                    std::istreambuf_iterator<char>());
+    REQUIRE(got.size() == want.size());
+    size_t diff_off = got.size();
+    for (size_t i = 0; i < got.size(); i++) {
+      if (got[i] != want[i]) { diff_off = i; break; }
+    }
+    INFO("png " << tc.png << " size " << got.size() << " first diff at " << diff_off);
+    CHECK(std::memcmp(got.data(), want.data(), got.size()) == 0);
+  }
 }

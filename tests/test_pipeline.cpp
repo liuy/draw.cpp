@@ -1,9 +1,12 @@
 // The e2e acceptance test (plan Test Design #11): the full pipeline at the acceptance
 // parameters vs ComfyUI's own output. Runs only under DRAW_E2E=1 (`make check-e2e`);
 // the plain suite would pay ~2 minutes per `ctest` for nothing.
+#include <algorithm>
 #include <cstdlib>
 #include <cstdio>
 #include <fstream>
+#include <iterator>
+#include <vector>
 
 #include <nlohmann/json.hpp>
 #include <stb_image_write.h>
@@ -66,6 +69,30 @@ int main() {
     }
     std::printf("te %.0f ms   sample %.0f ms (%.2f s/it)   vae %.0f ms   -> %s\n",
                 r.te_ms, r.sample_ms, r.sample_ms / 1000.0 / p.steps, r.vae_ms, kOut);
+
+    // The terminal byte-identity gate: the sampler chain is bitwise and the VAE decode +
+    // PNG encoder are PIL-identical, so the emitted PNG must equal the python fixture's
+    // bytes (md5 equality follows). SSIM below stays as the human-readable cross-check.
+    {
+      std::ifstream ref_file(kBaseline, std::ios::binary);
+      std::ifstream got_file(kOut, std::ios::binary);
+      if (!ref_file || !got_file) {
+        std::fprintf(stderr, "cannot reopen %s or %s\n", kBaseline, kOut);
+        return 1;
+      }
+      const std::vector<char> ref_bytes((std::istreambuf_iterator<char>(ref_file)),
+                                        std::istreambuf_iterator<char>());
+      const std::vector<char> got_bytes((std::istreambuf_iterator<char>(got_file)),
+                                        std::istreambuf_iterator<char>());
+      if (ref_bytes.size() != got_bytes.size() ||
+          !std::equal(ref_bytes.begin(), ref_bytes.end(), got_bytes.begin())) {
+        std::fprintf(stderr,
+                     "PNG bytes diverge from %s (got %zu bytes, want %zu)\n",
+                     kBaseline, got_bytes.size(), ref_bytes.size());
+        return 1;
+      }
+      std::printf("PNG byte-identical to %s\n", kBaseline);
+    }
 
     // SSIM >= 0.95 against ComfyUI's own txt2img output (same seed, same prompts),
     // computed by tools/align/compare.py.

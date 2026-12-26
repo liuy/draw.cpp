@@ -26,6 +26,9 @@ find_package(Torch REQUIRED PATHS ${CMAKE_SOURCE_DIR}/third_party/libtorch NO_DE
 # quant.cpp talks to cuBLASLt directly for the int8 GEMM (see int8_gemm_lt).
 find_package(CUDAToolkit REQUIRED)
 
+# pipeline.cpp's PNG encoder must byte-match PIL's, i.e. the same libz deflate.
+find_package(ZLIB REQUIRED)
+
 file(GLOB DRAW_CORE_SRC CONFIGURE_DEPENDS ${CMAKE_SOURCE_DIR}/src/*.cpp)
 file(GLOB DRAW_CORE_CUDA CONFIGURE_DEPENDS ${CMAKE_SOURCE_DIR}/src/*.cu)
 list(REMOVE_ITEM DRAW_CORE_SRC ${CMAKE_SOURCE_DIR}/src/main.cpp)
@@ -50,7 +53,7 @@ target_include_directories(draw_core PUBLIC
   ${CMAKE_SOURCE_DIR}/third_party/stb
   ${CMAKE_SOURCE_DIR}/third_party/cutlass/include
   ${CMAKE_SOURCE_DIR}/third_party/cutlass_extensions)
-target_link_libraries(draw_core PUBLIC ${TORCH_LIBRARIES})
+target_link_libraries(draw_core PUBLIC ${TORCH_LIBRARIES} ZLIB::ZLIB)
 target_include_directories(draw_core PUBLIC ${CUDAToolkit_INCLUDE_DIRS})
 target_link_libraries(draw_core PUBLIC CUDA::cublasLt)
 target_compile_options(draw_core PUBLIC -Wall -Wextra -Wno-unused-parameter)

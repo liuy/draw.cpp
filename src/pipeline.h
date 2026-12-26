@@ -29,8 +29,13 @@ std::string weights_root(const std::string &models_dir);
  *  generate() only accepts references already at it (the lanczos resize is unported). */
 std::pair<int64_t, int64_t> ref_target_size(int64_t width, int64_t height);
 
+/** SaveImage's PNG bytes: (1, 4, H, W) fp32 in [0, 1] -> an RGBA 8-bit PNG identical to
+ *  PIL's (nodes.py:1698-1699 rounding + PngImagePlugin/ZipEncode.c compression). Exported
+ *  so the fixture tests can gate on md5 equality, not just SSIM. */
+std::vector<uint8_t> encode_png(const at::Tensor &img01);
+
 struct GenResult {
-  std::vector<uint8_t> png;  // RGB, 8-bit, W*3 stride
+  std::vector<uint8_t> png;  // RGBA 8-bit PNG, the SaveImage encoding
   int64_t seed = 0;
   double te_ms = 0;       // both prompt encodings
   double sample_ms = 0;   // the DiT build (weight copy + WT transpose) plus the euler loop

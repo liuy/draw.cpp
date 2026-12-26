@@ -1,6 +1,7 @@
 // Ported from ComfyUI comfy/ldm/wan/vae2_2.py + comfy/ldm/wan/vae.py (GPL-3.0).
 #pragma once
 
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -9,6 +10,10 @@
 #include "safetensors.h"
 
 namespace draw {
+
+/** Stage capture sink for decode(): mirrors the python hook dump's firing pattern (first
+ *  firing plain, repeats "#k"; "in:<name>" precedes the module's own capture). */
+using StageSink = std::function<void(const std::string &, const at::Tensor &)>;
 
 /** Qwen-Image-2.1's VAE is a Wan 2.2 decoder with temporal kernel 1 and no patchify. */
 struct VAEConfig {
@@ -42,9 +47,18 @@ at::Tensor dup_up_shortcut(const at::Tensor &x, int64_t out_dim, int64_t factor_
  * (vae2_2.py:741-744), which is the feat_cache=None path.
  *
  * With temporal_kernel=1 the checkpoint's conv weights are all (C_out, C_in, 1, kh, kw)
- * and the temporal axis stays 1 end to end, so every CausalConv3d collapses to a Conv2d
- * and the whole decoder runs in 4D. DupUp3D is the one place where the temporal axis is
- * not trivial: it expands to factor_t frames and first_chunk keeps only the last one.
+ * and the temporal axis stays 1 end to end. The backbone CausalConv3d ops still run in
+ * 5-D (ops.py:613-622's causal_zero fast path slices the weight and calls F.conv3d with
+ * only spatial padding), so decode keeps tensors 5-D and mirrors that call form: on the
+ * old 4-D chain the first conv matched bitwise at 64 channels but the 1152-wide middle
+ * diverged (the vae.safetensors stage fixture measured both).
+ * DupUp3D is the one place where the temporal axis is not trivial: it expands to
+ * factor_t frames and first_chunk keeps only the last one.
+ *
+ * The feat_cache=None decode also runs every ResidualBlock / upsample-Resample /
+ * DupUp shortcut through strip_apply (vae2_2.py:121-143): blocks whose
+ * numel*scale^2 crosses 2^24 are computed in row strips with halo rows, so the convs
+ * see smaller problems than the full image -- mirrored exactly, halo and all.
  */
 class VAE {
  public:
@@ -52,6 +66,9 @@ class VAE {
 
   /** (1, z_dim, h, w) latent -> (1, image_channels, h*16, w*16) image in [-1, 1]. */
   at::Tensor decode(const at::Tensor &z) const;
+  /** decode() with the stage sink wired at the same module boundaries the python hook
+   *  dump records (dump_vae_decode_stages.py). */
+  at::Tensor decode(const at::Tensor &z, const StageSink &sink) const;
 
   /** [1, C<=image_channels, H, W] in [0, 1] -> mu (1, z_dim, H/16, W/16), the raw
    *  WanVAE.encode single-image output before process_latent_in. RGB inputs get an
@@ -80,8 +97,6 @@ class VAE {
     int in_dim = 0, out_dim = 0;
   };
 
-  at::Tensor res_block(const ResBlock &block, const at::Tensor &x) const;
-  at::Tensor attention(const at::Tensor &x) const;
   at::Tensor conv(const Conv &c, const at::Tensor &x, int pad) const;
 
   VAEConfig config_;
@@ -106,6 +121,23 @@ class VAE {
   at::Tensor enc_head_gamma_, enc_attn_gamma_;
   ResBlock enc_middle_[2];
   std::vector<DownGroup> down_;
+
+  // Decoder internals (Decoder3d, vae2_2.py:541-650), each mirroring one python module's
+  // forward so the stage sink sits at the exact hook boundaries.
+  at::Tensor dec_res_block(const ResBlock &block, const at::Tensor &x, const std::string &name,
+                           const StageSink &sink) const;
+  at::Tensor dec_res_chain(const ResBlock &block, const at::Tensor &x, const std::string &name,
+                           const StageSink &sink) const;
+  at::Tensor dec_up_group(const UpGroup &group, const at::Tensor &x, const std::string &name,
+                          const StageSink &sink) const;
+  at::Tensor dec_resample(const UpGroup &group, const at::Tensor &x, const std::string &name,
+                          const StageSink &sink) const;
+  at::Tensor dec_resample_chain(const UpGroup &group, const at::Tensor &x, const std::string &name,
+                                const StageSink &sink) const;
+  void dec_dup_up(const UpGroup &group, const at::Tensor &x, const at::Tensor &main,
+                  const std::string &name, const StageSink &sink) const;
+  at::Tensor dec_attention(const at::Tensor &x, const std::string &name, const StageSink &sink) const;
+  at::Tensor dec_conv(const Conv &c, const at::Tensor &x, int64_t pad) const;
 };
 
 }  // namespace draw
