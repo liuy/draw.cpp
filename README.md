@@ -75,16 +75,16 @@ ComfyUI 的内核质量足够好，但没有 Python 就跑不起来。draw.cpp �
 
 响应：`{"seed", "png_base64", "timings":{...}}`。错误为 OpenAI 风格 `{"error":{"message",...}}`（400 参数 / 503 忙）。`GET /health` 报告进程与显存水位。
 
-## 性能（RTX 4060 Ti 16GB，1024×1024 / 25 步 / cfg 2.5 / seed 42）
+## 性能（RTX 4060 Ti 16GB，1024×1024 / 25 步 / cfg 2.5 / seed 42；2026-12-27 整机实测，冷/温两轮）
 
 | 路径 | draw.cpp | ComfyUI（同机） | 说明 |
 |---|---|---|---|
-| txt2img | **1.78 s/it**（44.3 s 采样，52 s 总） | ~2.0 s/it | 超 ComfyUI 现役约 12%；QKV 打包 + CUTLASS 融合（打包前 1.99 s/it） |
-| img2img（grey1024 参考） | **4.13 s/it**（103 s 采样） | 7.06 s/it（176.4s/25） | 参考图使序列翻 2.4 倍（vision + ref latent + target） |
+| txt2img | **1.96–1.97 s/it**（冷 1.96 / 温 1.97，49.1 s 采样，~55 s 总） | ~2.0 s/it | 与现役持平；QKV 打包 + CUTLASS 融合（打包前 1.99 s/it）。op 表推算 ≈1.68 s/it（bench.md 十八轮口径，未在整机兑现，见 docs/bench.md） |
+| img2img（grey1024 参考） | **4.44 s/it**（111 s 采样，~122 s 总） | 7.06 s/it（176.4s/25） | 参考图使序列翻 2.4 倍（vision + ref latent + target）；op 表推算 ≈3.9 s/it |
 
-冷/温两轮 PNG md5 一致（确定性）；CUDA Graph 评估后放弃：单次 DiT 前向 ~884 ms 纯大 GEMM，kernel 启动开销 ~0.3%，到不了 10% 收益门槛。
+冷/温两轮 PNG md5 与锚一致（16e195ec，确定性）；CUDA Graph 评估后放弃（第八轮）：单次 DiT 前向 ~884 ms 纯大 GEMM，kernel 启动开销 ~0.3%，到不了 10% 收益门槛。
 
-数值对拍（vs ComfyUI 同权重同输入）：tokenizer 逐 id 相等、TE context rel ≤ 1e-3、DiT 单步 rel ≤ 5e-2、sigmas/noise 逐位、VAE 解码 PSNR ≥ 40 dB；`tools/align/dump_*.py` + `make align` 可复现全部中间张量比较。
+数值对拍（vs ComfyUI 同权重同输入）：现行闸门全部逐位/逐字节（AGENTS.md「数值对齐铁律」）——tokenizer 逐 id、sigmas/noise 逐位、TE / DiT 单步 / sampler forward / VAE encode+decode / PNG 逐字节；`tools/align/dump_*.py` + `make align` 可复现全部中间张量比较。
 
 ## License
 
