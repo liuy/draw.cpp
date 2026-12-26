@@ -6,7 +6,8 @@ into one table with per-sample impact.
 
 Shapes from tests/fixtures/large/dit_ref_step.safetensors (M=8250) and the txt2img
 variant (M=4148): rms_rope q/k (1, M, 32, 128) bf16 + pe (1, M, 1, 64, 2, 2) fp32,
-adaln (1, M, 4096) bf16, swiglu chain (M, 24576) -> (M, 12288) bf16.
+adaln (1, M, 4096) bf16, swiglu chain (M, 24576) -> (M, 12288) bf16, int8 GEMM at the
+three K=4096 projection families N in {4096 (to_q), 12288 (packed qkv), 24576 (gate_up)}.
 
 Reachability notes (round 12 probe): in a fresh process all three backends register
 (native _EXT_AVAILABLE=True; triton 3.8.0 present). ComfyUI's runtime disables cuda
@@ -16,7 +17,7 @@ served path today is eager with dispatch overhead — that state is replicated f
 
 Run:
     cd ~/apps/ComfyUI && CUDA_VISIBLE_DEVICES=0 ./venv214/bin/python \
-        ~/repos/draw.cpp/tools/align/bench_kernels.py [--ours-json /tmp/bench_ops.json]
+        ~/repos/draw.cpp/tools/bench/bench_kernels.py [--ours-json /tmp/bench_ops.json]
 """
 import argparse
 import importlib
@@ -35,6 +36,9 @@ HEAD_DIM = 128
 DIM = 4096
 MLP_RAW = 24576  # [gate | up] fused gate_up projection
 GROUP = 256
+# K=4096 int8 projection families: to_q (N=4096, comfy side runs it as q/k/v),
+# packed to_qkv (N=12288), gate_up (N=24576).
+GEMM_NS = (4096, 12288, 24576)
 
 
 def cuda_time_us(fn):
@@ -74,6 +78,7 @@ def main():
     import comfy_kitchen as ck
     from comfy_kitchen.backends import cuda as cuda_backend
     from comfy_kitchen.backends._activations import apply_input_act
+    from comfy_kitchen.backends.eager.quantization import int8_linear as eager_int8_linear
     from comfy_kitchen.backends.eager.quantization import quantize_and_rotate_rowwise
     # importlib: eager/__init__ re-exports the adaln *function*, shadowing the submodule
     eager_rope = importlib.import_module("comfy_kitchen.backends.eager.rope")
@@ -112,6 +117,7 @@ def main():
 
     native_rms_rope = registry.get_implementation("rms_rope", backend="cuda")
     native_adaln = registry.get_implementation("adaln", backend="cuda")
+    native_int8_linear = registry.get_implementation("int8_linear", backend="cuda")
     triton_rms_rope = registry.get_implementation("rms_rope", backend="triton")
     triton_adaln = registry.get_implementation("adaln", backend="triton")
 
@@ -159,6 +165,24 @@ def main():
         bench("adaln", shape, "native",
               lambda: native_adaln(x, scale, shift, 1e-6), rows)
 
+    # int8 GEMM at the three K=4096 projection families. eager = the chain comfy serves
+    # today (rotate -> quantize -> _int_mm -> chunked rescale, via the same int8_linear
+    # it dispatches to); native = the _C.so fused ConvRot-quant + CUTLASS GEMM path.
+    # triton also ships an int8_linear but round 2 pinned the GEMM floor as a
+    # cuBLAS-family race, so the comparison stays at the serving-relevant three.
+    for M in (M_TXT, M_IMG):
+        xg = torch.randn(M, DIM, dtype=torch.bfloat16, device=device)
+        for n in GEMM_NS:
+            wg = torch.randint(-128, 128, (n, DIM), dtype=torch.int8, device=device)
+            wsg = torch.rand(n, 1, dtype=torch.float32, device=device) * 1e-3 + 1e-4
+            shape = f"M={M} N={n}"
+            bench("int8_gemm", shape, "eager(int8_linear)",
+                  lambda: eager_int8_linear(xg, wg, wsg, convrot=True, convrot_groupsize=GROUP),
+                  rows)
+            bench("int8_gemm", shape, "native(int8_linear)",
+                  lambda: native_int8_linear(xg, wg, wsg, convrot=True, convrot_groupsize=GROUP),
+                  rows)
+
     with open(args.out, "w") as f:
         json.dump(rows, f, indent=1)
 
@@ -170,18 +194,32 @@ def main():
     # Per 25-step sample: 50 forwards (cond+uncond) x 32 blocks. rms_rope and swiglu run
     # once per block; adaln runs on full M twice per block plus once per forward for the
     # tail (model.py:351), and the prefix rows are redone twice per block (model.py:121).
+    # GEMMs: the (4096,4096) family runs 3x per block on comfy (to_q/k/v) and the packed
+    # (4096,12288) 1x on ours — same FLOPs; gate_up (4096,24576) 1x per block. The
+    # (12288,4096) down proj is not benched, so the %DiT lines understate the GEMM share.
     # DiT total per sample: 44.3 s / 50 forwards ≈ 884 ms/forward (round-8 measurement).
     BLOCKS, FORWARDS, SAMPLE_DIT_MS = 32, 50, 44_300.0
-    img2img = [r for r in rows if r["shape"] in ("M=8250", "prefix=4154")]
-    print(f"\n{'op':10s} {'shape':12s} {'impl':18s} {'µs':>9s} {'ms/sample':>10s} {'%DiT':>7s}")
-    for r in img2img:
+
+    def calls_per_sample(r):
         if r["op"] == "adaln":
-            calls = (2 * BLOCKS + 1 if r["shape"] == "M=8250" else 2 * BLOCKS) * FORWARDS
-        else:
-            calls = BLOCKS * FORWARDS
-        ms = r["us"] * calls / 1000.0
-        print(f"{r['op']:10s} {r['shape']:12s} {r['impl']:18s} {r['us']:9.2f} {ms:10.2f} "
-              f"{100 * ms / SAMPLE_DIT_MS:6.2f}%")
+            return (2 * BLOCKS + 1 if r["shape"] == "M=8250" else 2 * BLOCKS) * FORWARDS
+        if r["op"].startswith("int8_"):
+            n = int(r["shape"].rsplit("N=", 1)[1])
+            return (3 if n == 4096 else 1) * BLOCKS * FORWARDS
+        return BLOCKS * FORWARDS
+
+    img2img = [r for r in rows
+               if r["shape"].startswith("M=8250") or r["shape"] == "prefix=4154"]
+    print(f"\n{'op':10s} {'shape':15s} {'impl':20s} {'µs':>10s} {'TOPS':>6s} "
+          f"{'ms/sample':>10s} {'%DiT':>7s}")
+    for r in img2img:
+        ms = r["us"] * calls_per_sample(r) / 1000.0
+        tops = ""
+        if r["op"] == "int8_gemm":
+            m = int(r["shape"].split()[0].split("=")[1])
+            tops = f"{2 * m * DIM * int(r['shape'].rsplit('N=', 1)[1]) / (r['us'] * 1e6):6.1f}"
+        print(f"{r['op']:10s} {r['shape']:15s} {r['impl']:20s} {r['us']:10.2f} {tops:>6s} "
+              f"{ms:10.2f} {100 * ms / SAMPLE_DIT_MS:6.2f}%")
 
 
 if __name__ == "__main__":

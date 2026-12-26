@@ -1,5 +1,5 @@
 // Op-level microbench for our fused DiT kernels (kernels.cu + the ATen chains they
-// serve), CUDA-event timed with the same methodology as tools/align/bench_kernels.py
+// serve), CUDA-event timed with the same methodology as tools/bench/bench_kernels.py
 // (warmup 10, 50 timed launches, per-call event pair, median) so the numbers are
 // directly comparable with the comfy_kitchen eager/triton/native rows.
 // Prints JSON rows {op, shape, impl: "ours", us} to stdout.
@@ -93,6 +93,32 @@ void bench_m(int64_t m) {
   });
 }
 
+// int8 GEMM at the three K=4096 projection families (to_q / packed qkv / gate_up):
+// int8_gemm is the pure cuBLASLt GEMM (int8_gemm_lt, the round-2 win), int8_fwd the full
+// QuantLinear::forward chain (rotate + quant + GEMM + rescale) so the python side's
+// eager/native int8_linear rows — same segment — have a like-for-like ours number.
+// Shape strings match bench_kernels.py's f"M={m} N={n}" exactly; the merge keys on them.
+void bench_gemm(int64_t m) {
+  const auto bf16 = torch::TensorOptions().dtype(torch::kBFloat16).device(torch::kCUDA, 0);
+  const auto i8 = bf16.dtype(at::kChar);
+  const auto f32 = bf16.dtype(at::kFloat);
+  for (int64_t n : {4096, 12288, 24576}) {
+    char shape[32];
+    std::snprintf(shape, sizeof(shape), "M=%lld N=%lld", (long long)m, (long long)n);
+    at::Tensor q = at::randint(-128, 128, {m, kDim}, i8);
+    at::Tensor w = at::randint(-128, 128, {n, kDim}, i8);
+    bench_row("int8_gemm", shape, [&] { draw::int8_gemm_lt(q, w); });
+
+    draw::QuantLinear ql;
+    ql.w = w;
+    ql.w_scale = at::rand({n, 1}, f32) * 1e-3 + 1e-4;
+    ql.group = 256;
+    ql.mode = draw::QuantMode::INT8_MM;
+    at::Tensor x = at::randn({1, m, kDim}, bf16);
+    bench_row("int8_fwd", shape, [&] { ql.forward(x); });
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -101,6 +127,8 @@ int main() {
   std::printf("[\n");
   bench_m(4148);
   bench_m(8250);
+  bench_gemm(4148);
+  bench_gemm(8250);
   // The prefix-row adaln re-run (model.py:121): img2img pays 4154 rows, txt2img 52.
   for (int64_t p : {4154, 52}) {
     const auto opts = torch::TensorOptions().dtype(torch::kBFloat16).device(torch::kCUDA, 0);

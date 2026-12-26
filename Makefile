@@ -1,7 +1,7 @@
 BUILD ?= build
 JOBS  ?= $(shell nproc)
 
-.PHONY: all configure build clean check check-e2e align fixtures mutate
+.PHONY: all configure build clean check check-e2e align fixtures bench mutate
 
 all: build
 
@@ -49,6 +49,17 @@ align: build
 		echo "no tests/fixtures/large/draw_baseline.png - run make check-e2e first"; exit 1; }
 	~/apps/ComfyUI/venv214/bin/python tools/align/compare.py --ref tests/fixtures/large/baseline.png \
 		--got tests/fixtures/large/draw_baseline.png --ssim 0.95
+
+# The four-party op bench (round 12/13): C++ bench_ops produces the ours rows, the
+# python script times comfy_kitchen eager/triton/native in venv214 and merges both
+# into one table. Needs the GPU free and ComfyUI stopped; output to a file per the
+# long-command rule, tail prints the unified table.
+bench: build
+	$(BUILD)/bench_ops > /tmp/bench_ops.json
+	@~/apps/ComfyUI/venv214/bin/python tools/bench/bench_kernels.py \
+		--ours-json /tmp/bench_ops.json > /tmp/bench_kernels.log 2>&1 || \
+		{ cat /tmp/bench_kernels.log; exit 1; }
+	@tail -40 /tmp/bench_kernels.log
 
 mutate:
 	@echo "diff-mode mutation test: see gbot CLAUDE.md; run after git add"
