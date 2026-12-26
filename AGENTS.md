@@ -341,9 +341,9 @@ torch.equal 恒 False，`.to(bf16)` 单向 cast 会制造假差异）。
 ### 融合核微基准（第十二轮实验，2026-12-26）
 
 回答"rms_rope/adaln/swiglu 这类小融合核与 ComfyUI 的 native/triton 是否同级"——从推断变
-实测。工具（已入库，长输出重定向）：
-`tools/align/bench_kernels.py`（venv214 in-process，跑 eager/triton/native 三方，可
-`--ours-json` 合并 ours 行并打印每样本占比）+ `tools/bench_ops.cpp`（CMake target
+实测。工具（已入库，长输出重定向；第十三轮起在 `tools/bench/`，align 只留对拍语义）：
+`tools/bench/bench_kernels.py`（venv214 in-process，跑 eager/triton/native 三方，可
+`--ours-json` 合并 ours 行并打印每样本占比）+ `tools/bench/bench_ops.cpp`（CMake target
 `bench_ops`，直调我们的核）。两边同款方法：CUDA event 每调用一对、逐次同步、warmup 10 ×
 50 取中位。形状取真实 fixture（dit_ref_step）：rms_rope q/k `(1,M,32,128)` bf16 + pe
 `(1,M,1,64,2,2)` fp32；adaln `(1,M,4096)` bf16；swiglu 链 `(M,24576)→(M,12288)`；
@@ -401,3 +401,11 @@ prefix 3200 次）：
 **耦合声明**：数字锚定 4060 Ti + torch/libtorch 2.14.0+cu126 + 此 venv214；native 行是
 直调 `_C.so`（sm89 实跑），不代表 comfy 官方支持配置（他们要求 cu130）。换卡/换 torch
 版本需重跑两个 bench。
+
+**第十三轮（bench 归位，2026-12-26）**：int8 GEMM 已纳入 bench——K=4096 三类投影
+（to_q 4096 / 打包 qkv 12288 / gate_up 24576）× M=4148/8250 三方对比：eager `_int_mm`
+链折算 19-24 TOPS、native `_C.so` int8_linear 119-131、ours cuBLASLt 纯 GEMM 161-164
+（全链含量化比 native 快 7-10%，小 N 慢 27%）。两个工具移到 `tools/bench/`，`make bench`
+一键出统一表；当前基线存 `docs/bench.md`（性能优化合并后由 agent 覆盖为最新表）。
+性能提交的 body 惯例：`perf(...)` 提交 ≤5 行内带关键 before/after 数字（如二轮
+"6.68 -> 2.31 s/it"），历史演变查 git log。
