@@ -79,7 +79,6 @@ VAE::VAE(const VAEConfig &config, at::Device device, SafeFile &weights)
   attn_qkv_ = load_conv(weights, "decoder.middle.1.to_qkv", device_, dtype_);
   attn_proj_ = load_conv(weights, "decoder.middle.1.proj", device_, dtype_);
 
-  const int top = dims_[0];
   for (int i = 0; i < 2; i++) {
     const std::string p = "decoder.middle." + std::to_string(i * 2);
     middle_[i].g0 = load_gamma(weights, p + ".residual.0.gamma", device_, dtype_);

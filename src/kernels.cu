@@ -479,8 +479,11 @@ __global__ void swiglu_quant_fused_kernel(const __nv_bfloat16 *__restrict__ x,
 extern "C" void draw_swiglu_quant_fused(const void *x_bf16, const void *h_bf16, void *q_int8,
                                         void *scale_f32, int64_t rows, cudaStream_t stream) {
   static const bool attr_set = [] {
-    cudaFuncSetAttribute(swiglu_quant_fused_kernel,
-                         cudaFuncAttributeMaxDynamicSharedMemorySize, kSwShared);
+    // A failure cached by the static initializer would permanently skip the fix-up, so it
+    // must surface here rather than as a later launch failure.
+    const cudaError_t err = cudaFuncSetAttribute(
+        swiglu_quant_fused_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, kSwShared);
+    TORCH_CHECK(err == cudaSuccess, "cudaFuncSetAttribute failed: ", cudaGetErrorString(err));
     return true;
   }();
   (void)attr_set;

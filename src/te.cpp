@@ -172,7 +172,7 @@ TEOutput Qwen3VL8B::encode(const std::vector<int32_t> &tokens,
   if (S == 0) throw std::runtime_error("TE encode: empty token sequence");
   at::Tensor ids =
       at::tensor(tokens, at::TensorOptions().dtype(at::kLong)).to(device_);  // (S,)
-  // The embedding module keeps the checkpoint's bf16 dtype (ops.py:771: a bf16 weight
+  // The embedding module keeps the checkpoint's bf16 dtype (ops.py:903-908: a bf16 weight
   // disables the fp32 out_dtype), so the reference's text rows are bf16-grained and only
   // the spliced fp32 vision rows promote the stream to fp32.
   at::Tensor x = dequant_embedding(embed_q_, embed_scale_, ids, cfg_.group)

@@ -97,6 +97,7 @@ std::pair<at::Tensor, at::Tensor> rms_rope(const at::Tensor &q, const at::Tensor
   // the kernel, bf16 result), and only the rope step upcasts to the fp32 frequency table.
   // Casting x to fp32 first would round the normalized value differently before the rotation.
   const bool fast = q.is_cuda() && q.is_contiguous() && k.is_contiguous() && pe.is_contiguous() &&
+                    q_scale.is_contiguous() && k_scale.is_contiguous() &&
                     q.scalar_type() == at::kBFloat16 && k.scalar_type() == at::kBFloat16 &&
                     q_scale.scalar_type() == at::kBFloat16 && k_scale.scalar_type() == at::kBFloat16 &&
                     pe.scalar_type() == at::kFloat && pe.dim() == 6 && pe.size(0) == 1 &&

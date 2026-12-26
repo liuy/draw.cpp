@@ -107,7 +107,10 @@ std::vector<uint8_t> encode_png(const at::Tensor &img01) {
     while (zs.avail_in > 0) {
       zs.next_out = out_buf.data();
       zs.avail_out = static_cast<uInt>(out_buf.size());
-      if (deflate(&zs, Z_NO_FLUSH) < 0) throw std::runtime_error("deflate failed");
+      if (deflate(&zs, Z_NO_FLUSH) < 0) {
+        deflateEnd(&zs);
+        throw std::runtime_error("deflate failed");
+      }
       idat.insert(idat.end(), out_buf.data(), out_buf.data() + out_buf.size() - zs.avail_out);
     }
   }
