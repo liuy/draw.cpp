@@ -1,6 +1,7 @@
 #include "pipeline.h"
 
 #include "latent.h"
+#include "safetensors.h"
 #include "text_encode.h"
 
 #include <sys/stat.h>
@@ -8,6 +9,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
 
 #include <c10/cuda/CUDACachingAllocator.h>
 
@@ -128,6 +130,11 @@ GenResult Pipeline::generate(const SampleParams &params) {
   std::vector<int32_t> pos_ids, neg_ids;
   std::vector<int> slots;
   at::Tensor ctx_pos, ctx_neg, ref_latent_raw, grid;
+  // DRAW_DUMP_STEPS=<dir> captures the reference conditioning (pixels, raw VAE mu,
+  // contexts) and every sampler forward's (x, sigma, context, out) for cross-run
+  // alignment against the python sampler's own captures.
+  const char *dump_steps = std::getenv("DRAW_DUMP_STEPS");
+  int forward_index = 0;
   if (has_ref) {
     at::Tensor ref_rgb = params.ref_image;
     const int64_t h = ref_rgb.size(1), w = ref_rgb.size(2);
@@ -172,7 +179,15 @@ GenResult Pipeline::generate(const SampleParams &params) {
     pixels = at::constant_pad_nd(pixels, {0, 0, 0, 0, 0, static_cast<int64_t>(4) - pixels.size(1)}, 1.0);
     pixels = pixels * 2.0 - 1.0;
     VAE enc_vae(VAEConfig{}, device_, *vae_file_);
-    ref_latent_raw = enc_vae.encode(pixels);
+    // sd.py:1418 upcasts the encoder's output to vae_output_dtype (fp32) before it can
+    // reach process_latent_in; keeping the encoder's bf16 would drag the norm tables and
+    // every intermediate through bf16 rounding and move each processed element by an ulp.
+    ref_latent_raw = enc_vae.encode(pixels).to(at::kFloat);
+    if (dump_steps != nullptr) {
+      save_safetensors(std::string(dump_steps) + "/ref_stage.safetensors",
+                       {{"pixels", pixels.cpu()}, {"mu", ref_latent_raw.cpu()},
+                        {"ctx_pos", ctx_pos.cpu()}, {"ctx_neg", ctx_neg.cpu()}});
+    }
   } else {
     pos_ids = tokenize_prompt(tok_, params.prompt);
     neg_ids = tokenize_prompt(tok_, params.negative);
@@ -195,9 +210,22 @@ GenResult Pipeline::generate(const SampleParams &params) {
   auto denoise = [&](const at::Tensor &x, double sigma, const at::Tensor &ctx) {
     at::Tensor t = at::tensor({sigma}, x.options());
     at::Tensor out = dit_->forward(x.to(at::kBFloat16), t, ctx.to(at::kBFloat16), ref_latents, slots);
+    if (dump_steps != nullptr) {
+      const std::string tag = std::to_string(forward_index);
+      std::map<std::string, at::Tensor> tensors{{"x", x.cpu()}, {"t", t.cpu()},
+                                                {"ctx", ctx.cpu()}, {"out", out.cpu()}};
+      if (!ref_latents.empty()) tensors["ref"] = ref_latents[0].cpu();
+      tensors["slots"] = at::tensor(slots, at::TensorOptions().dtype(at::kInt));
+      save_safetensors(std::string(dump_steps) + "/fwd_" + tag + ".safetensors", tensors);
+    }
+    forward_index++;
     return x - out.to(at::kFloat) * sigma;  // CONST.calculate_denoised
   };
   res.latent_raw = sample(denoise, ctx_pos, ctx_neg, noise, sigmas, params.cfg);
+  if (dump_steps != nullptr) {
+    save_safetensors(std::string(dump_steps) + "/latent_raw.safetensors",
+                     {{"latent_raw", res.latent_raw.cpu()}});
+  }
   res.latent = QwenImage21Latent::process_out(res.latent_raw);
   res.sample_ms = ms_since(t0);
   // VAE phase.
