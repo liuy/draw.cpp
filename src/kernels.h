@@ -34,4 +34,11 @@ void draw_rope_pairs(const void *q_norm, const void *k_norm, const void *pe_f32,
 /** adaln's mul + add (bf16 x * bf16 s + bf16 shift) in one pass, bitwise ATen. */
 void draw_affine_add(const void *x_bf16, const void *s_bf16, const void *sh_bf16, void *out_bf16,
                      int64_t total, int64_t d, cudaStream_t stream);
+/** Number of compiled CUTLASS tile configs for the fused-scale int8 GEMM. */
+int draw_scaled_mm_num_configs(void);
+/** bf16 out [M,N] = (int8 a [M,K] @ int8 w [N,K]^T) * xs[m] * ws[n], the scales fp32
+ *  [M] and [N] applied inside the epilogue in the ATen order acc * (xs * ws). config
+ *  indexes the compiled tile set. Returns a nonzero CUTLASS status on failure. */
+int draw_scaled_mm(void *out, const void *a, const void *w, const void *xs, const void *ws,
+                   int64_t m, int64_t k, int64_t n, int config, cudaStream_t stream);
 }

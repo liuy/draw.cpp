@@ -58,6 +58,15 @@ at::Tensor int8_gemm_lt(const at::Tensor &a, const at::Tensor &w);
 /** q [N, K] int8 * scale [N, 1] then un-rotate: the TE / --no-int8 path. */
 at::Tensor dequant_convrot_weight(const at::Tensor &q, const at::Tensor &scale, int group,
                                   at::ScalarType out);
+/** Count of compiled CUTLASS tile configs behind scaled_mm_bf16. */
+int scaled_mm_num_configs();
+/** a [M, K] int8 @ w [N, K]^T with the per-row a_scale [M, 1] and per-column
+ *  w_scale [N, 1] folded into the GEMM epilogue; bf16 [M, N] out, bitwise the ATen
+ *  chain quant_rowwise -> int8_mm -> fp32 rescale. config < 0 runs the cuBLASLt +
+ *  rescale-kernel fallback, 0.. selects one CUTLASS tile, -2 autotunes once per
+ *  (m, k, n) and caches the fastest backend. */
+at::Tensor scaled_mm_bf16(const at::Tensor &a, const at::Tensor &w, const at::Tensor &a_scale,
+                          const at::Tensor &w_scale, int config = -2);
 
 /** Gather rows of an int8 embedding table and un-rotate only those rows. */
 at::Tensor dequant_embedding(const at::Tensor &q, const at::Tensor &scale, const at::Tensor &ids,

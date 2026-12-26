@@ -36,11 +36,22 @@ add_library(draw_core STATIC ${DRAW_CORE_SRC} ${DRAW_CORE_CUDA})
 if(DRAW_CORE_CUDA AND CMAKE_CUDA_COMPILER)
   set_target_properties(draw_core PROPERTIES CUDA_ARCHITECTURES "61;89")
 endif()
+# cutlass_gemm.cu instantiates only the sm80-path int8 kernels sm89 runs; building
+# them for sm_61 fails (OpClassTensorOp needs sm_75+) and buys nothing.
+if(DRAW_CORE_CUDA AND CMAKE_CUDA_COMPILER)
+  foreach(src ${DRAW_CORE_CUDA})
+    if(src MATCHES "cutlass_gemm[.]cu$")
+      set_source_files_properties(${src} PROPERTIES CUDA_ARCHITECTURES "89")
+    endif()
+  endforeach()
+endif()
 target_include_directories(draw_core PUBLIC
   ${CMAKE_SOURCE_DIR}/src
   ${CMAKE_SOURCE_DIR}/third_party/cpp-httplib
   ${CMAKE_SOURCE_DIR}/third_party
-  ${CMAKE_SOURCE_DIR}/third_party/stb)
+  ${CMAKE_SOURCE_DIR}/third_party/stb
+  ${CMAKE_SOURCE_DIR}/third_party/cutlass/include
+  ${CMAKE_SOURCE_DIR}/third_party/cutlass_extensions)
 target_link_libraries(draw_core PUBLIC ${TORCH_LIBRARIES})
 target_include_directories(draw_core PUBLIC ${CUDAToolkit_INCLUDE_DIRS})
 target_link_libraries(draw_core PUBLIC CUDA::cublasLt)

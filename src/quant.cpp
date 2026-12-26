@@ -315,6 +315,104 @@ void lt_matmul(int64_t m, int64_t k, int64_t n, const void *a, const void *w, vo
 
 }  // namespace
 
+int scaled_mm_num_configs() { return draw_scaled_mm_num_configs(); }
+
+namespace {
+
+// Per (m, k, n): the backend the one-shot autotune picked. -1 = cuBLASLt +
+// rescale kernel, 0.. = a CUTLASS tile config. Both compute bitwise the same
+// values; the race is decided purely on time.
+std::map<std::tuple<int64_t, int64_t, int64_t>, int> &scaled_plans() {
+  static std::map<std::tuple<int64_t, int64_t, int64_t>, int> plans;
+  return plans;
+}
+
+// Steady-state time of one backend on the real buffers, or -1 if it declines
+// the shape. The first call runs untimed so plan builds and can_implement
+// caches don't pollute the measurement.
+double time_scaled(int config, const at::Tensor &a, const at::Tensor &w, const at::Tensor &xs,
+                   const at::Tensor &ws, at::Tensor &out) {
+  const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+  const int64_t m = a.size(0), k = a.size(1), n = w.size(0);
+  const auto run = [&]() -> bool {
+    if (config < 0) {
+      at::Tensor acc = int8_gemm_lt(a, w);
+      draw_rescale_int32(acc.const_data_ptr(), xs.const_data_ptr(), ws.const_data_ptr(),
+                         out.data_ptr(), m * n, n, stream);
+      return true;
+    }
+    return draw_scaled_mm(out.data_ptr(), a.const_data_ptr(), w.const_data_ptr(),
+                          xs.const_data_ptr(), ws.const_data_ptr(), m, k, n, config,
+                          stream) == 0;
+  };
+  cudaEvent_t ev0, ev1;
+  cudaEventCreate(&ev0);
+  cudaEventCreate(&ev1);
+  try {
+    if (!run()) return -1;
+  } catch (const std::runtime_error &) {
+    return -1;
+  }
+  cudaEventRecord(ev0, stream);
+  for (int r = 0; r < 3; r++) {
+    if (!run()) return -1;
+  }
+  cudaEventRecord(ev1, stream);
+  cudaEventSynchronize(ev1);
+  float ms = 0;
+  cudaEventElapsedTime(&ms, ev0, ev1);
+  cudaEventDestroy(ev0);
+  cudaEventDestroy(ev1);
+  return ms / 3.0;
+}
+
+}  // namespace
+
+at::Tensor scaled_mm_bf16(const at::Tensor &a, const at::Tensor &w, const at::Tensor &a_scale,
+                          const at::Tensor &w_scale, int config) {
+  TORCH_CHECK(a.dim() == 2 && w.dim() == 2, "scaled_mm_bf16 needs 2D inputs");
+  TORCH_CHECK(a.scalar_type() == at::kChar && w.scalar_type() == at::kChar,
+              "scaled_mm_bf16 needs int8 operands");
+  TORCH_CHECK(a.is_cuda() && a.is_contiguous() && w.is_contiguous(),
+              "scaled_mm_bf16 needs contiguous CUDA operands");
+  TORCH_CHECK(a.size(1) == w.size(1), "K mismatch between activation and weight");
+  const int64_t m = a.size(0), k = a.size(1), n = w.size(0);
+  at::Tensor out = at::empty({m, n}, a.options().dtype(at::kBFloat16));
+  if (m == 0 || n == 0 || k == 0) return out;
+  at::Tensor xs = a_scale.reshape({-1}).contiguous();
+  at::Tensor ws = w_scale.reshape({-1}).contiguous();
+
+  if (config == -2) {
+    const auto key = std::make_tuple(m, k, n);
+    auto it = scaled_plans().find(key);
+    if (it == scaled_plans().end()) {
+      int best = -1;
+      double best_ms = -1;
+      for (int c = -1; c < draw_scaled_mm_num_configs(); c++) {
+        const double ms = time_scaled(c, a, w, xs, ws, out);
+        if (ms >= 0 && (best_ms < 0 || ms < best_ms)) {
+          best_ms = ms;
+          best = c;
+        }
+      }
+      it = scaled_plans().emplace(key, best).first;
+    }
+    config = it->second;
+  }
+
+  if (config < 0) {
+    at::Tensor acc = int8_gemm_lt(a, w);
+    draw_rescale_int32(acc.const_data_ptr(), xs.const_data_ptr(), ws.const_data_ptr(),
+                       out.data_ptr(), m * n, n, at::cuda::getCurrentCUDAStream());
+  } else {
+    const int status = draw_scaled_mm(out.data_ptr(), a.const_data_ptr(), w.const_data_ptr(),
+                                      xs.const_data_ptr(), ws.const_data_ptr(), m, k, n, config,
+                                      at::cuda::getCurrentCUDAStream());
+    TORCH_CHECK(status == 0, "cutlass scaled_mm failed with status ", status);
+  }
+  return out;
+}
+
 at::Tensor int8_gemm_lt(const at::Tensor &a, const at::Tensor &w) {
   TORCH_CHECK(a.dim() == 2 && w.dim() == 2, "int8_gemm_lt needs 2D inputs");
   TORCH_CHECK(a.scalar_type() == at::kChar && w.scalar_type() == at::kChar,
@@ -432,17 +530,14 @@ at::Tensor QuantLinear::forward(const at::Tensor &x) const {
   at::Tensor x_rot = rotate_act(x2d, h);
 
   // The fused kernels compute the identical value sequence in one pass where the ATen
-  // chain would spend several; test_quant.cpp pins them bitwise to that chain.
+  // chain would spend several; test_quant.cpp pins them bitwise to that chain. The
+  // rescale rides in the GEMM epilogue when the autotuned backend wins that way.
   const int64_t m = x2d.size(0);
   at::Tensor q = at::empty({m, k}, x.options().dtype(at::kChar));
   at::Tensor x_scale = at::empty({m, 1}, x.options().dtype(at::kFloat));
-  const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
-  draw_quant_rowwise(x_rot.const_data_ptr(), q.data_ptr(), x_scale.data_ptr(), m, k, stream);
-  at::Tensor result = int8_gemm_lt(q, w);  // [M, N] int32, exact integer accumulation
-  at::Tensor out = at::empty({m, n}, x.options());
-  draw_rescale_int32(result.const_data_ptr(), x_scale.const_data_ptr(),
-                     w_scale.reshape({1, -1}).const_data_ptr(), out.data_ptr(), m * n, n,
-                     stream);
+  draw_quant_rowwise(x_rot.const_data_ptr(), q.data_ptr(), x_scale.data_ptr(), m, k,
+                     at::cuda::getCurrentCUDAStream());
+  at::Tensor out = scaled_mm_bf16(q, w, x_scale, w_scale);
 
   std::vector<int64_t> out_shape = x.sizes().vec();
   out_shape.back() = n;
@@ -471,10 +566,7 @@ at::Tensor QuantLinear::forward_swiglu(const at::Tensor &x) const {
   at::Tensor q = at::empty({m, k}, x.options().dtype(at::kChar));
   at::Tensor x_scale = at::empty({m, 1}, x.options().dtype(at::kFloat));
   draw_quant_rowwise(x_rot.const_data_ptr(), q.data_ptr(), x_scale.data_ptr(), m, k, stream);
-  at::Tensor result = int8_gemm_lt(q, w);
-  at::Tensor out = at::empty({m, n}, x.options());
-  draw_rescale_int32(result.const_data_ptr(), x_scale.const_data_ptr(),
-                     w_scale.reshape({1, -1}).const_data_ptr(), out.data_ptr(), m * n, n, stream);
+  at::Tensor out = scaled_mm_bf16(q, w, x_scale, w_scale);
 
   std::vector<int64_t> out_shape = x.sizes().vec();
   out_shape.back() = n;

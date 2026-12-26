@@ -409,3 +409,37 @@ TEST_CASE("pack_qkv's forward is bitwise the three separate q/k/v GEMMs") {
   CHECK(sizes(got) == std::vector<int64_t>({m, 3 * n}));
   CHECK(at::equal(got, want));
 }
+TEST_CASE("scaled_mm_bf16's fused epilogue is bitwise the two-kernel lt path") {
+  if (!at::cuda::is_available()) return;
+  auto iopts = at::TensorOptions().dtype(at::kChar);
+  // The sampler's real shapes: packed qkv N=12288, gate_up N=24576, mlp out
+  // K=12288, plus one small shape off the tile boundaries.
+  for (const auto &shape : {std::make_tuple(int64_t(4148), int64_t(4096), int64_t(4096)),
+                            std::make_tuple(int64_t(4148), int64_t(4096), int64_t(12288)),
+                            std::make_tuple(int64_t(4148), int64_t(4096), int64_t(24576)),
+                            std::make_tuple(int64_t(4148), int64_t(12288), int64_t(4096)),
+                            std::make_tuple(int64_t(128), int64_t(512), int64_t(256))}) {
+    const auto [m, k, n] = shape;
+    at::Tensor x = (at::randn({m, k}) * 3).to(at::kBFloat16).to(at::kCUDA);
+    at::Tensor w = at::randint(-127, 128, {n, k}, iopts).to(at::kCUDA);
+    at::Tensor ws = (at::rand({n, 1}) * 0.01).to(at::kCUDA);
+    // The exact reference: ATen quantize -> int8_mm -> fp32 rescale -> bf16.
+    at::Tensor x_rot = draw::rotate_act(x, draw::hadamard(256, at::kCUDA, at::kBFloat16));
+    at::Tensor q, xs;
+    std::tie(q, xs) = draw::quant_rowwise(x_rot);
+    at::Tensor acc = draw::int8_mm(q, w.t().contiguous());
+    at::Tensor want = (acc.to(at::kFloat) * (xs * ws.reshape({1, -1}))).to(at::kBFloat16);
+    CAPTURE(m);
+    CAPTURE(k);
+    CAPTURE(n);
+    for (int config = -1; config < draw::scaled_mm_num_configs(); config++) {
+      at::Tensor got = draw::scaled_mm_bf16(q, w, xs, ws, config);
+      CAPTURE(config);
+      CHECK(sizes(got) == std::vector<int64_t>({m, n}));
+      CHECK(at::equal(got, want));
+    }
+    // The autotuned path must agree too, whichever backend it picked.
+    at::Tensor got = draw::scaled_mm_bf16(q, w, xs, ws);
+    CHECK(at::equal(got, want));
+  }
+}
