@@ -31,57 +31,47 @@ adaln 全行 3250 + prefix 3200 次；分母 = e2e 锚点的 DiT 每样本预算
 ComfyUI 运行时禁用 cuda/triton 的现役状态对 eager(dispatch) 行生效（bench 进程不 import
 comfy 就不受限；可达性勘误见 AGENTS.md）。换卡/换 torch 版本需重跑 `make bench`。
 
-## 2026-12-26 基线（第十三轮，`make bench` 全量实测）
+## 2026-12-27 基线（第十八轮，`make bench` 全量实测）
 
-环境：RTX 4060 Ti 16GB / driver 580.178.04 / libtorch 2.14.0+cu126（venv214 torch 同版同核）/ zlib 1.2.11（系统与 venv 同版）。测量方法见「方法论」。
+环境：RTX 4060 Ti 16GB / driver 580.178.04 / libtorch 2.14.0+cu126（venv214 torch 同版同核）/ zlib 1.2.11（系统与 venv 同版）。测量方法见「方法论」。第十八轮落地 rms_rope / adaln / swiglu 三个位级融合核（native≠eager 实证与归约序契约见 AGENTS.md「ATen 语义」）。
 
 ### 小 op（融合核，µs 中位）
 
 | op | eager 现役(dispatch) | eager(direct) | triton | native | ours |
 |---|---|---|---|---|---|
-| rms_rope | 9922 (5056) | 9875 (4969) | 1481 (790) | **1178 (630)** | 2286 (1187) |
-| adaln 全行 | 1652 (875) | 1600 (823) | 640 (368) | **611 (346)** | 1068 (539) |
-| adaln prefix 行 | 825 (125) | 825 (125) | 369 (145) | **348 (122)** | 538 (**38**) |
-| swiglu 量化链 | 13948 (7035) | 同左 | 6742 (3404) | **1957 (1021)** | 5098 (2582) |
+| rms_rope | 9925 (5065) | 9874 (4971) | 1482 (791) | 1165 (617) | **1119 (564)** |
+| adaln 全行 | 1652 (873) | 1601 (824) | 640 (366) | 602 (336) | **543 (281)** |
+| adaln prefix 行 | — (—) | 824 (115) | 366 (141) | 336 (109) | **283 (24)** |
+| swiglu 量化链 | 13937 (7035) | 同左 | 6734 (3403) | 1948 (1012) | 4404 (2406) |
 
-与第十二轮首测一致（同方法重跑，逐格 ±0-30%，tiny 形状噪声最大）。
+括号值 M=4148。rms_rope 与 adaln（全行 + prefix）已**全部低于 native**；swiglu 位级融合核
+5098→4404µs（-14%）但未过 native 线（原因与剩余路线见 AGENTS.md 性能可行动项）。
 
-### 每样本占比（25 步样本折算，计数见「方法论」）
+### 每样本占比（25 步样本折算，计数见「方法论」；分母 = 44.3 s DiT 预算）
 
-- **vs native：不同级**——我们每 op 慢 1.5-2.6×，三 op 合计差 **8.6% 的 DiT 采样时长**
-  （txt2img 3.81s/44.3s、img2img 8.94s/≥103s，两负载几乎同百分比，时间与 M 同比放大）。
-  分 op：swiglu 5.7%/4.9%、rms_rope 2.0%/1.7%、adaln 0.9%/2.1%。差距来源明确：native
-  每个都是**单核全融合**（rms_rope=norm+rope 一遍；adaln=LN+scale+shift 一遍；swiglu=
-  激活+旋转+量化一遍、旋转行驻 shared memory），我们每处多 1-3 遍全量访存（swiglu 链
-  ~1.4GB vs native ~0.5GB）。
-- **vs triton：实测同级**（net ±1% 内，方向随负载反转：txt2img triton 慢 0.85%，
-  img2img triton 快 0.64%）——互有胜负：我们的 swiglu 链比 triton 快 1.3×（triton 的
-  量化核单独跑、旋转仍走 ATen bmm），rms_rope/adaln 比 triton 慢 1.55-1.69×（triton
-  至少把 rope/norm 的元素级部分融了）。
-- **vs 现役 eager（今天真实服务路径）：实测我们快 1.5-4.3×/op**（rms_rope 4.3×、
-  swiglu 2.7×、adaln 1.5×），三 op 合计省样本的 32%/28%。comfy 现役路径这三个 op 的
-  花销 ≈ 我们整步 DiT 的一半。
-- 小形状我们反而赢：prefix=52 的 adaln 55µs vs native 118µs（launch-bound 段，核数少
-  占优）——tiny 形状不值得优化。
+- ours 三 op 合计 = 11.5 s/样本（26% DiT）：rms_rope 4.04%、adaln 3.98% + prefix 2.04%、
+  swiglu 15.92%。vs native：三 op 合计 8.0 s（18%）——rms_rope / adaln / prefix 已赢，
+  swiglu 尚差 7.05 vs 3.12 s/样本。
+- vs 现役 eager（今天真实服务路径）：rms_rope 8.9×、adaln 3.0×、swiglu 3.2×；
+  eager 三 op 合计 ≈ 104% DiT，ours 26%。
+- 每样本节省（op 表推算）：img2img ≈5.5 s（103→97.8 s，4.13→≈3.9 s/it）、
+  txt2img ≈2.2 s（44.3→42.1 s，1.78→≈1.68 s/it）。e2e 锚逐字节不变，故节省纯来自 op 表。
 
 ### int8 GEMM（K=4096 三类投影，µs 中位）
 
 | shape | eager(int8_linear) | native(int8_linear) | ours 全链 | ours 纯 GEMM |
 |---|---|---|---|---|
-| N=4096 | 14516 (7424) | 2111 (1109) | 2680 (1421) | **1710 (847)** |
-| N=12288 | 36290 (18833) | 6974 (2766) | **6484 (3184)** | 5152 (2599) |
-| N=24576 | 69745 (36298) | 13463 (5260) | **12162 (5941)** | 10303 (5254) |
+| N=4096 | 14554 | 2189 | 2722 | 1738 |
+| N=12288 | 36523 | 6941 | 6649 | 5243 |
+| N=24576 | 70324 | 13312 | 12340 | 10491 |
 
-TOPS（有效值）：ours 纯 GEMM 六个形状全部 **161-164 TOPS**；native 全链折算 119-131
-（二轮口径 124-154，一致）；eager 全链折算 19-24——`_int_mm` 默认策略 + 每调用
-`weight.T.contiguous()` + 分块 rescale，这就是 ComfyUI 现役 GEMM 的真实价位。
-全链对比：ours 比 native 快 7-10%（N=12288/24576），N=4096 慢 27%（小 GEMM 时
-我们的非融合 rotate/quant 占比变大）——比 GEMM 本身两边同为 cuBLAS 系（ ours LT vs
-CUTLASS），差距在量化链的融合度。
+TOPS（有效值）：ours 纯 GEMM 六个形状 158-159；native 全链折算 119-126——与第十三轮一致
+（±2% 噪声内），GEMM 段无变化。全链对比：ours 比 native 快 7-10%（N=12288/24576），
+N=4096 慢 24%（小 GEMM 时非融合 rotate/quant 占比变大）。
 
-### e2e 锚点（位级对齐 ComfyUI，2026-12-26）
+### e2e 锚点（位级对齐 ComfyUI，2026-12-27 复验）
 
-- txt2img：**46.76 dB / SSIM 0.9999962**，PNG 与 ComfyUI 逐字节相同（md5 16e195ec…），**1.78 s/it**。
-- img2img：**52.95 dB / SSIM 1.0000**，PNG 逐字节相同（md5 e6efcfa6…），**4.13 s/it**。
-- DiT 预算参考：txt2img 每样本 ≈44.3 s / 50 forward ≈ 884 ms/forward（`bench_kernels.py`
-  的 %DiT 列以此为分母）。
+- txt2img：PNG 与 ComfyUI 逐字节相同（md5 16e195ec…原样），e2e 3/3 绿。
+- img2img：PNG 逐字节相同（md5 e6efcfa6…原样）。
+- DiT 预算参考：txt2img 每样本 ≈44.3 s / 50 forward ≈ 884 ms/forward（第八轮测量，本季
+  op 优化后推算 ≈42.1 s，见上）。

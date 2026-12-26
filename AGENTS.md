@@ -55,6 +55,23 @@ dtype 提升、查表计算设备、标量语义、张量布局。位级锚定�
 - **ATen 张量 ÷ CPU 标量折叠成"取倒数再乘"**，与 python 的广播真除从某步起差 1 fp32 ulp
   （除数 1.0 时被掩盖）。位级对齐必须把除数物化成 CUDA 张量。
 - **`at::addcmul` 是单舍入 FMA**：拆成 mul + add 是两次舍入，必差 ulp——位级对齐必须复刻 FMA。
+  同理 nvcc 默认 `-fmad` 把 mul+add 合成单舍入 FMA：复刻 Welford/归约链时每一步都要用显式
+  `__fmaf_rn`/`__fdiv_rn` 写死。bf16 平方积在 fp32 精确，平方和路径对此不敏感；LN 的
+  delta*(1/c) 等任意 fp32 乘加敏感——layer_norm_kernel.cu 的模拟序已由探针逐位验证
+  （tools/bench/probe_native_eager.py）。
+- **rms_norm / layer_norm (CUDA bf16) 的位级契约 = vectorized_layer_norm_kernel**
+  （v2.14.0 两种 norm 合用 layer_norm_kernel.cu）：块 = (32x, 4y) 128 线程、每行一块、vec4 =
+  4 个 bf16。rms(128 宽) 只有 warp 0 载入（lane l 一个 vec4）：逐 lane 顺序平方和 + shuffle-down
+  树，其余 warp 贡献精确零；LN(4096 宽) 每线程 8 个 vec4 = 32 元素全 Welford（FMA 链）+ warp 树
+  + 4 warp 共享组合；rstd = `rsqrtf(sum/N + eps)`；rms 的 apply 是 `gamma * (rstd * x)`，无
+  affine 的 LN 是 `rstd * (x - mean)`——乘法顺序与舍入边界在 tests/test_ops.cpp 逐位钉死。
+- **native `_C.so` ≠ eager 位级（第十八轮探针实证）**：rms_rope 差 0.002%、adaln 差 34%、
+  swiglu 量化链差 8.6% 且 scale 全行不同——comfy_kitchen 的 cuda 后端不是 eager 的逐位复刻，
+  不能当 fixture，也不能证明"融合必位级安全"。位级唯一参照是 ATen 链本身。
+- **cuBLAS bf16 GEMM 的归约序 = mma.sync m16n8k16 递增 k**（sm_89 实证，0/101M 差异）：自写
+  kernel 用相同 HMMA 指令序列（k 升序、fp32 累加、无 split-K）即逐位复刻 ATen bmm——swiglu
+  融合核走的就是这条路线。A 片寄存器序 {a0=(g,cc), a1=(g+8,cc), a2=(g,cc+8), a3=(g+8,cc+8)}；
+  B 片每线程持同一 n 列的 (k,k+1) 与 (k+8,k+9) 两对（ht [n][k] 布局下一次 4B load 一对）。
 - **process_in 类查表先升 fp32**：comfy 的 mu 在 sd.py:1418 先升 fp32 才进 process_latent_in；
   C++ 若按 VAE 输出的 bf16 scalar_type 建 mean/std 表，减/除每步 bf16 舍入。
 - **TE embedding 保留 checkpoint 的 bf16 颗粒**：weight 为 bf16 时禁用 fp32 out_dtype（ops.py:771），
@@ -274,12 +291,12 @@ AGPL-3.0。参考代码 ComfyUI（GPL-3.0）与 Draw Things（GPL-3.0）可合�
   性能历史查 git log：perf 提交 body ≤5 行带关键 before/after 数字。
 - docs/vram-v2.md — 显存 v2 研究（Draw Things 层粒度卸载策略读源笔记），未实现。
 - README.md — 安装、权重、用法、HTTP API。
-- 性能可行动项（位级锚不动的前提下，按可行性排序）：
-  1. **rms_rope 最可行**：把 rms_norm 内联进 draw_rope_pairs（核内复制 ATen rms_norm 的块归约
-     顺序，归约宽仅 128、单 head 内）；comfy native 已做到与 eager 逐位相等，可行性有先例。
-     省 2 遍全量访存，bitwise 闸门现成（test_dit 的 rms_rope 算子级逐位钉死）。动手前须读
-     ATen RmsNormKernel 源码逐行复制（T-1..T-4）。
-  2. **swiglu 差距最大但位级风险最高**：单核化必须复制 cuBLAS bf16 bmm 的 K=256 归约顺序
-     （test_quant 钉死），或放弃锚让旋转换序——放弃锚是用户决策，不单方面动。
-  3. **adaln 缓**：LN 归约宽 4096，复制 ATen 行归约成本高，收益 ~1-2%。
-  4. 兑现后的理论上限：追平 native = 每样本省 ~8.6% DiT 采样时长。
+- 性能可行动项（第十八轮后更新：rms_rope / adaln / swiglu 三项已落地，见 docs/bench.md 新基线）：
+  1. **swiglu 追平 native 尚未达成**：融合核（位级全绿）4433µs vs native 1956µs。瓶颈是 TC
+     利用率 ~50%（21 cy/HMMA vs cuBLAS 12 cy，零 B 片实验证明与访存无关）；HMMA 总量被位级
+     语义钉死在 25.9G MAC（TC 物理下限 1.58 ms，cuBLAS 实测 32.8 TFLOPS），要打进 1956µs
+     需 CUTLASS 级管线（cp.async + shared-staged B + ldmatrix + 每 warp 4+ 独立 acc 链），
+     且 96 KiB shared 的 rot 暂存把占用压在 12 warp/SM——下一步应从「rot 去共享化（寄存器
+     持有）+ cp.async 双缓冲 ht 窗口」入手。
+  2. 剩余可行动项：int8 GEMM 的 N=4096 族（to_q/k/v 拆分侧）慢 native 27%；DiT 采样器其余
+     融合核已接近访存下限。
