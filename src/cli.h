@@ -25,8 +25,7 @@ GenArgs parse_gen(int argc, char **argv, bool dump_mode = false);
 /** The dump target (argv[2]; the caller has already matched argv[1] == "dump"). */
 std::string dump_target(int argc, char **argv);
 
-/** True for every subcommand main() dispatches; serve is the dev alias of draw-server
- *  (same draw::serve loop, plan D6). */
+/** True for every subcommand main() dispatches (gen / info / dump / serve, plan D6). */
 bool known_command(const std::string &cmd);
 
 }  // namespace draw

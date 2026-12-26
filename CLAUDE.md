@@ -1,7 +1,7 @@
 # draw.cpp
 
 C++ 图像生成引擎：libtorch/ATen 复刻 ComfyUI 的 Qwen-Image-2.1 推理管线。
-CLI（`draw`）+ HTTP 服务（`draw-server`）。AGPL-3.0。Linux + NVIDIA CUDA（Windows 源码级可移植）。
+单一二进制 `draw`（子命令 gen / info / dump / serve，serve 即 HTTP 服务）。AGPL-3.0。Linux + NVIDIA CUDA（Windows 源码级可移植）。
 
 ## 构建
 

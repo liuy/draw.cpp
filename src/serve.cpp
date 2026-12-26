@@ -97,7 +97,7 @@ int serve(const std::string &models_dir, const std::string &tokenizer_dir,
   std::signal(SIGTERM, on_signal);
   std::signal(SIGINT, on_signal);
 
-  log_line("draw-server " + std::string(kVersion) + ", weights from " + models_dir);
+  log_line("draw serve " + std::string(kVersion) + ", weights from " + models_dir);
   Pipeline pipeline(models_dir, tokenizer_dir, at::kCUDA);
   // The caching allocator initializes lazily; /health reads stats before any generation,
   // so touch the device once or getDeviceStats throws "Invalid device argument".

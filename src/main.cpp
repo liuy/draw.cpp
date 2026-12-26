@@ -1,5 +1,5 @@
-// draw's CLI: gen / info / dump / serve. serve is the dev alias of draw-server (same
-// draw::serve loop, plan D6). The real parameter defaults live here per plan step 6:
+// draw's CLI: gen / info / dump / serve (one binary; the HTTP loop is plan D6).
+// The real parameter defaults live here per plan step 6:
 // cfg 2.5 / seed 0 for the CLI, because the sampler's own defaults are sentinels that
 // must never be silently misused. The grammar itself is in cli.cpp (testable).
 #include <algorithm>

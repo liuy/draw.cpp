@@ -19,7 +19,7 @@
 
 namespace {
 
-constexpr const char *kServer = "build/draw-server";
+constexpr const char *kServer = "build/draw";
 
 /** A server process whose stdout (the DRAW_SERVER_PORT line) is readable and whose pid
  *  is killable; popen hides the pid, so fork and exec by hand. */
@@ -39,7 +39,7 @@ struct ServerProc {
       close(fds[0]);
       close(fds[1]);
       freopen("/dev/null", "w", stderr);
-      execl(kServer, kServer, "--port", "0", static_cast<char *>(nullptr));
+      execl(kServer, kServer, "serve", "--port", "0", static_cast<char *>(nullptr));
       _exit(127);
     }
     close(fds[1]);
@@ -140,7 +140,7 @@ httplib::Result generate(int port, const nlohmann::json &body) {
 
 }  // namespace
 
-TEST_CASE("draw-server serves, phases VRAM, and recovers") {
+TEST_CASE("draw serve serves, phases VRAM, and recovers") {
   ServerProc server;
   server.start();
 

@@ -28,9 +28,7 @@ find_package(CUDAToolkit REQUIRED)
 
 file(GLOB DRAW_CORE_SRC CONFIGURE_DEPENDS ${CMAKE_SOURCE_DIR}/src/*.cpp)
 file(GLOB DRAW_CORE_CUDA CONFIGURE_DEPENDS ${CMAKE_SOURCE_DIR}/src/*.cu)
-list(REMOVE_ITEM DRAW_CORE_SRC
-  ${CMAKE_SOURCE_DIR}/src/main.cpp
-  ${CMAKE_SOURCE_DIR}/src/server_main.cpp)
+list(REMOVE_ITEM DRAW_CORE_SRC ${CMAKE_SOURCE_DIR}/src/main.cpp)
 
 add_library(draw_core STATIC ${DRAW_CORE_SRC} ${DRAW_CORE_CUDA})
 if(DRAW_CORE_CUDA AND CMAKE_CUDA_COMPILER)
@@ -60,18 +58,10 @@ target_compile_options(draw_core PUBLIC -Wall -Wextra -Wno-unused-parameter)
 add_executable(draw src/main.cpp)
 target_link_libraries(draw PRIVATE draw_core)
 
-if(EXISTS ${CMAKE_SOURCE_DIR}/src/server_main.cpp)
-  add_executable(draw-server src/server_main.cpp src/serve.cpp)
-  target_link_libraries(draw-server PRIVATE draw_core)
-  set(_draw_server_target draw-server)
-else()
-  set(_draw_server_target "")
-endif()
-
 # Single-directory distribution: the binaries find libtorch's .so next to them or
 # in the vendored tree, without LD_LIBRARY_PATH in the user's shell.
 if(NOT WIN32)
-  set_target_properties(draw ${_draw_server_target} PROPERTIES
+  set_target_properties(draw PROPERTIES
     BUILD_RPATH "${TORCH_LIBRARY_DIR};$ORIGIN;$ORIGIN/lib"
     INSTALL_RPATH "$ORIGIN;$ORIGIN/lib;$ORIGIN/../third_party/libtorch/lib")
 endif()
@@ -96,4 +86,4 @@ foreach(t test_pipeline test_serve)
   endif()
 endforeach()
 
-install(TARGETS draw ${_draw_server_target} RUNTIME DESTINATION bin)
+install(TARGETS draw RUNTIME DESTINATION bin)

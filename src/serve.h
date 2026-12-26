@@ -1,4 +1,4 @@
-// draw-server's HTTP loop (plan D6/D10): the speech.cpp server shape - one Pipeline,
+// draw serve's HTTP loop (plan D6/D10): the speech.cpp server shape - one Pipeline,
 // one generation at a time, OpenAI-style error objects.
 #pragma once
 
