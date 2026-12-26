@@ -66,6 +66,20 @@ bool cuda_is_turing(c10::DeviceIndex index) {
   return turing;
 }
 
+// bf16 mma.sync (the fused swiglu chain's rotate) needs sm_80+; other devices keep the
+// ATen bmm chain.
+bool cuda_has_bf16_mma(c10::DeviceIndex index) {
+  static std::map<c10::DeviceIndex, bool> cache;
+  const auto it = cache.find(index);
+  if (it != cache.end()) return it->second;
+  bool ok = false;
+  if (auto *prop = at::cuda::getDeviceProperties(index)) {
+    ok = prop->major >= 8;
+  }
+  cache[index] = ok;
+  return ok;
+}
+
 int n_alignment(const at::Tensor &a) {
   return (a.is_cuda() && cuda_is_turing(a.device().index())) ? 32 : 8;
 }
@@ -106,6 +120,19 @@ at::Tensor hadamard(int n, at::Device device, at::ScalarType dtype) {
   h = h.to(dtype).to(device).contiguous();
   cache[key] = h;
   return h;
+}
+
+at::Tensor hadamard_t(int n, at::Device device, at::ScalarType dtype) {
+  // The fused swiglu kernel walks the Hadamard by columns (its B fragments pair
+  // consecutive k values of one output column), so it wants [n][k]; cached like hadamard().
+  const auto key = std::make_tuple(n, static_cast<int8_t>(device.type()),
+                                   static_cast<int8_t>(device.index()), static_cast<int8_t>(dtype));
+  static std::map<std::tuple<int, int8_t, int8_t, int8_t>, at::Tensor> cache;
+  const auto it = cache.find(key);
+  if (it != cache.end()) return it->second;
+  at::Tensor ht = hadamard(n, device, dtype).t().contiguous();
+  cache[key] = ht;
+  return ht;
 }
 
 at::Tensor rotate_act(const at::Tensor &x, const at::Tensor &h) {
@@ -548,8 +575,10 @@ at::Tensor QuantLinear::forward_swiglu(const at::Tensor &x) const {
   if (!x.is_cuda() || x.scalar_type() != at::kBFloat16) return forward(swiglu(x));
 
   // SwiGLUFeedForward.forward (model.py:62-64): the activation rides in one kernel, then
-  // the ordinary rotate -> quantize -> GEMM -> rescale. The rotation stays an ATen bmm:
-  // its reduction order is part of the value, exactly like in forward().
+  // the ordinary rotate -> quantize -> GEMM -> rescale. The fused kernel covers the
+  // sampler's down projection (group 256, 12288 features); it runs the rotate as an
+  // mma.sync sequence that is bitwise the cuBLAS bmm, so the whole chain keeps the exact
+  // value sequence of swiglu_act -> rotate_act -> quant_rowwise in one memory pass.
   const int64_t n = w.size(0), k = w.size(1);
   TORCH_CHECK(x.size(-1) == 2 * k, "forward_swiglu needs [gate | up] rows of width 2K");
   const int64_t m = x.numel() / (2 * k);
@@ -557,15 +586,20 @@ at::Tensor QuantLinear::forward_swiglu(const at::Tensor &x) const {
   if (m == 0) return x2d.reshape({-1, n}).to(x.dtype());
 
   const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
-  at::Tensor act = at::empty({m, k}, x.options());
-  draw_swiglu_act(x2d.const_data_ptr(), act.data_ptr(), m * k, k, stream);
-
-  at::Tensor h = hadamard(group, x.device(), x.scalar_type());
-  at::Tensor x_rot = rotate_act(act, h);
-
   at::Tensor q = at::empty({m, k}, x.options().dtype(at::kChar));
   at::Tensor x_scale = at::empty({m, 1}, x.options().dtype(at::kFloat));
-  draw_quant_rowwise(x_rot.const_data_ptr(), q.data_ptr(), x_scale.data_ptr(), m, k, stream);
+  if (k == 12288 && group == 256 && x.is_contiguous() && w.is_contiguous() &&
+      cuda_has_bf16_mma(x.device().index())) {
+    draw_swiglu_quant_fused(x2d.const_data_ptr(),
+                            hadamard_t(group, x.device(), x.scalar_type()).const_data_ptr(),
+                            q.data_ptr(), x_scale.data_ptr(), m, stream);
+  } else {
+    at::Tensor act = at::empty({m, k}, x.options());
+    draw_swiglu_act(x2d.const_data_ptr(), act.data_ptr(), m * k, k, stream);
+    at::Tensor h = hadamard(group, x.device(), x.scalar_type());
+    at::Tensor x_rot = rotate_act(act, h);
+    draw_quant_rowwise(x_rot.const_data_ptr(), q.data_ptr(), x_scale.data_ptr(), m, k, stream);
+  }
   at::Tensor out = scaled_mm_bf16(q, w, x_scale, w_scale);
 
   std::vector<int64_t> out_shape = x.sizes().vec();

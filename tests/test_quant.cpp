@@ -10,6 +10,7 @@
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <doctest/doctest.h>
 
+#include "kernels.h"
 #include "quant.h"
 #include "safetensors.h"
 
@@ -237,24 +238,37 @@ TEST_CASE("a non-bf16 CUDA input takes the ATen chain, not the bf16 fused kernel
 TEST_CASE("forward_swiglu folds the activation bitwise at the sampler's real shapes") {
   if (!at::cuda::is_available()) return;
   auto iopts = at::TensorOptions().dtype(at::kChar);
-  const int64_t m = 4148, k_in = 24576, k_out = 12288, n = 4096;
-  at::Tensor x = (at::randn({m, k_in}) * 3).to(at::kBFloat16).to(at::kCUDA);
-  at::Tensor w = at::randint(-127, 128, {n, k_out}, iopts).to(at::kCUDA);
-  at::Tensor ws = (at::rand({n, 1}) * 0.01).to(at::kCUDA);
+  for (const int64_t m : {4148, 8250}) {
+    const int64_t k_in = 24576, k_out = 12288, n = 4096;
+    at::Tensor x = (at::randn({m, k_in}) * 3).to(at::kBFloat16).to(at::kCUDA);
+    at::Tensor w = at::randint(-127, 128, {n, k_out}, iopts).to(at::kCUDA);
+    at::Tensor ws = (at::rand({n, 1}) * 0.01).to(at::kCUDA);
 
-  draw::QuantLinear fused{w, ws, {}, 256, draw::QuantMode::INT8_MM};
-  at::Tensor got = fused.forward_swiglu(x);
+    // The fused chain's q and scale bitwise against swiglu -> rotate_act -> quant_rowwise:
+    // this pins the mma rotate against the cuBLAS bmm reduction order directly.
+    at::Tensor act = draw::swiglu(x);
+    at::Tensor x_rot = draw::rotate_act(act, draw::hadamard(256, at::kCUDA, at::kBFloat16));
+    at::Tensor q_want, xs_want;
+    std::tie(q_want, xs_want) = draw::quant_rowwise(x_rot);
 
-  // Reference: the plain ATen activation, then the plain ATen quantize/GEMM/rescale chain.
-  at::Tensor act = draw::swiglu(x);
-  at::Tensor x_rot = draw::rotate_act(act, draw::hadamard(256, at::kCUDA, at::kBFloat16));
-  at::Tensor q, xs;
-  std::tie(q, xs) = draw::quant_rowwise(x_rot);
-  at::Tensor acc = draw::int8_mm(q, w.t().contiguous());
-  at::Tensor want = (acc.to(at::kFloat) * (xs * ws.reshape({1, -1}))).to(at::kBFloat16);
+    draw::QuantLinear fused{w, ws, {}, 256, draw::QuantMode::INT8_MM};
+    at::Tensor got = fused.forward_swiglu(x);
+    at::Tensor acc = draw::int8_mm(q_want, w.t().contiguous());
+    at::Tensor want = (acc.to(at::kFloat) * (xs_want * ws.reshape({1, -1}))).to(at::kBFloat16);
 
-  CHECK(sizes(got) == std::vector<int64_t>({m, n}));
-  CHECK(at::equal(got, want));
+    CHECK(sizes(got) == std::vector<int64_t>({m, n}));
+    CHECK(at::equal(got, want));
+
+    // Re-run just the quantize half of the fused kernel against the reference q/scale.
+    at::Tensor q = at::empty({m, k_out}, x.options().dtype(at::kChar));
+    at::Tensor xs = at::empty({m, 1}, x.options().dtype(at::kFloat));
+    draw_swiglu_quant_fused(x.const_data_ptr(),
+                             draw::hadamard(256, at::kCUDA, at::kBFloat16).const_data_ptr(),
+                             q.data_ptr(), xs.data_ptr(), m,
+                             at::cuda::getCurrentCUDAStream());
+    CHECK(at::equal(q, q_want));
+    CHECK(at::equal(xs, xs_want));
+  }
 }
 
 TEST_CASE("pre-transposing the weight at load time changes nothing") {

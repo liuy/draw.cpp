@@ -39,6 +39,8 @@ struct QuantLinear {
 /** The normalized regular Hadamard matrix [n, n], cached per (n, device). */
 at::Tensor hadamard(int n, at::Device device);
 at::Tensor hadamard(int n, at::Device device, at::ScalarType dtype);
+/** Column-major walk order companion of hadamard(): the same matrix transposed, cached. */
+at::Tensor hadamard_t(int n, at::Device device, at::ScalarType dtype);
 
 /** x [..., K] rotated in groups of h.size(0): view(-1, K/g, g) @ h, in x's dtype. */
 at::Tensor rotate_act(const at::Tensor &x, const at::Tensor &h);

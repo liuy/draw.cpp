@@ -77,19 +77,15 @@ void bench_m(int64_t m) {
   bench_row("adaln", shape, [&] { draw::adaln(x, scale, shift, eps); });
 
   // swiglu chain: QuantLinear::forward_swiglu minus the GEMM (the comfy side rows exclude
-  // it too) — draw_swiglu_act + Hadamard rotate + draw_quant_rowwise (quant.cpp:559-568),
-  // allocations inside the timed region exactly as the forward does them.
+  // it too) — one fused swiglu+rotate+quantize launch, allocations inside the timed region
+  // exactly as the forward does them.
   at::Tensor xu = at::randn({m, kMlpRaw}, opts);
   at::Tensor h = draw::hadamard(256, x.device(), x.scalar_type());
   bench_row("swiglu_q", shape, [&] {
-    at::Tensor act = at::empty({m, kMlpRaw / 2}, opts);
-    draw_swiglu_act(xu.const_data_ptr(), act.data_ptr(), m * (kMlpRaw / 2), kMlpRaw / 2,
-                    at::cuda::getCurrentCUDAStream());
-    at::Tensor rot = draw::rotate_act(act, h);
     at::Tensor qi = at::empty({m, kMlpRaw / 2}, x.options().dtype(at::kChar));
     at::Tensor xs = at::empty({m, 1}, x.options().dtype(at::kFloat));
-    draw_quant_rowwise(rot.const_data_ptr(), qi.data_ptr(), xs.data_ptr(), m, kMlpRaw / 2,
-                       at::cuda::getCurrentCUDAStream());
+    draw_swiglu_quant_fused(xu.const_data_ptr(), h.const_data_ptr(), qi.data_ptr(),
+                            xs.data_ptr(), m, at::cuda::getCurrentCUDAStream());
   });
 }
 

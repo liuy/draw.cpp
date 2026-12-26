@@ -42,6 +42,14 @@ void draw_affine_add(const void *x_bf16, const void *s_bf16, const void *sh_bf16
 void draw_adaln_fused(const void *x_bf16, const void *s2_bf16, const void *shift_bf16,
                       void *out_bf16, int64_t rows, float eps, cudaStream_t stream);
 
+/** SwiGLU + Hadamard rotate + rowwise int8 quantize in one pass: x bf16 [rows, 24576]
+ *  ([gate | up] of width 12288), h bf16 [256, 256], out q int8 [rows, 12288] and scale
+ *  fp32 [rows]. The rotate is a bitwise copy of the ATen bmm's cuBLAS accumulation
+ *  (mma.sync m16n8k16, k ascending); swiglu and quantize replicate the proven kernels'
+ *  rounding sequences. 96 KiB shared per block. */
+void draw_swiglu_quant_fused(const void *x_bf16, const void *h_bf16, void *q_int8,
+                             void *scale_f32, int64_t rows, cudaStream_t stream);
+
 /** Number of compiled CUTLASS tile configs for the fused-scale int8 GEMM. */
 int draw_scaled_mm_num_configs(void);
 /** bf16 out [M,N] = (int8 a [M,K] @ int8 w [N,K]^T) * xs[m] * ws[n], the scales fp32
