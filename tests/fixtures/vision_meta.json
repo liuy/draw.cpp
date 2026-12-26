@@ -1,0 +1,35 @@
+{
+ "seq": 1070,
+ "seq_pos": 73,
+ "seq_neg": 47,
+ "merged_tokens": 1024,
+ "grid": [
+  1,
+  64,
+  64
+ ],
+ "context_pos_shape": [
+  1,
+  58,
+  4096
+ ],
+ "context_neg_shape": [
+  1,
+  32,
+  4096
+ ],
+ "image_slots": [
+  8
+ ],
+ "ref_latent_shape": [
+  1,
+  64,
+  64,
+  64
+ ],
+ "deepstack_indexes": [
+  8,
+  16,
+  24
+ ]
+}
