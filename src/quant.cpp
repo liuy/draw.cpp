@@ -553,15 +553,14 @@ at::Tensor QuantLinear::forward(const at::Tensor &x) const {
   // int8_linear (quantization.py:1036-1042): rotate the activation into the weight's basis.
   at::Tensor x2d = x.reshape({-1, k});
   if (x2d.size(0) == 0) return x2d.reshape({-1, n}).to(x.dtype());
-  at::Tensor h = hadamard(group, x.device(), x.scalar_type());
-  at::Tensor x_rot = rotate_act(x2d, h);
 
-  // The fused kernels compute the identical value sequence in one pass where the ATen
-  // chain would spend several; test_quant.cpp pins them bitwise to that chain. The
-  // rescale rides in the GEMM epilogue when the autotuned backend wins that way.
+  at::Tensor x_rot = rotate_act(x2d, hadamard(group, x.device(), x.scalar_type()));
   const int64_t m = x2d.size(0);
   at::Tensor q = at::empty({m, k}, x.options().dtype(at::kChar));
   at::Tensor x_scale = at::empty({m, 1}, x.options().dtype(at::kFloat));
+  // The fused kernel computes the identical value sequence in one pass where the ATen
+  // chain would spend several; test_quant.cpp pins it bitwise to that chain. The
+  // rescale rides in the GEMM epilogue when the autotuned backend wins that way.
   draw_quant_rowwise(x_rot.const_data_ptr(), q.data_ptr(), x_scale.data_ptr(), m, k,
                      at::cuda::getCurrentCUDAStream());
   at::Tensor out = scaled_mm_bf16(q, w, x_scale, w_scale);

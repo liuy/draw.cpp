@@ -53,6 +53,7 @@ void draw_adaln_fused(const void *x_bf16, const void *s2_bf16, const void *shift
 void draw_swiglu_quant_fused(const void *x_bf16, const void *h_bf16, void *q_int8,
                              void *scale_f32, int64_t rows, cudaStream_t stream);
 
+
 /** Number of compiled CUTLASS tile configs for the fused-scale int8 GEMM. */
 int draw_scaled_mm_num_configs(void);
 /** bf16 out [M,N] = (int8 a [M,K] @ int8 w [N,K]^T) * xs[m] * ws[n], the scales fp32

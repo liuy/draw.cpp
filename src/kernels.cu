@@ -314,20 +314,42 @@ namespace {
 // The rotate replicates the ATen bmm bitwise: at::matmul folds (rows*48, 256) @ (256,256)
 // into one cuBLAS bf16 GEMM, and on sm_89 every cuBLAS bf16 kernel accumulates with
 // mma.sync m16n8k16 in ascending k order - an mma-sequence kernel is bitwise identical,
-// verified against the chain at both sampler row counts. Warp = one m16 tile of a row
-// (16 of the 48 groups); its 32 n-tiles x 16 k-steps produce the tile's rotated values.
+// verified against the chain at both sampler row counts. The A-fragment register order
+// {a0=(g,cc), a1=(g+8,cc), a2=(g,cc+8), a3=(g+8,cc+8)} comes straight out of one
+// ldmatrix.x4 whose four 8x8 submatrices are (m0-7,k0-7), (m8-15,k0-7), (m0-7,k8-15),
+// (m8-15,k8-15) of the m16k16 tile; the B fragments are the same per-lane (n, k-pair)
+// layout the cuBLAS order demands, held in registers for the whole kernel.
 //
-// The quant scale is row-wide, so the rotated values must all exist before any quantize:
-// pass 1 keeps the swiglu'd A fragments in registers (each expf runs exactly once, each
-// activation byte is read once), parks the bf16 rotated values in shared memory and
-// reduces the row absmax (bf16 rounding is monotone, so max|acc| in fp32 rounds to the
-// absmax the two-kernel chain reads off the rounded values); pass 2 quantizes straight
-// out of shared into coalesced 8-byte q stores. ht is the Hadamard in [n][k] layout so
-// each B-fragment load is one 4-byte pair of consecutive k values.
-constexpr int kSwRows = 4;   // activation rows per block
-constexpr int kSwTiles = 3;  // m16 tiles per row = 48 groups / 16
-constexpr int kSwSlice = 16 * 256;                     // bf16: one warp's rotated tile
-constexpr int kSwShared = kSwRows * kSwTiles * kSwSlice * 2;  // 96 KiB
+// Round-24 pipeline: the v1 kernel re-read the full 128 KiB Hadamard from L2 per warp
+// with 4-byte loads (6.3 GB of L2 sector traffic, 2.2 ms of the 4.4 total), and its
+// 96 KiB rot staging left one block per SM with block-wide phase serialization. v2+
+// (the current shape) fixes the memory system: 16 uniform warps, each owning 16 fixed
+// n-columns with their whole B tile in registers (one 8 KiB L2 read per warp per
+// block); the swiglu'd A tile stages in double-buffered XOR-swizzled shared memory
+// ([group][k], 16-byte units, unit ^ (group & 7) - ldmatrix and STS.128 stay
+// bank-conflict-free); the rotated values park in a second double-buffered swizzled
+// region ([group][n]) until the row's single barrier. The swiglu arithmetic and the
+// previous row's quantize interleave into the tensor-core-bound mma k-loop (the TC
+// pipe is ~12k cycles/row while issue needs only ~4k), row r+2's x words prefetch to
+// L2 a full iteration early, and every warp self-reduces the absmax partials with one
+// lane-strided load plus a butterfly - so only the DRAM stream (506 MB at the ~252
+// GB/s this access pattern sustains) and the TC pipe gate the row cadence. The
+// swiglu element chain itself is bitwise-pinned (ATen silu = two bf16 roundings with
+// an fp32 division between), so it cannot be algebraically shortcut; interleaving is
+// the only lever.
+//
+// The absmax reduction matches the chain bitwise because max is order-independent:
+// the row absmax is the bf16 rounding of max|acc| over all 384 fp32 accumulators
+// (bf16 rounding is monotone), exactly what the two-kernel chain reads off the
+// rounded values. The quantize runs from the parked bf16 rot values with the
+// registered divisor of its own row.
+constexpr int kSwWarps = 16;   // 512 threads, one block per SM (96 KiB shared)
+constexpr int kSwRows = 8;    // activation rows per block; amortizes the B loads
+constexpr int kSwNCols = 16;   // n-columns per warp (16 warps x 16 = 256)
+constexpr int kSwGroups = 48;  // 12288 / 256 Hadamard groups per row
+constexpr int kSwRowElems = kSwGroups * 256;     // A slice (and rot slice) per row, bf16
+constexpr int kSwShared = 4 * kSwRowElems * 2;   // A0|A1|rot0|rot1 = 96 KiB
+constexpr int kSwUnitsPerLane = kSwGroups * 32 / (kSwWarps * 32);  // 3 produce units
 
 __device__ __forceinline__ void mma_bf16(float *d, const unsigned *a, const unsigned *b) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
@@ -347,137 +369,255 @@ __device__ __forceinline__ unsigned pack2(__nv_bfloat16 lo, __nv_bfloat16 hi) {
   return *reinterpret_cast<const unsigned *>(&p);
 }
 
-// silu(gate)*up for two adjacent columns, as one packed bf16x2 - the exact two-rounding
-// sequence of the proven swiglu_act kernel.
-__device__ __forceinline__ unsigned swiglu_pair(const __nv_bfloat16 *xrow, int col) {
-  const unsigned gu = *reinterpret_cast<const unsigned *>(xrow + col);
-  const unsigned uu = *reinterpret_cast<const unsigned *>(xrow + 12288 + col);
-  const __nv_bfloat16 *g2 = reinterpret_cast<const __nv_bfloat16 *>(&gu);
-  const __nv_bfloat16 *u2 = reinterpret_cast<const __nv_bfloat16 *>(&uu);
-  __nv_bfloat16 out[2];
+__device__ __forceinline__ unsigned sh_b32(const void *p) {
+  return static_cast<unsigned>(__cvta_generic_to_shared(p));
+}
+
+__device__ __forceinline__ void ldmatrix_x4(unsigned *a, unsigned addr) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+  asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+               : "=r"(a[0]), "=r"(a[1]), "=r"(a[2]), "=r"(a[3])
+               : "r"(addr));
+#else
+  __trap();
+#endif
+}
+
+// silu(gate)*up for one 16-byte gate/up pair, the exact two-rounding sequence of the
+// proven swiglu_act kernel (ATen silu then the in-place mul).
+__device__ __forceinline__ uint4 swiglu_vec4(uint4 gv, uint4 uv) {
+  const __nv_bfloat16 *g8 = reinterpret_cast<const __nv_bfloat16 *>(&gv);
+  const __nv_bfloat16 *u8 = reinterpret_cast<const __nv_bfloat16 *>(&uv);
+  uint4 out;
+  __nv_bfloat16 *o8 = reinterpret_cast<__nv_bfloat16 *>(&out);
+#pragma unroll
+  for (int j = 0; j < 8; j++) {
+    const float gf = __bfloat162float(g8[j]);
+    const __nv_bfloat16 sil = __float2bfloat16(gf / (1.0f + expf(-gf)));
+    o8[j] = __float2bfloat16(__bfloat162float(sil) * __bfloat162float(u8[j]));
+  }
+  return out;
+}
+
+// One 2-element output word of the same sequence, for the k-loop interleave.
+__device__ __forceinline__ unsigned swiglu_word(unsigned gword, unsigned uword) {
+  const __nv_bfloat16 *g2 = reinterpret_cast<const __nv_bfloat16 *>(&gword);
+  const __nv_bfloat16 *u2 = reinterpret_cast<const __nv_bfloat16 *>(&uword);
+  __nv_bfloat16 o[2];
 #pragma unroll
   for (int j = 0; j < 2; j++) {
     const float gf = __bfloat162float(g2[j]);
     const __nv_bfloat16 sil = __float2bfloat16(gf / (1.0f + expf(-gf)));
-    out[j] = __float2bfloat16(__bfloat162float(sil) * __bfloat162float(u2[j]));
+    o[j] = __float2bfloat16(__bfloat162float(sil) * __bfloat162float(u2[j]));
   }
-  return pack2(out[0], out[1]);
+  return pack2(o[0], o[1]);
 }
 
-__global__ void swiglu_quant_fused_kernel(const __nv_bfloat16 *__restrict__ x,
-                                          const __nv_bfloat16 *__restrict__ ht,
-                                          int8_t *__restrict__ q, float *__restrict__ scale_out,
-                                          int rows) {
-  extern __shared__ __nv_bfloat16 rot[];  // [12 warps][16 groups][256 cols]
-  __shared__ float warp_amax[kSwRows * kSwTiles];
-  __shared__ float row_divisor[kSwRows];
+__global__ void __launch_bounds__(kSwWarps * 32) swiglu_quant_fused_kernel(
+    const __nv_bfloat16 *__restrict__ x, const __nv_bfloat16 *__restrict__ ht,
+    int8_t *__restrict__ q, float *__restrict__ scale_out, int rows) {
+  extern __shared__ __nv_bfloat16 smem[];  // A0 A1 rot0 rot1, 24 KiB each
+  __shared__ float warp_amax[2][kSwWarps];
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
   const int u = lane & 3, gid = lane >> 2;
-  const int row = blockIdx.x * kSwRows + warp / kSwTiles;
-  const int tile = warp % kSwTiles;
-  const bool active = row < rows;
-  const __nv_bfloat16 *xr = x + (active ? (int64_t)row * 24576 : 0);
-  __nv_bfloat16 *slice = rot + warp * kSwSlice;
+  const int row0 = blockIdx.x * kSwRows;
 
-  float amax = 0.0f;
-  unsigned a[64];
-  const int g_lo = 16 * tile + gid, g_hi = g_lo + 8;
+  // Row 0's x words prefetch ahead of the B loads so the prologue's produce
+  // hits L2 instead of serializing a cold DRAM latency behind them.
+  if (row0 < rows) {
+    const __nv_bfloat16 *xf = x + (int64_t)row0 * 24576;
 #pragma unroll
-  for (int s = 0; s < 16; s++) {
-    if (active) {
-      const int c = 16 * s + 2 * u;
-      a[2 * s] = swiglu_pair(xr + g_lo * 256, c);
-      a[2 * s + 1] = swiglu_pair(xr + g_lo * 256, c + 8);
-      a[32 + 2 * s] = swiglu_pair(xr + g_hi * 256, c);
-      a[32 + 2 * s + 1] = swiglu_pair(xr + g_hi * 256, c + 8);
+    for (int p = 0; p < kSwUnitsPerLane; p++) {
+      const __nv_bfloat16 *gp = xf + (warp + 16 * p) * 256 + 8 * lane;
+      asm volatile("prefetch.global.L2 [%0];\n" ::"l"(gp));
+      asm volatile("prefetch.global.L2 [%0];\n" ::"l"(gp + 12288));
     }
   }
+
+  // Each warp owns 16 fixed n-columns (2 mma n8 tiles) and holds their whole B
+  // matrix in registers: 2 tiles x 16 k-steps x 2 4-byte (k,k+1)/(k+8,k+9) pairs.
+  unsigned b[2][16][2];
+  const int n0 = kSwNCols * warp;
 #pragma unroll
-  for (int nt = 0; nt < 16; nt++) {
-    // two independent accumulator chains interleave to hide the HMMA latency
-    float acc0[4] = {0.f, 0.f, 0.f, 0.f}, acc1[4] = {0.f, 0.f, 0.f, 0.f};
-    const int n0a = 16 * nt, n0b = n0a + 8;
-    unsigned br[64];
-    if (active) {
+  for (int j = 0; j < 2; j++) {
+#pragma unroll
+    for (int s = 0; s < 16; s++) {
+      const __nv_bfloat16 *b0 = ht + (int64_t)(n0 + 8 * j + gid) * 256 + 16 * s + 2 * u;
+      b[j][s][0] = *reinterpret_cast<const unsigned *>(b0);
+      b[j][s][1] = *reinterpret_cast<const unsigned *>(b0 + 8);
+    }
+  }
+
+  // Prologue: produce row 0 into A[0] while the B loads fly. Produce unit = 16
+  // bytes (8 k) of one group; g = warp + 16p, c = lane, so a warp's 32 lanes
+  // cover a whole 512-byte group row and the three p-steps walk all 48 groups.
+  {
+    const bool ok = row0 < rows;
+    const __nv_bfloat16 *xr = x + (ok ? (int64_t)row0 * 24576 : 0);
+    __nv_bfloat16 *A0 = smem;
+#pragma unroll
+    for (int p = 0; p < kSwUnitsPerLane; p++) {
+      if (ok) {
+        const int g = warp + 16 * p;
+        const __nv_bfloat16 *gp = xr + g * 256 + 8 * lane;
+        const uint4 gv = *reinterpret_cast<const uint4 *>(gp);
+        const uint4 uv = *reinterpret_cast<const uint4 *>(gp + 12288);
+        *reinterpret_cast<uint4 *>(A0 + g * 256 + 8 * (lane ^ (g & 7))) = swiglu_vec4(gv, uv);
+      }
+    }
+  }
+  __syncthreads();
+
+  // Row r's quantize (and its divisor) run inside iteration r+1's k-loop: one
+  // barrier per row, everything else overlapped with the TC-bound mma.
+  float div_prev = 1.0f;
+  for (int r = 0; r < kSwRows; r++) {
+    const int row = row0 + r;
+    const bool active = row < rows;
+    const bool next = r + 1 < kSwRows && row + 1 < rows;
+    __nv_bfloat16 *const Abuf = smem + (r & 1) * kSwRowElems;
+    __nv_bfloat16 *const Anext = smem + ((r + 1) & 1) * kSwRowElems;
+    __nv_bfloat16 *const Rbuf = smem + (2 + (r & 1)) * kSwRowElems;
+    __nv_bfloat16 *const Rprev = smem + (2 + ((r + 1) & 1)) * kSwRowElems;  // row r-1's slot
+
+    uint4 gx[kSwUnitsPerLane], ux[kSwUnitsPerLane];
+    const __nv_bfloat16 *xr = x + (next ? (int64_t)(row + 1) * 24576 : 0);
+#pragma unroll
+    for (int p = 0; p < kSwUnitsPerLane; p++) {
+      if (next) {
+        const __nv_bfloat16 *gp = xr + (warp + 16 * p) * 256 + 8 * lane;
+        gx[p] = *reinterpret_cast<const uint4 *>(gp);
+        ux[p] = *reinterpret_cast<const uint4 *>(gp + 12288);
+      }
+    }
+    // L2 prefetch of row r+2's gate/up words: feeds the DRAM queue a full
+    // iteration ahead without holding registers.
+    if (r + 2 < kSwRows && row + 2 < rows) {
+      const __nv_bfloat16 *xf = x + (int64_t)(row + 2) * 24576;
+#pragma unroll
+      for (int p = 0; p < kSwUnitsPerLane; p++) {
+        const __nv_bfloat16 *gp = xf + (warp + 16 * p) * 256 + 8 * lane;
+        asm volatile("prefetch.global.L2 [%0];\n" ::"l"(gp));
+        asm volatile("prefetch.global.L2 [%0];\n" ::"l"(gp + 12288));
+      }
+    }
+
+    float amax = 0.0f;
+    const int mat = lane >> 3, r7 = lane & 7;
+    const int a_base = (mat & 1) ? (r7 + 8) : r7;  // lane's m row within an m16 tile
+    const bool prev = r >= 1;  // row r-1's quantize rides this k-loop
+    int8_t *const qprev = q + (int64_t)(row - 1) * 12288;
+#pragma unroll
+    for (int t = 0; t < kSwGroups / 16; t++) {
+      float acc[2][4] = {};
 #pragma unroll
       for (int s = 0; s < 16; s++) {
-        const __nv_bfloat16 *b0 = ht + (int64_t)(n0a + gid) * 256 + 16 * s + 2 * u;
-        br[2 * s] = *reinterpret_cast<const unsigned *>(b0);
-        br[2 * s + 1] = *reinterpret_cast<const unsigned *>(b0 + 8);
-        const __nv_bfloat16 *b1 = ht + (int64_t)(n0b + gid) * 256 + 16 * s + 2 * u;
-        br[32 + 2 * s] = *reinterpret_cast<const unsigned *>(b1);
-        br[32 + 2 * s + 1] = *reinterpret_cast<const unsigned *>(b1 + 8);
+        unsigned a[4];
+        {
+          const int g = 16 * t + a_base;
+          const int unit = 2 * s + (mat >> 1);
+          ldmatrix_x4(a, sh_b32(Abuf + g * 256 + 8 * (unit ^ (g & 7))));
+        }
+        mma_bf16(acc[0], a, b[0][s]);
+        mma_bf16(acc[1], a, b[1][s]);
+        // One 2-element output word per two k-steps once past step 23: 12 words
+        // (the lane's 24 swiglu outputs) spread over the TC-bound tail. The
+        // first x use sits ~6k cycles after the loads issue, past the arrival.
+        const int step = 16 * t + s;
+        if (next && step >= 24 && (step & 1) == 0) {
+          const int w = (step - 24) >> 1;
+          const int p = w >> 2, qw = w & 3;
+          const unsigned *g4 = reinterpret_cast<const unsigned *>(&gx[p]);
+          const unsigned *u4 = reinterpret_cast<const unsigned *>(&ux[p]);
+          const int g = warp + 16 * p;
+          *reinterpret_cast<unsigned *>(Anext + g * 256 + 8 * (lane ^ (g & 7)) + 2 * qw) =
+              swiglu_word(g4[qw], u4[qw]);
+        }
+        // Row r-1's quantize: one unit per 16 k-steps, from the rot slot the
+        // current mma cannot touch, with the divisor captured in a register.
+        // Same value sequence as quant_rowwise: bf16 round, rintf, clamp.
+        if (prev && (step & 15) == 8) {
+          const int p = step >> 4;
+          const int g = warp + 16 * p;
+          uint4 rvu = *reinterpret_cast<const uint4 *>(Rprev + g * 256 + 8 * (lane ^ (g & 7)));
+          const __nv_bfloat16 *rv = reinterpret_cast<const __nv_bfloat16 *>(&rvu);
+          uint2 outv;
+          int8_t *o = reinterpret_cast<int8_t *>(&outv);
+#pragma unroll
+          for (int j = 0; j < 8; j++) {
+            const float tb = __bfloat162float(__float2bfloat16(__bfloat162float(rv[j]) / div_prev));
+            o[j] = static_cast<int8_t>(fminf(fmaxf(rintf(tb), -128.0f), 127.0f));
+          }
+          *reinterpret_cast<uint2 *>(qprev + g * 256 + 8 * lane) = outv;
+        }
+      }
+      if (active) {
+#pragma unroll
+        for (int j = 0; j < 2; j++) {
+          const int nj = (n0 + 8 * j) >> 1;
+          const int gr = 16 * t + gid;
+          *reinterpret_cast<unsigned *>(Rbuf + gr * 256 + 2 * ((nj + u) ^ (4 * (gr & 7)))) =
+              pack2(__float2bfloat16(acc[j][0]), __float2bfloat16(acc[j][1]));
+          *reinterpret_cast<unsigned *>(Rbuf + (gr + 8) * 256 + 2 * ((nj + u) ^ (4 * (gr & 7)))) =
+              pack2(__float2bfloat16(acc[j][2]), __float2bfloat16(acc[j][3]));
+          amax = fmaxf(amax, fabsf(acc[j][0]));
+          amax = fmaxf(amax, fabsf(acc[j][1]));
+          amax = fmaxf(amax, fabsf(acc[j][2]));
+          amax = fmaxf(amax, fabsf(acc[j][3]));
+        }
       }
     }
 #pragma unroll
-    for (int s = 0; s < 16; s++) {
-      const unsigned af[4] = {a[2 * s], a[32 + 2 * s], a[2 * s + 1], a[32 + 2 * s + 1]};
-      mma_bf16(acc0, af, br + 2 * s);
-      mma_bf16(acc1, af, br + 32 + 2 * s);
+    for (int off = 16; off > 0; off >>= 1) {
+      amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
     }
-    if (active) {
-      const __nv_bfloat16 r0 = __float2bfloat16(acc0[0]), r1 = __float2bfloat16(acc0[1]);
-      const __nv_bfloat16 r2 = __float2bfloat16(acc0[2]), r3 = __float2bfloat16(acc0[3]);
-      slice[gid * 256 + n0a + 2 * u] = r0;
-      slice[gid * 256 + n0a + 2 * u + 1] = r1;
-      slice[(gid + 8) * 256 + n0a + 2 * u] = r2;
-      slice[(gid + 8) * 256 + n0a + 2 * u + 1] = r3;
-      const __nv_bfloat16 s0 = __float2bfloat16(acc1[0]), s1 = __float2bfloat16(acc1[1]);
-      const __nv_bfloat16 s2 = __float2bfloat16(acc1[2]), s3 = __float2bfloat16(acc1[3]);
-      slice[gid * 256 + n0b + 2 * u] = s0;
-      slice[gid * 256 + n0b + 2 * u + 1] = s1;
-      slice[(gid + 8) * 256 + n0b + 2 * u] = s2;
-      slice[(gid + 8) * 256 + n0b + 2 * u + 1] = s3;
-      amax = fmaxf(amax, fabsf(acc0[0]));
-      amax = fmaxf(amax, fabsf(acc0[1]));
-      amax = fmaxf(amax, fabsf(acc0[2]));
-      amax = fmaxf(amax, fabsf(acc0[3]));
-      amax = fmaxf(amax, fabsf(acc1[0]));
-      amax = fmaxf(amax, fabsf(acc1[1]));
-      amax = fmaxf(amax, fabsf(acc1[2]));
-      amax = fmaxf(amax, fabsf(acc1[3]));
+    if (lane == 0) warp_amax[r & 1][warp] = amax;
+    // The single barrier: mma(r), produce(r+1) and quant(r-1) all complete.
+    __syncthreads();
+
+    // Self-reduced divisor in registers: every warp pulls the 16 partials with
+    // one lane-strided load and a butterfly; no second barrier, no shared cell.
+    // The bf16 round of max|acc| is the absmax the reference chain derives from
+    // the bf16-rounded rotated values (rounding is monotone).
+    {
+      float v = (lane < kSwWarps) ? warp_amax[r & 1][lane] : 0.0f;
+#pragma unroll
+      for (int off = 16; off > 0; off >>= 1) {
+        v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, off));
+      }
+      const float absmax = __bfloat162float(__float2bfloat16(v));
+      const float scale = fmaxf(absmax * (1.0f / 127.0f), 1e-30f);
+      if (warp == 0 && lane == 0 && active) scale_out[row] = scale;
+      const __nv_bfloat16 s_math = __float2bfloat16(scale);
+      // ATen replaces a zero scale with the dtype's smallest normal (FLT_MIN for
+      // bf16's exponent width) so the division cannot inf.
+      div_prev = (s_math == __nv_bfloat16(0.0f)) ? FLT_MIN : __bfloat162float(s_math);
     }
   }
+  // Epilogue: the last row's quantize has no successor iteration.
+  {
+    const int r = kSwRows - 1;
+    const int row = row0 + r;
+    if (row < rows) {
+      __nv_bfloat16 *const Rbuf = smem + (2 + (r & 1)) * kSwRowElems;
+      int8_t *qr = q + (int64_t)row * 12288;
 #pragma unroll
-  for (int off = 16; off > 0; off >>= 1) {
-    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
-  }
-  if (lane == 0) warp_amax[warp] = amax;
-  __syncthreads();
-  if (active && tile == 0 && lane == 0) {
-    // the proven quant kernel's scale sequence; the absmax comes from the bf16-rounded
-    // rotated values in that chain, so the fp32 max rounds to bf16 first
-    float rm = warp_amax[warp];
+      for (int p = 0; p < kSwUnitsPerLane; p++) {
+        const int g = warp + 16 * p;
+        uint4 rvu = *reinterpret_cast<const uint4 *>(Rbuf + g * 256 + 8 * (lane ^ (g & 7)));
+        const __nv_bfloat16 *rv = reinterpret_cast<const __nv_bfloat16 *>(&rvu);
+        uint2 outv;
+        int8_t *o = reinterpret_cast<int8_t *>(&outv);
 #pragma unroll
-    for (int t = 1; t < kSwTiles; t++) rm = fmaxf(rm, warp_amax[warp + t]);
-    const float absmax = __bfloat162float(__float2bfloat16(rm));
-    const float scale = fmaxf(absmax * (1.0f / 127.0f), 1e-30f);
-    scale_out[row] = scale;
-    const __nv_bfloat16 s_math = __float2bfloat16(scale);
-    row_divisor[warp / kSwTiles] =
-        (s_math == __nv_bfloat16(0.0f)) ? FLT_MIN : __bfloat162float(s_math);
-  }
-  __syncthreads();
-  if (!active) return;
-  const float divisor = row_divisor[warp / kSwTiles];
-  int8_t *qr = q + (int64_t)row * 12288 + 16 * tile * 256;
-#pragma unroll
-  for (int g = 0; g < 16; g++) {
-    // 16B of shared per lane in, 8B of quantized values out, both coalesced
-    __nv_bfloat16 rv[8];
-    *reinterpret_cast<uint4 *>(rv) =
-        *reinterpret_cast<const uint4 *>(slice + g * 256 + 8 * lane);
-    uint2 outv;
-    int8_t *o = reinterpret_cast<int8_t *>(&outv);
-#pragma unroll
-    for (int j = 0; j < 8; j++) {
-      const float tb = __bfloat162float(__float2bfloat16(__bfloat162float(rv[j]) / divisor));
-      o[j] = static_cast<int8_t>(fminf(fmaxf(rintf(tb), -128.0f), 127.0f));
+        for (int j = 0; j < 8; j++) {
+          const float tb = __bfloat162float(__float2bfloat16(__bfloat162float(rv[j]) / div_prev));
+          o[j] = static_cast<int8_t>(fminf(fmaxf(rintf(tb), -128.0f), 127.0f));
+        }
+        *reinterpret_cast<uint2 *>(qr + g * 256 + 8 * lane) = outv;
+      }
     }
-    *reinterpret_cast<uint2 *>(qr + g * 256 + 8 * lane) = outv;
   }
 }
-
 
 }  // namespace
 
@@ -493,11 +633,13 @@ extern "C" void draw_swiglu_quant_fused(const void *x_bf16, const void *h_bf16, 
   }();
   (void)attr_set;
   const int blocks = static_cast<int>((rows + kSwRows - 1) / kSwRows);
-  swiglu_quant_fused_kernel<<<blocks, kSwRows * kSwTiles * 32, kSwShared, stream>>>(
+  swiglu_quant_fused_kernel<<<blocks, kSwWarps * 32, kSwShared, stream>>>(
       static_cast<const __nv_bfloat16 *>(x_bf16), static_cast<const __nv_bfloat16 *>(h_bf16),
       static_cast<int8_t *>(q_int8), static_cast<float *>(scale_f32), static_cast<int>(rows));
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
+
+namespace {
 
 /** out = bf16( bf16(x * s[c]) + sh[c] ): the mul and the add of adaln's second half as
  *  two separately rounded ATen ops, one pass. */
@@ -531,3 +673,4 @@ extern "C" void draw_affine_add(const void *x_bf16, const void *s_bf16, const vo
       total, d);
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
+}  // namespace
