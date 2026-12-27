@@ -308,8 +308,27 @@ GEMM 序列不变故位级安全），峰值 <3GB；DiT 相 int8 6.9GB 常驻；
   （quant_ops.py: cu126 < cu130），triton 需 `--enable-triton-backend` opt-in。这只是 ComfyUI
   的运行时策略：native `_C.so` 本体在 cu126 加载成功（`_EXT_AVAILABLE=True`），不 import comfy
   的进程（如 bench）不受限。
-- 已评估放弃：**CUDA Graph**——~884ms/forward 纯大 GEMM，kernel 启动开销 ~0.3%，到不了 10%
-  收益门槛；无新数据不重试。
+- **CUDA Graph（第二十八轮落地，默认开启，`DRAW_CUDA_GRAPH=0` 关闭）**：split 路径的
+  target forward 按 CFG branch 捕获重放（`PrefixKV::graph`）。早期评估"kernel 启动开销
+  ~0.3% 不值得"已被实证坐实——单 forward kernel 间隙仅 0.9 ms，重放样本级收益在噪声带
+  内（详见 docs/bench.md 第二十八轮节）；保留是因为不慢、锚全绿、测试顺带覆盖捕获路径，
+  而**不是**把它当 5% 差距的药（差距真身是 gate_up N=24576 GEMM，见「性能可行动项」）。
+  捕获约束/陷阱（缺一即翻车）：
+  - **捕获必须在非默认流**：ATen `capture_begin` 拒绝默认流（抛错），用
+    `getStreamFromPool` + `CUDAStreamGuard`，replay 回默认流是明确支持的。
+  - **从未 begin 的 graph 禁止 capture_end**：在没捕获的流上 EndCapture 会把流毒化，
+    后续所有 launch 报 `cudaErrorIllegalState`——失败回退必须先判 began 再收尾。
+  - **图池按 DiT 生成期**：`graph_pool_handle()` 每次 generate() 一次（DiT 存活期即池
+    生存期），cond/uncond 两图共用；释放过的 pool id 再 capture 会撞 allocator 的
+    `use_count > 0` 内部断言。
+  - **warmup 先于捕获**：每 branch 第一次 cached forward（prefix 填充那次）就是 warmup
+    ——cuBLASLt plan/CUTLASS autotune/cudnn SDPA plan 全在该次 eager 运行物化；捕获
+    记录而不执行，同调用直接返回 eager 结果，下次起 replay。capture 内禁一切
+    device_synchronize（DRAW_PROFILE 的相级计时要绕开）。
+  - 捕获失败进程级闩死回退 eager（`DRAW_PROFILE` 可见告警行）；位级：重放与 eager 逐位
+    相同，六轮 e2e 锚（cb513759/4d6b3504）全模式逐字节，test_dit 的 step-2/step-3
+    闸门覆盖 capture/replay 两路径。
+  - 图池增量 0.6-0.72 GB/branch（共享池 1.2-1.4 GB/任务；img2img 捕获后仍余 2.1 GB）。
 - 已知限制：非 1024 参考图需要 lanczos，未实现——pipeline 显式报错拒绝。
 
 ## License
@@ -340,13 +359,13 @@ AGPL-3.0。参考代码 ComfyUI（GPL-3.0）与 Draw Things（GPL-3.0）可合�
   body 10 行，不 amend，仅记录勿重犯）。
 - docs/vram-v2.md — 显存 v2 研究（Draw Things 层粒度卸载策略读源笔记），未实现。
 - README.md — 安装、权重、用法、HTTP API。
-- 性能可行动项（第二十四轮后更新：五个小 op 全部低于 native，见 docs/bench.md 新基线）：
-  1. ~~swiglu 追平 native~~ **已达成并反超**（4414→1946µs @M=8250，native 1949；第二十四轮
-     B-寄存器管线核）。瓶颈归因修正：第十八轮把 2.3× 差距归为 TC 利用率，实测（零 B 片
-     对照 + 相位隔离）真凶是 **B 片加载的 L2 洪水**——v1 每 warp 以 4B 散射重复读全量 128
-     KiB Hadamard（6.3 GB L2 sector 流量，占总时长 2.2 ms）；寄存器化 B（每 warp 一次 8 KiB
-     读）后剩余差距来自 swiglu 代数链（位级钉死 ~30 指令/元素，与 mma 串行）与行级串行段，
-     以 k-loop 交织吸收。详见下方第二十四轮记录。
+- 性能可行动项（第二十八轮更新：5% 机器级差距已归因到单个 GEMM shape，见 docs/bench.md
+  第二十八轮节）：
+  1. **gate_up int8 GEMM (M=4096, K=4096, N=24576)**：ours 5.10 ms vs comfy native
+     4.61 ms（161 vs 179 TOPS），×32 块 = +15.7 ms/forward，是 txt2img 1.51 vs 1.44 的
+     大头。comfy 用非 stream-K (32,96) tile；ours 三 config 全 stream-K 系 5.10-5.22 ms。
+     第二十七轮"ours N=24576 快 9-10%"只在 M=8250 成立，M=4096 反超——probe_scaled.cpp
+     可直测全 config；补 tile 需动 cutlass_gemm.cu（工程量另立一轮）。
   2. int8 GEMM 的 N=4096 族（to_q/k/v 拆分侧）：第二十七轮后 ours 全链 2298µs vs native
      2172µs（高 6%）。rotate→quant 核已两轮打磨：0b40934 融合 + 第二十七轮 L2 行预取
      （0-4 行前导、r+2/r+3 滚动）+ 32 行/块（653→517µs@M=8250）。**≤2100 实测不可达**：

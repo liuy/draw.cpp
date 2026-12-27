@@ -25,6 +25,11 @@ N=24576（gate_up），down proj（12288→4096）未测。M=4148（txt2img）/8
 （`int8_linear` 本体）；native = `_C.so` int8_linear（ConvRot 量化 + CUTLASS GEMM + rescale）；
 ours 全链 = `QuantLinear::forward`（rotate+quant+GEMM+rescale）；ours 纯 GEMM = `int8_gemm_lt`。
 
+第二十八轮新增两件整机级探针（`tools/bench/probe_fwd_wall.py`：CK 全 native 下对 comfy 的
+`_apply_model` 逐次 sync 计时——per-forward 墙钟/计数/首尾开销分解；`tools/bench/
+probe_scaled.cpp`：对 `scaled_mm_bf16` 全 config 逐一直测——auto Tune 决策与 per-tile 地板）。
+nsys（kernel 求和按 flash kernel 32 颗分段出单 forward）是本轮差距归因的方法。
+
 按每样本占比折算：每 25 步样本 = 50 forward × 32 blocks；rms_rope/swiglu 各 1600 次，
 adaln 全行 3250 + prefix 3200 次；分母 = e2e 锚点的 DiT 每样本预算（`bench_kernels.py` 的
 %DiT 列）。
@@ -33,7 +38,7 @@ adaln 全行 3250 + prefix 3200 次；分母 = e2e 锚点的 DiT 每样本预算
 ComfyUI 运行时禁用 cuda/triton 的现役状态对 eager(dispatch) 行生效（bench 进程不 import
 comfy 就不受限；可达性勘误见 AGENTS.md）。换卡/换 torch 版本需重跑 `make bench`。
 
-## 2026-12-27 基线（第二十七轮，K=4096 核预取调优 + TE 双 prompt 调度）
+## 2026-12-27 基线（第二十七轮 K=4096 核预取调优 + TE 双 prompt 调度；第二十八轮刷新 e2e 口径，op 表未动）
 
 环境：RTX 4060 Ti 16GB / driver 580.178.04 / libtorch 2.14.0+cu126（venv214 torch 同版同核）/ zlib 1.2.11（系统与 venv 同版）。测量方法见「方法论」。第十八轮落地 rms_rope / adaln / swiglu 三个位级融合核；第二十二轮修复 rms_rope 融合核在 packed-qkv 分块视图上的 guard 失配；**第二十三轮实现 prefix-KV（1d61dcc3 语义：前缀单独前向 + 每 conditioning 一槽的跨步 K/V 缓存）并把位级锚整体迁移到新栈 ComfyUI（42fcf290）**——VAE 同步跟随 3c786618 的 t=1 conv2d 折叠与 encode 分条；**第二十四轮重写 swiglu 融合核为 B-寄存器管线（4414→1946µs，过 native 线）并给 K=4096 投影族补上融合 rotate→quant 核（全链 -13-14%）**；**第二十七轮给该核补 L2 行预取 + 32 行/块（653→517µs，N=4096 全链 2357→2298µs），TE 相改双 prompt 层锁步 + 侧流权重预取（txt2img TE 相 4.81→2.26s）**。
 
@@ -91,10 +96,47 @@ B-寄存器设计的 1 CTA/SM（117 寄存器）下的每行延迟链，2 行交
   9828→**6897 ms**（含视觉塔与参考 VAE encode，二者不变）——`encode_pair` 双 prompt
   层锁步：每层权重物化一次（7 个 int8 张量共 ~193MB/层），上传走侧流超前一层，
   事件双缓冲与主流汇合；分 prompt 的 GEMM 序列逐位不变。
-- DiT 预算参考：txt2img 每样本 ≈37.7 s（**1.51 s/it**，第二十七轮实测；第二十四轮
-  1.50——同机 before/after 各一轮均在 ±1% 噪声带内）；img2img ≈**2.06 s/it**——
-  prefix-KV 后 img2img 的 49/50 次 forward 只跑 target 行（M=4096），前缀（文本+参考
-  4148 行）每 run 只算一次。
+- DiT 预算参考（第二十八轮实测，graph on/off 各两轮，全部 PNG 逐字节锚不红）：
+  txt2img **1.51 / 1.51**（graph）vs **1.52 / 1.50**（`DRAW_CUDA_GRAPH=0`）；
+  img2img **2.04 / 2.06**（graph）vs **2.04**（eager）——两模式差在 ±1% 噪声带内。
+  sample_ms 含 DiT 权重 build ~1.8-1.9 s/样本（txt2img 37.8 s 中 forward 占 ~36.0 s）。
+
+## CUDA Graph 实验 + 5% 机器级差距归因（第二十八轮，2026-12-27）
+
+**实验裁决（用户拍板重试）**：DiT split 路径的 target forward 已按 CFG branch 捕获重放
+（`PrefixKV::graph`；cond/uncond 两图共享 per-generation 图池；约束与陷阱记录在
+AGENTS.md）。结论：
+
+1. **图重放位级安全**：图 on/off 六轮 e2e 全部 PNG 逐字节 = 锚 `cb513759`/`4d6b3504`；
+   test_dit 的逐位闸门（step-2 = capture 路径、step-3 = replay 路径）全绿。
+2. **图不是 5% 差距的药**：kernel 时间线实测单 forward 间隙仅 **0.9 ms**（0.15%）——
+   CPU 端 enqueue 早已把 GPU 队列喂满，重放只省回这 1 ms，样本级
+   37772 vs 37883 ms（−0.3%，噪声带内）。图保留默认开启的理由：不慢、锚全绿、
+   测试顺带覆盖捕获路径；代价是图池 0.6-0.72 GB/branch（两 branch 共享池 1.2-1.4 GB/
+   任务，txt2img 捕获后余 6.4 GB、img2img 余 2.1 GB，16 GB 卡看得住）。
+3. **差距真身在算子内**：probe_fwd_wall 实测 comfy 全 native 每 forward 678-681 ms（50
+   forwards/样本、B=1 逐 branch，同构），ours 稳态 697.5 ms——差 ~19.5 ms/forward。
+   nsys 单 forward kernel 求和（M=4096 target，两臂同构同形状）：
+
+| 段 | ours (µs) | comfy native (µs) | 差 |
+|---|---|---|---|
+| int8 GEMM（qkv 打包 32 + to_out 32 + gate_up 32 + mlp_out 32 = 128 次） | 349.4 | 326.6（192 次：q/k/v 不打包） | +22.8 |
+| 量化核（rotate_quant + swiglu_quant 4 次/块） | 58.4 | 64.7（quantize_convrot 6 次/块） | −6.3 |
+| flash SDPA ×32 | 203.2 | 200.6 | +2.6 |
+| rms_rope / rope ×32 | 16.6 | 16.7 | ±0 |
+| adaln ×64 | 15.2 | 15.5 | ±0 |
+| elementwise + cat | 44.0 | 40.0 | +4.0 |
+| **kernel busy 合计** | **687.2** | **664.3** | **+22.9** |
+| 间隙 | 0.9 | 1.7 | — |
+
+   按 shape 拆 GEMM：qkv 打包 (4096,4096,12288) ours 79.5 vs comfy 3×N=4096 78.1；
+   to_out (4096,4096,4096) 27.5 vs 26.0；mlp_out (4096,12288,4096) 75.8 vs 74.9——三者
+   parity。**唯一显著落后：gate_up (4096,4096,24576) ours 163.2 vs comfy 147.5
+   （5.10 vs 4.61 ms/次，161 vs 179 TOPS）= +15.7 ms/forward**，即机器级差距的大头。
+   comfy 的该 shape 用非 stream-K 的 (32,96) tile；ours 三 config（stream-K 系）实测
+   5.10-5.22 ms 无一接近。第二十七轮「N=24576 ours 快 9-10%」的结论只在 M=8250 成立，
+   **M=4096（txt2img target）反超**——小 M 下 tile 选择是另一盘棋。probe_scaled.cpp
+   可直测全 config 地板。
 
 ## ComfyUI 全景对照（第二十一轮，2026-12-27 全 native 实验）
 
