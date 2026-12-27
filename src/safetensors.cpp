@@ -54,6 +54,8 @@ struct DuplicateKeySax {
 at::ScalarType dtype_of(const std::string &s) {
   if (s == "F32") return at::kFloat;
   if (s == "BF16") return at::kBFloat16;
+  // The flux2 VAE runs fp16, so its alignment fixtures (and its checkpoint) are F16.
+  if (s == "F16") return at::kHalf;
   if (s == "I8") return at::kChar;
   if (s == "U8") return at::kByte;
   // The alignment fixtures carry index tensors, so the integer dtypes they save in are part
@@ -67,6 +69,7 @@ size_t element_size(at::ScalarType t) {
   switch (t) {
     case at::kFloat: return 4;
     case at::kBFloat16: return 2;
+    case at::kHalf: return 2;
     case at::kChar: return 1;
     case at::kByte: return 1;
     case at::kLong: return 8;
@@ -185,6 +188,7 @@ std::string dtype_name(at::ScalarType t) {
   switch (t) {
     case at::kFloat: return "F32";
     case at::kBFloat16: return "BF16";
+    case at::kHalf: return "F16";
     case at::kChar: return "I8";
     case at::kByte: return "U8";
     case at::kLong: return "I64";
