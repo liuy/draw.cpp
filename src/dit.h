@@ -73,7 +73,8 @@ struct PrefixKV {
 };
 
 /** Opts the sampler into per-branch CUDA graph capture/replay (1.2-1.4 GB pool, zero
- *  measured speedup - round 28). Default off; wired to `--cuda-graph` in main. */
+ *  measured speedup - round 28). Default off; wired to `--cuda-graph` in main. Must run
+ *  before the first DiT forward: graph_wanted() caches its decision on first call. */
 void set_cuda_graph_enabled(bool on);
 
 /**

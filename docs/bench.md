@@ -64,7 +64,9 @@ swiglu 的管线结构（B 寄存器化 + ldmatrix + k-loop 交织）见 AGENTS.
   4.44→3.82 s/it；第二十三轮 prefix-KV img2img 3.82→**2.18 s/it**（95.3→54.6 s 采样），
   txt2img 维持 1.62–1.63；**第二十四轮 swiglu+K=4096 融合核 txt2img 1.62→1.50 s/it、
   img2img 2.18→2.07 s/it**；第二十七轮 TE 调度不影响 s/it（txt2img 1.51、img2img 2.06，
-  同机同轮 before/after 均在噪声带内），收益全在 TE 相。
+  同机同轮 before/after 均在噪声带内），收益全在 TE 相；**第二十九轮 per-shape tile pin
+  txt2img 1.51→1.44 s/it、img2img 2.06→1.98–2.01 s/it**（GEMM pin 收益 + 会话级波动，
+  同轮四情形见第二十九轮节）。
 
 ### int8 GEMM（K=4096 三类投影，µs 中位）
 

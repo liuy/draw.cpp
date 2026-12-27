@@ -159,6 +159,7 @@ void cmd_dump_te(GenArgs a, const nlohmann::json &prompts, const std::string &mo
 }
 
 void cmd_dump_dit(GenArgs a, const nlohmann::json &prompts, const std::string &models) {
+  draw::set_cuda_graph_enabled(a.cuda_graph);
   const std::string m = models_dir(a.models);
   const std::string root = draw::weights_root(m);
   draw::SafeFile tw(root + "/text_encoders/qwen3vl_8b_int8_convrot.safetensors");
@@ -204,6 +205,7 @@ void cmd_dump_vae(GenArgs a, const std::string &models) {
 }
 
 void cmd_dump_sample(GenArgs a, const nlohmann::json &prompts, const std::string &models) {
+  draw::set_cuda_graph_enabled(a.cuda_graph);
   draw::SampleParams p;
   p.prompt = prompts["prompt"];
   p.negative = prompts["negative"];
