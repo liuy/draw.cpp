@@ -2,6 +2,7 @@
 #pragma once
 
 #include <array>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -11,6 +12,10 @@
 #include "safetensors.h"
 
 namespace draw {
+
+/** CUDA-graph capture of the split target forward, one per conditioning branch; defined
+ *  in dit.cpp (keeps the ATen/cuda headers out of dit.h). */
+struct DiTGraph;
 
 struct DiTConfig {
   int layers = 32;
@@ -60,6 +65,11 @@ struct PrefixKV {
   std::vector<at::Tensor> layers;
   int64_t prefix_len = 0;
   bool valid = false;
+  /** Captured target forward for this branch. Armed after the branch's first cached
+   *  forward (which doubles as the capture warmup), live after the second; the tensors it
+   *  holds keep the sampler's whole run. Null when DRAW_CUDA_GRAPH=0 or after a failed
+   *  capture. */
+  std::shared_ptr<DiTGraph> graph;
 };
 
 /**
@@ -105,6 +115,13 @@ class DiT {
   const DiTConfig &config() const { return config_; }
 
  private:
+  /** The eager body of forward(); forward() wraps it with the CUDA-graph staging and
+   *  capture. prof runs the per-phase device synchronizations, which must never happen
+   *  inside a capture. */
+  at::Tensor forward_impl(const at::Tensor &x, const at::Tensor &t, const at::Tensor &context,
+                          const std::vector<at::Tensor> &ref_latents,
+                          const std::vector<int> &image_slots, PrefixKV *cache,
+                          bool prof) const;
   struct Block {
     // INT8_MM carries the packed [3*inner, inner] q|k|v projection; DEQUANT keeps the
     // three linears separate because a wider bf16 GEMM is not bitwise-safe.
@@ -141,6 +158,10 @@ class DiT {
   at::Tensor time_lin1_w_, time_lin2_w_, modulation_w_;
   at::Tensor norm_out_w_, proj_out_w_;
   std::vector<Block> blocks_;
+  /** Shared capture pool of the CUDA graphs of this generation's two branches; made on
+   *  the first capture. A DiT lives for one generate() call, which is the pool's whole
+   *  life - its id must never be captured into again after the graphs die. */
+  mutable c10::MempoolId_t graph_pool_{0, 0};
 };
 
 }  // namespace draw

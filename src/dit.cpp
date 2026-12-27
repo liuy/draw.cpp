@@ -3,12 +3,14 @@
 #include "dit.h"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
 #include <cstdio>
 #include <stdexcept>
 
+#include <ATen/cuda/CUDAGraph.h>
 #include <ATen/cuda/CUDAContext.h>
 
 #include <nlohmann/json.hpp>
@@ -18,6 +20,30 @@
 
 namespace draw {
 namespace {
+
+// The captured target forward lives in DiTGraph (draw-scope, defined below this block so
+// the name matches dit.h's forward declaration). Its static I/O buffers stay in the
+// regular allocator - replay overwrites them every step, and the CFG combine needs both
+// branches' outputs alive while the other branch replays, so the output must not sit in a
+// pool the other graph recycles. Every intermediate the capture allocates comes from one
+// shared private pool (capture order cond -> uncond equals the replay order, the
+// allocator's cross-graph reuse condition), which keeps the pool at one forward's
+// high-water mark instead of two.
+bool graph_wanted() {
+  static const bool wanted = [] {
+    const char *e = std::getenv("DRAW_CUDA_GRAPH");
+    return e == nullptr || e[0] != '0';
+  }();
+  return wanted;
+}
+
+// A capture failure latches the mechanism off for the rest of the process: every call
+// after the first carries identical shapes, so a retry would only repeat the failure.
+std::atomic<bool> &graph_dead() {
+  static std::atomic<bool> dead{false};
+  return dead;
+}
+
 // ATen/SDPBackend.h values, in comfy.ops's SDPA_BACKEND_PRIORITY order (ops.py:70):
 // flash first, cudnn second. ATen's built-in default puts cudnn fourth, so for any call
 // that flash refuses the reference lands on cudnn attention while a default-order
@@ -86,6 +112,30 @@ QuantLinear load_quant(const SafeFile &file, const std::string &layer, at::Devic
 }
 
 }  // namespace
+
+// One conditioning branch's captured target forward (PrefixKV::graph).
+struct DiTGraph {
+  enum Phase { Warm, Live };
+  Phase phase = Warm;
+  at::cuda::CUDAGraph cuda_graph;
+  at::Tensor x, t, ctx, out;
+  std::vector<at::Tensor> refs;
+  int replays = 0;
+
+  bool matches(const at::Tensor &x_, const at::Tensor &t_, const at::Tensor &ctx_,
+               const std::vector<at::Tensor> &refs_) const {
+    const auto same = [](const at::Tensor &a, const at::Tensor &b) {
+      return a.sizes().equals(b.sizes());
+    };
+    if (!same(x, x_) || !same(t, t_) || !same(ctx, ctx_) || refs.size() != refs_.size()) {
+      return false;
+    }
+    for (size_t i = 0; i < refs.size(); i++) {
+      if (!same(refs[i], refs_[i])) return false;
+    }
+    return true;
+  }
+};
 
 at::Tensor text_ids(int64_t pos, int64_t n, at::Device device) {
   return at::arange(pos, pos + n, at::TensorOptions().dtype(at::kFloat).device(device))
@@ -302,6 +352,108 @@ at::Tensor DiT::gated_residual(const at::Tensor &x, const at::Tensor &y,
 at::Tensor DiT::forward(const at::Tensor &x, const at::Tensor &t, const at::Tensor &context,
                         const std::vector<at::Tensor> &ref_latents,
                         const std::vector<int> &image_slots, PrefixKV *cache) const {
+  static const bool prof = std::getenv("DRAW_PROFILE") != nullptr;
+
+  // Steady state: stage the step's inputs into the captured buffers and replay. The
+  // output buffer is pool-resident and consumed by the caller before this branch's next
+  // replay (the denoise callback folds it into a fresh eager tensor), so reuse across
+  // replays is invisible.
+  const bool graph_live =
+      cache != nullptr && cache->graph != nullptr && cache->graph->phase == DiTGraph::Live &&
+      x.is_cuda() && graph_wanted() && !graph_dead().load(std::memory_order_relaxed);
+  if (graph_live) {
+    DiTGraph &g = *cache->graph;
+    if (!g.matches(x, t, context, ref_latents)) {
+      // Shapes moved under this slot: drop the capture and fall through, the re-arm
+      // below rebuilds it from the new shapes.
+      cache->graph.reset();
+    } else {
+      g.x.copy_(x);
+      g.t.copy_(t);
+      g.ctx.copy_(context);
+      for (size_t i = 0; i < g.refs.size(); i++) g.refs[i].copy_(ref_latents[i]);
+      g.cuda_graph.replay();
+      if (prof) std::fprintf(stderr, "[dit] graph replay #%d\n", ++g.replays);
+      return g.out;
+    }
+  }
+
+  at::Tensor out = forward_impl(x, t, context, ref_latents, image_slots, cache, prof);
+
+  // Arm AND capture on the first cached forward: its eager run (prefix fill + one target
+  // pass) doubles as the capture warmup - cuBLASLt heuristics, the CUTLASS autotune and
+  // cudnn plans all materialize outside capture. The capture records without executing,
+  // so the eager `out` above is still this step's result.
+  if (cache != nullptr && cache->valid && x.is_cuda() && graph_wanted() &&
+      !graph_dead().load(std::memory_order_relaxed)) {
+    if (cache->graph == nullptr) {
+      cache->graph = std::make_shared<DiTGraph>();
+      DiTGraph &g = *cache->graph;
+      g.x = at::empty_like(x);
+      g.t = at::empty_like(t);
+      g.ctx = at::empty_like(context);
+      g.refs.reserve(ref_latents.size());
+      for (const at::Tensor &r : ref_latents) g.refs.push_back(at::empty_like(r));
+    }
+    if (cache->graph->phase == DiTGraph::Warm) {
+      DiTGraph &g = *cache->graph;
+      g.x.copy_(x);
+      g.t.copy_(t);
+      g.ctx.copy_(context);
+      for (size_t i = 0; i < g.refs.size(); i++) g.refs[i].copy_(ref_latents[i]);
+      bool began = false;
+      try {
+        // Capture mode makes any later device_synchronize fatal, so impl runs with
+        // prof=false; drain the eager work before opening the capture. ATen refuses to
+        // capture the default stream, and a capture's kernels must launch on the stream
+        // capture was opened with - hence the pooled side stream; replaying on the
+        // default stream afterwards is explicitly supported.
+        at::cuda::device_synchronize();
+        size_t free_before = 0, total = 0;
+        if (prof) cudaMemGetInfo(&free_before, &total);
+        // Fresh pool per DiT generation (both branches share it): a released pool id
+        // must never be captured into again - the allocator asserts on the zero
+        // reference count, and generations are sequential so sharing beyond one DiT
+        // buys nothing.
+        if (graph_pool_.first == 0 && graph_pool_.second == 0) {
+          graph_pool_ = at::cuda::graph_pool_handle();
+        }
+        const at::cuda::CUDAStreamGuard side(at::cuda::getStreamFromPool(false, x.device().index()));
+        g.cuda_graph.capture_begin(graph_pool_);
+        began = true;
+        g.out = forward_impl(g.x, g.t, g.ctx, g.refs, image_slots, cache, false);
+        g.cuda_graph.capture_end();
+        g.phase = DiTGraph::Live;
+        if (prof) {
+          size_t free_after = 0;
+          cudaMemGetInfo(&free_after, &total);
+          std::fprintf(stderr, "[dit] graph captured: pool +%.0f MiB, free now %.0f MiB\n",
+                       static_cast<double>(free_before - free_after) / 1048576.0,
+                       static_cast<double>(free_after) / 1048576.0);
+        }
+      } catch (const std::exception &e) {
+        // Unwind the half-open capture first - cudaStreamEndCapture is the only way to
+        // release the stream, and calling it on a stream that never began capturing is
+        // what poisons it - then latch the mechanism off and keep the eager result.
+        if (began) {
+          try {
+            g.cuda_graph.capture_end();
+          } catch (const std::exception &) {
+          }
+        }
+        cache->graph.reset();
+        graph_dead().store(true);
+        std::fprintf(stderr, "[dit] cuda graph capture failed (%s); staying eager\n", e.what());
+      }
+    }
+  }
+  return out;
+}
+
+at::Tensor DiT::forward_impl(const at::Tensor &x, const at::Tensor &t, const at::Tensor &context,
+                             const std::vector<at::Tensor> &ref_latents,
+                             const std::vector<int> &image_slots, PrefixKV *cache,
+                             bool prof) const {
   const int64_t B = x.size(0), H = x.size(-2), W = x.size(-1);
   const at::ScalarType dtype = x.scalar_type();
   Sequence seq = build_sequence(x, context, ref_latents, image_slots);
@@ -327,7 +479,6 @@ at::Tensor DiT::forward(const at::Tensor &x, const at::Tensor &t, const at::Tens
   const std::pair<at::Tensor, at::Tensor> gate2 = split_rows(mods[3].tanh());
   const at::Tensor zero = at::zeros_like(mods[0].slice(0, 0, 1).unsqueeze(1));
 
-  static const bool prof = std::getenv("DRAW_PROFILE") != nullptr;
   const auto sync = [prof] { if (prof) at::cuda::device_synchronize(); };
   const auto tick = [] { return std::chrono::steady_clock::now(); };
   auto t0 = tick();
