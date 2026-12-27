@@ -237,7 +237,9 @@ embedding 走 gather → `·scale` → 每行 un-rotate → fp32。与 ComfyUI �
 
 不移植 vbar 页级 gather（`comfy_aimdo` 是闭源 .so），移植其**语义**：峰值 = 单组件。
 `ComponentStore::enter(Stage)` 释放前序组件 GPU tensor + `empty_cache()`，再把当前组件从 mmap 拷上 GPU。
-TE 相逐层流式（int8 权重 CPU→GPU→fp32 反量化→算→释放，峰值 <3GB）；DiT 相 int8 6.9GB 常驻；VAE 相 ~3GB。
+TE 相 `encode_pair` 双 prompt 层锁步（每层 7 个 int8 权重物化一次，两条 hidden 流共用；
+上传在侧流超前一层、事件双缓冲汇合，PCIe ~5.7GB/s 是长杆故与 GPU 计算重叠；分 prompt
+GEMM 序列不变故位级安全），峰值 <3GB；DiT 相 int8 6.9GB 常驻；VAE 相 ~3GB。
 
 ## ATen/libtorch 陷阱清单
 
@@ -250,6 +252,13 @@ TE 相逐层流式（int8 权重 CPU→GPU→fp32 反量化→算→释放，峰
   Python 是 `F.embedding(indices, weight)`。照抄 Python 的调用会得到
   "Expected tensor for argument #1 'indices' ... but got CPUCharType"。
 - `at::l2_normalize` 不存在 → VAE `RMS_norm` 用 `div(x, clamp_min(norm(x,2,1,true), 1e-12)) * sqrt(dim) * gamma`。
+- **跨流裸 cudaMemcpy 与缓存分配器互不知情**（第二十七轮实证）：TE 权重预取把 int8
+  权重 H2D 到 GPU 缓冲时用裸 `cudaMemcpyAsync(s2)`，分配器看不到这次写。若每层
+  `at::empty` 重建缓冲，旧块释放后立刻被同尺寸的激活分配领走，s1 上仍在飞的激活核
+  会覆写"已预取"的字节——表现为两个 prompt 同层成批行 NaN；且一切逐层 sync 的调试
+  手段都会掩盖它（bisect 必须用不引入同步的对照臂）。修法：缓冲整个调用一次分配、
+  永不中途释放，次序全走事件（s2 写前等 s1 的 consumed 事件，s1 读前等 s2 的
+  uploaded 事件）。
 - **广播不报错**：4D gamma (1,C,1,1) 喂 5D 张量右对齐成 (1,1,C,1,1)，结果 (1,C,C,H,W) 静默
   爆显存——RMS_norm 的 gamma 必须 reshape 成与输入同维数。
 - conv3d 只吃 5D 权重：4D 权重喂 conv3d 报 padding 维度错误。
@@ -322,7 +331,7 @@ AGPL-3.0。参考代码 ComfyUI（GPL-3.0）与 Draw Things（GPL-3.0）可合�
 
 - e2e 回归底线（同 seed 出图 vs ComfyUI）：SSIM ≥0.95、VAE PSNR ≥40dB。当前基线数字与 PNG
   md5 见 docs/bench.md；现行分层闸门远严于底线（逐位/逐字节，见「数值对齐铁律」开头）。
-- 速度：txt2img ≤2.2 s/it；当前基线 1.50 s/it（txt2img）/ 2.07 s/it（img2img），见 docs/bench.md。
+- 速度：txt2img ≤2.2 s/it；当前基线 1.51 s/it（txt2img）/ 2.06 s/it（img2img），见 docs/bench.md。
 
 ## 指针
 
@@ -338,8 +347,12 @@ AGPL-3.0。参考代码 ComfyUI（GPL-3.0）与 Draw Things（GPL-3.0）可合�
      KiB Hadamard（6.3 GB L2 sector 流量，占总时长 2.2 ms）；寄存器化 B（每 warp 一次 8 KiB
      读）后剩余差距来自 swiglu 代数链（位级钉死 ~30 指令/元素，与 mma 串行）与行级串行段，
      以 k-loop 交织吸收。详见下方第二十四轮记录。
-  2. int8 GEMM 的 N=4096 族（to_q/k/v 拆分侧）：ours 全链 2357µs vs native 2175µs（高 8%）。
-     纯 GEMM 本体（1714µs / 161 TOPS）已低于 native 全链；差距是串行 rotate/quant 尾巴
-     （643µs）。串行地板：GEMM + rotate/quant 的 DRAM 下限 ≈ 2118µs——native 自身也未低于，
-     打平需把 rotate→quant 融进 GEMM 的 CUTLASS mainloop（native 同款路线，工程量另立一轮）。
+  2. int8 GEMM 的 N=4096 族（to_q/k/v 拆分侧）：第二十七轮后 ours 全链 2298µs vs native
+     2172µs（高 6%）。rotate→quant 核已两轮打磨：0b40934 融合 + 第二十七轮 L2 行预取
+     （0-4 行前导、r+2/r+3 滚动）+ 32 行/块（653→517µs@M=8250）。**≤2100 实测不可达**：
+     去掉 mma 的同几何变体 398µs = DRAM 地板，满核 517µs 的差值是 B-寄存器设计
+     （117 寄存器 → 1 CTA/SM）的每行延迟链，2 行交织需 +32 acc 寄存器必溢出；GEMM+epi
+     1760-1870µs = 86% int8 TC 峰值（追加 3 个 vLLM 表外 tile 全无增益）；双流 M 分块
+     重叠实测加性（quant CTA 与 CUTLASS CTA 无法共驻）。打平需把 rotate→quant 融进
+     GEMM 的 CUTLASS mainloop（native 同款路线，工程量另立一轮）。
   3. DiT 采样器其余融合核已接近访存下限。

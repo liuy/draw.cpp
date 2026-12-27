@@ -33,9 +33,9 @@ adaln 全行 3250 + prefix 3200 次；分母 = e2e 锚点的 DiT 每样本预算
 ComfyUI 运行时禁用 cuda/triton 的现役状态对 eager(dispatch) 行生效（bench 进程不 import
 comfy 就不受限；可达性勘误见 AGENTS.md）。换卡/换 torch 版本需重跑 `make bench`。
 
-## 2026-12-27 基线（第二十四轮，swiglu 管线核 + K=4096 旋转量化融合）
+## 2026-12-27 基线（第二十七轮，K=4096 核预取调优 + TE 双 prompt 调度）
 
-环境：RTX 4060 Ti 16GB / driver 580.178.04 / libtorch 2.14.0+cu126（venv214 torch 同版同核）/ zlib 1.2.11（系统与 venv 同版）。测量方法见「方法论」。第十八轮落地 rms_rope / adaln / swiglu 三个位级融合核；第二十二轮修复 rms_rope 融合核在 packed-qkv 分块视图上的 guard 失配；**第二十三轮实现 prefix-KV（1d61dcc3 语义：前缀单独前向 + 每 conditioning 一槽的跨步 K/V 缓存）并把位级锚整体迁移到新栈 ComfyUI（42fcf290）**——VAE 同步跟随 3c786618 的 t=1 conv2d 折叠与 encode 分条；**第二十四轮重写 swiglu 融合核为 B-寄存器管线（4414→1946µs，过 native 线）并给 K=4096 投影族补上融合 rotate→quant 核（全链 -13-14%）**。
+环境：RTX 4060 Ti 16GB / driver 580.178.04 / libtorch 2.14.0+cu126（venv214 torch 同版同核）/ zlib 1.2.11（系统与 venv 同版）。测量方法见「方法论」。第十八轮落地 rms_rope / adaln / swiglu 三个位级融合核；第二十二轮修复 rms_rope 融合核在 packed-qkv 分块视图上的 guard 失配；**第二十三轮实现 prefix-KV（1d61dcc3 语义：前缀单独前向 + 每 conditioning 一槽的跨步 K/V 缓存）并把位级锚整体迁移到新栈 ComfyUI（42fcf290）**——VAE 同步跟随 3c786618 的 t=1 conv2d 折叠与 encode 分条；**第二十四轮重写 swiglu 融合核为 B-寄存器管线（4414→1946µs，过 native 线）并给 K=4096 投影族补上融合 rotate→quant 核（全链 -13-14%）**；**第二十七轮给该核补 L2 行预取 + 32 行/块（653→517µs，N=4096 全链 2357→2298µs），TE 相改双 prompt 层锁步 + 侧流权重预取（txt2img TE 相 4.81→2.26s）**。
 
 ### 小 op（融合核，µs 中位）
 
@@ -58,30 +58,43 @@ swiglu 的管线结构（B 寄存器化 + ldmatrix + k-loop 交织）见 AGENTS.
 - 每样本节省历史：第二十二轮 op 融合 txt2img 1.96→1.65 s/it（826 ms/forward）、img2img
   4.44→3.82 s/it；第二十三轮 prefix-KV img2img 3.82→**2.18 s/it**（95.3→54.6 s 采样），
   txt2img 维持 1.62–1.63；**第二十四轮 swiglu+K=4096 融合核 txt2img 1.62→1.50 s/it、
-  img2img 2.18→2.07 s/it**。
+  img2img 2.18→2.07 s/it**；第二十七轮 TE 调度不影响 s/it（txt2img 1.51、img2img 2.06，
+  同机同轮 before/after 均在噪声带内），收益全在 TE 相。
 
 ### int8 GEMM（K=4096 三类投影，µs 中位）
 
 | shape | eager(int8_linear) | native(int8_linear) | ours 全链 | ours 纯 GEMM |
 |---|---|---|---|---|
-| N=4096 | 14526 | 2175 | 2357 | 1714 |
-| N=12288 | 36363 | 6937 | 6289 | 5181 |
-| N=24576 | 69969 | 13273 | 11947 | 10313 |
+| N=4096 | 14526 | 2172 | 2298 (1184) | 1721 (891) |
+| N=12288 | 36363 | 6935 | 6210 (3009) | 5134 (2618) |
+| N=24576 | 69969 | 13268 | 11873 (5853) | 10387 (5242) |
 
-TOPS（有效值）：ours 纯 GEMM 160-162；native 全链折算 119-127。N=12288/24576 全链
-**低于 native 9-10%**（K=4096 侧的 rotate→quant 已融合为单趟 cp.async 核）；
-N=4096 高 8%——纯 GEMM 本体（1714µs，161 TOPS）已低于 native 全链，差距是串行
-rotate/quant 尾巴（643µs vs native 融合进 GEMM prologue 的 ~426µs）：GEMM（~825µs 按
-M=4148 折算）+ rotate/quant 的 DRAM 下限给出串行地板 ~2118µs，native 自身（2175-2189）
-也未低于该地板——打平需要 CUTLASS prologue 级融合（native 同款路线）。
+括号值 M=4148。TOPS（有效值）：ours 纯 GEMM 160-162；native 全链折算 119-127。
+N=12288/24576 全链**低于 native 9-10%**（K=4096 侧的 rotate→quant 已融合为单趟核）；
+N=4096 高 6%——纯 GEMM 本体（1721µs，161 TOPS）已低于 native 全链，差距是串行
+rotate→quant 尾巴（577µs vs native 融合进 GEMM prologue 的 ~440µs）。第二十七轮对该核
+补 L2 行预取（0-4 行前导 + r+2/r+3 滚动）并放大到 32 行/块（653→517µs@M=8250，
+1024 行 73→68µs），全链 2357→2298。**继续压到 native 以下（≤2100）已实测不可达**：
+该核计算受限（去 mma 的同几何变体 398µs 即 DRAM 地板，满核 517µs——差值是
+B-寄存器设计的 1 CTA/SM（117 寄存器）下的每行延迟链，2 行交织需要 +32 个 acc 寄存器
+必然溢出），GEMM+epi 侧 1760-1870µs 已是 86% int8 TC 峰值（vLLM sm89 表外又试了
+128×128×64 6 级、256×128×64 6 级、128×256×64 四级，全部 1756-1851 无增益），
+双流 M 分块重叠实测完全加性（quant CTA 512 线程×117 寄存器与 CUTLASS CTA 无法共驻，
+2/4/8 块 2433-2701µs vs 串行 2293）。串行地板 = 517+1721 ≈ 2240µs；打平 native 需要
+把 rotate→quant 融进 GEMM mainloop（CUTLASS prologue 路线，工程量另立一轮）。
 
 ### e2e 锚点（位级对齐新栈 ComfyUI 42fcf290，2026-12-27 复验）
 
 - txt2img：PNG 与新栈 ComfyUI 逐字节相同（md5 `cb513759…`），e2e 3/3 绿。
 - img2img：PNG 逐字节相同（md5 `4d6b3504…`）。
-- DiT 预算参考：txt2img 每样本 ≈37.5 s（**1.50 s/it**，第二十四轮实测，8188 停机独占）；
-  img2img ≈51.9 s（**2.07 s/it**）——prefix-KV 后 img2img 的 49/50 次 forward 只跑
-  target 行（M=4096），前缀（文本+参考 4148 行）每 run 只算一次。
+- **TE 相（第二十七轮实测，8188 停机独占）**：txt2img 4809→**2255 ms**、img2img
+  9828→**6897 ms**（含视觉塔与参考 VAE encode，二者不变）——`encode_pair` 双 prompt
+  层锁步：每层权重物化一次（7 个 int8 张量共 ~193MB/层），上传走侧流超前一层，
+  事件双缓冲与主流汇合；分 prompt 的 GEMM 序列逐位不变。
+- DiT 预算参考：txt2img 每样本 ≈37.7 s（**1.51 s/it**，第二十七轮实测；第二十四轮
+  1.50——同机 before/after 各一轮均在 ±1% 噪声带内）；img2img ≈**2.06 s/it**——
+  prefix-KV 后 img2img 的 49/50 次 forward 只跑 target 行（M=4096），前缀（文本+参考
+  4148 行）每 run 只算一次。
 
 ## ComfyUI 全景对照（第二十一轮，2026-12-27 全 native 实验）
 
