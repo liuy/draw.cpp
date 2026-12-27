@@ -40,6 +40,18 @@ void emit(const StageSink &sink, const std::string &name, const at::Tensor &t) {
   if (sink) sink(name, t);
 }
 
+// ops.py's causal_zero fast path since 3c786618: a t=1 CausalConv3d folds to conv2d
+// over the squeezed input with the last temporal weight slice. Mathematically identical,
+// but cudnn picks a different algo for the 2D problem and the bf16 reduction order moves
+// with it - the reference bits follow the 2D form, so every causal conv must take it.
+at::Tensor causal_conv(const at::Tensor &x5, const at::Tensor &w5,
+                       const std::optional<at::Tensor> &bias, int64_t pad) {
+  TORCH_CHECK(x5.dim() == 5 && x5.size(2) == 1, "causal_conv needs the t=1 fast path shape");
+  return at::conv2d(x5.squeeze(2), w5.select(2, w5.size(2) - 1), bias, /*stride=*/1,
+                    at::IntArrayRef{pad, pad})
+      .unsqueeze(2);
+}
+
 }  // namespace
 
 /** RMS_norm gammas are stored (C,1,1[,1]) for the 5-D tensor; folding the t axis away
@@ -169,12 +181,11 @@ at::Tensor VAE::conv(const Conv &c, const at::Tensor &x, int pad) const {
 }
 
 at::Tensor VAE::dec_conv(const Conv &c, const at::Tensor &x, int64_t pad) const {
-  // CausalConv3d's causal_zero fast path (ops.py:613-622, vae.py:31-34): the weight is
-  // sliced to the input's temporal size (kt=1 already here), temporal pad is 0, and the
-  // call is F.conv3d with only the spatial padding.
+  // CausalConv3d's causal_zero fast path (vae.py:31-34): kt=1, temporal pad 0, and since
+  // 3c786618 the t=1 input folds into the conv2d form (see causal_conv).
   if (!c.w.defined()) return x;
   const std::optional<at::Tensor> bias = c.b.defined() ? std::optional<at::Tensor>(c.b) : std::nullopt;
-  return at::conv3d(x, c.w, bias, /*stride=*/1, {0, pad, pad});
+  return causal_conv(x, c.w, bias, pad);
 }
 
 at::Tensor VAE::dec_res_chain(const ResBlock &b, const at::Tensor &x, const std::string &p,
@@ -410,38 +421,80 @@ at::Tensor VAE::avg_down(const at::Tensor &x, int64_t out_dim, int64_t factor_t,
   return p.mean(2);
 }
 
-at::Tensor VAE::enc_res_block(const ResBlock &b, const at::Tensor &x) const {
-  // The decoder's ResidualBlock with the temporal axis in play: every conv is conv3d
-  // (kt = 1, causal pad 0), gammas broadcast (1, C, 1, 1, 1).
-  const auto g5 = [](const at::Tensor &g) { return g.reshape({1, g.numel(), 1, 1, 1}); };
-  at::Tensor h = vae_rms_norm(x, g5(b.g0), static_cast<double>(b.g0.numel()));
-  h = at::silu(h);
-  h = at::conv3d(h, b.c2.w, b.c2.b.defined() ? std::optional<at::Tensor>(b.c2.b) : std::nullopt,
-                 /*stride=*/1, /*padding=*/{0, 1, 1});
-  h = vae_rms_norm(h, g5(b.g3), static_cast<double>(b.g3.numel()));
-  h = at::silu(h);
-  h = at::conv3d(h, b.c6.w, b.c6.b.defined() ? std::optional<at::Tensor>(b.c6.b) : std::nullopt,
-                 1, {0, 1, 1});
-  at::Tensor sc = x;
-  if (b.shortcut.w.defined()) {
-    sc = at::conv3d(x, b.shortcut.w,
-                    b.shortcut.b.defined() ? std::optional<at::Tensor>(b.shortcut.b) : std::nullopt,
-                    1, {0, 0, 0});
+at::Tensor VAE::enc_res_block(const ResBlock &b, const at::Tensor &x, const std::string &p,
+                              const StageSink &sink) const {
+  // ResidualBlock.forward (vae2_2.py:175-176): single images run the whole block in row
+  // strips (strip_apply, halo=2). The strips decide which conv problems the new stack's
+  // t=1 conv2d form actually differentiates on - the old conv3d form happened to be
+  // strip-neutral, the conv2d form is not, so the encoder strips are load-bearing now.
+  const int64_t n = strip_count(x.numel(), 1);
+  at::Tensor out;
+  if (n <= 1) {
+    out = enc_res_chain(b, x, p, sink);
+  } else {
+    const int64_t size = x.size(3);
+    const int64_t step = (size + n - 1) / n;
+    for (int64_t a = 0; a < size; a += step) {
+      const int64_t e = std::min(size, a + step);
+      const int64_t lo = std::max<int64_t>(0, a - 2);
+      at::Tensor y = enc_res_chain(b, x.narrow(3, lo, std::min(size, e + 2) - lo), p, sink);
+      y = y.narrow(3, a - lo, e - a);
+      if (!out.defined()) {
+        out = y.new_empty({y.size(0), y.size(1), y.size(2), size, y.size(4)});
+      }
+      out.narrow(3, a, e - a).copy_(y);
+    }
   }
-  return h + sc;
+  emit(sink, "op:" + p, out);
+  return out;
 }
 
-at::Tensor VAE::enc_attention(const at::Tensor &x) const {
+at::Tensor VAE::enc_res_chain(const ResBlock &b, const at::Tensor &x, const std::string &p,
+                              const StageSink &sink) const {
+  // One strip (or the whole tensor): the residual Sequential then the shortcut, in that
+  // call order, gammas broadcast (1, C, 1, 1, 1). The python leaf hooks fire per strip;
+  // Dropout (residual.5) is eval-mode identity and not hooked.
+  const auto g5 = [](const at::Tensor &g) { return g.reshape({1, g.numel(), 1, 1, 1}); };
+  at::Tensor h = vae_rms_norm(x, g5(b.g0), static_cast<double>(b.g0.numel()));
+  emit(sink, "op:" + p + ".residual.0", h);
+  h = at::silu(h);
+  emit(sink, "op:" + p + ".residual.1", h);
+  h = causal_conv(h, b.c2.w, b.c2.b.defined() ? std::optional<at::Tensor>(b.c2.b) : std::nullopt,
+                  1);
+  emit(sink, "op:" + p + ".residual.2", h);
+  h = vae_rms_norm(h, g5(b.g3), static_cast<double>(b.g3.numel()));
+  emit(sink, "op:" + p + ".residual.3", h);
+  h = at::silu(h);
+  emit(sink, "op:" + p + ".residual.4", h);
+  h = causal_conv(h, b.c6.w, b.c6.b.defined() ? std::optional<at::Tensor>(b.c6.b) : std::nullopt,
+                  1);
+  emit(sink, "op:" + p + ".residual.6", h);
+  at::Tensor sc = x;
+  if (b.shortcut.w.defined()) {
+    // in != out: CausalConv3d; in == out is nn.Identity, which the python dump's leaf
+    // hooks never see.
+    sc = causal_conv(x, b.shortcut.w,
+                     b.shortcut.b.defined() ? std::optional<at::Tensor>(b.shortcut.b) : std::nullopt,
+                     0);
+    emit(sink, "op:" + p + ".shortcut", sc);
+  }
+  h.add_(sc);
+  return h;
+}
+
+at::Tensor VAE::enc_attention(const at::Tensor &x, const StageSink &sink) const {
   // AttentionBlock (vae.py:191-210) with the temporal axis at 1: fold it into the batch,
   // then the same single-head SDPA the decoder runs.
   const int64_t t = x.size(2);
   at::Tensor h = x.reshape({x.size(0) * t, x.size(1), x.size(3), x.size(4)});
   const int64_t b = h.size(0), c = h.size(1), hh = h.size(2), w = h.size(3);
   h = vae_rms_norm(h, enc_attn_gamma_, static_cast<double>(enc_attn_gamma_.numel()));
+  emit(sink, "op:encoder.middle.1.norm", h);
   at::Tensor qkv = at::conv2d(h, enc_attn_qkv_.w,
                               enc_attn_qkv_.b.defined() ? std::optional<at::Tensor>(enc_attn_qkv_.b)
                                                         : std::nullopt,
                               1, at::IntArrayRef{0});
+  emit(sink, "op:encoder.middle.1.to_qkv", qkv);
   auto head = [&](int64_t off) {
     // pytorch_attention (model.py:306-310) maps q/k/v to (B,1,C,hw).transpose(2,3)
     // then .contiguous(); the SDPA math kernel (the only one for head_dim 768) picks
@@ -456,24 +509,40 @@ at::Tensor VAE::enc_attention(const at::Tensor &x) const {
                    enc_attn_proj_.b.defined() ? std::optional<at::Tensor>(enc_attn_proj_.b)
                                               : std::nullopt,
                    1, at::IntArrayRef{0});
-  return out.view({x.size(0), c, t, hh, w}) + x;
+  emit(sink, "op:encoder.middle.1.proj", out);
+  at::Tensor o = out.view({x.size(0), c, t, hh, w}) + x;
+  emit(sink, "op:encoder.middle.1", o);
+  return o;
 }
 
-at::Tensor VAE::encode(const at::Tensor &image) const {
+at::Tensor VAE::encode(const at::Tensor &image) const { return encode(image, nullptr); }
+
+at::Tensor VAE::encode(const at::Tensor &image, const StageSink &sink) const {
   // WanVAE.encode's z.ndim == 4 branch (vae2_2.py:713-716) with patch_size 1: the image
   // grows a temporal axis, encoder -> conv1, then the mean half of the 2*z_dim split.
   at::Tensor x = image.to(device_).to(dtype_);
+  emit(sink, "input", x);
   x = x.unsqueeze(2);  // (B, C, 1, H, W)
   const auto conv3 = [&](const Conv &c, const at::Tensor &t, int64_t pt, int64_t ph) {
-    return at::conv3d(t, c.w, c.b.defined() ? std::optional<at::Tensor>(c.b) : std::nullopt, 1,
-                      {0, pt, ph});
+    TORCH_CHECK(pt == ph, "encoder causal convs are square");
+    return causal_conv(t, c.w, c.b.defined() ? std::optional<at::Tensor>(c.b) : std::nullopt, ph);
   };
   x = conv3(enc_conv1_, x, 1, 1);  // causal conv3x3 pad (0,1,1)
+  emit(sink, "op:encoder.conv1", x);
+  emit(sink, "encoder.conv1", x);
 
-  for (const DownGroup &g : down_) {
+  for (size_t gi = 0; gi < down_.size(); gi++) {
+    const DownGroup &g = down_[gi];
     // Down_ResidualBlock.forward (vae2_2.py:369-374): main path, then the averaged shortcut.
+    // The ResidualBlock leaf hooks fire per strip inside enc_res_block (op: names);
+    // downsamples.{j} = the Resample only when it exists.
     at::Tensor main = x;
-    for (const ResBlock &rb : g.blocks) main = enc_res_block(rb, main);
+    for (size_t j = 0; j < g.blocks.size(); j++) {
+      main = enc_res_block(g.blocks[j], main,
+                           "encoder.downsamples." + std::to_string(gi) + ".downsamples." +
+                               std::to_string(j),
+                           sink);
+    }
     if (g.resample.w.defined()) {
       // Resample downsample2d/3d (vae2_2.py:29-37): ZeroPad2d((0,1,0,1)) + Conv2d stride 2
       // over the folded (b t) batch; downsample3d's time_conv only runs with a feat cache.
@@ -484,20 +553,39 @@ at::Tensor VAE::encode(const at::Tensor &image) const {
                      g.resample.b.defined() ? std::optional<at::Tensor>(g.resample.b) : std::nullopt,
                      /*stride=*/2, at::IntArrayRef{0});
       main = r.view({main.size(0), main.size(1), t, r.size(2), r.size(3)});
+      emit(sink, "op:encoder.downsamples." + std::to_string(gi) + ".downsamples." +
+                     std::to_string(g.blocks.size()), main);
+      // The Resample's Conv2d leaf sees the rearranged (b t) 4-D tensor (vae2_2.py:100-104).
+      emit(sink, "op:encoder.downsamples." + std::to_string(gi) + ".downsamples." +
+                     std::to_string(g.blocks.size()) + ".resample.1", r);
     }
-    x = main + avg_down(x, g.out_dim, g.factor_t, g.resample.w.defined() ? 2 : 1);
+    at::Tensor avg = avg_down(x, g.out_dim, g.factor_t, g.resample.w.defined() ? 2 : 1);
+    emit(sink, "op:encoder.downsamples." + std::to_string(gi) + ".avg_shortcut", avg);
+    x = main + avg;
+    emit(sink, "downsamples." + std::to_string(gi), x);
+    emit(sink, "op:encoder.downsamples." + std::to_string(gi), x);
   }
 
-  x = enc_res_block(enc_middle_[0], x);
-  x = enc_attention(x);
-  x = enc_res_block(enc_middle_[1], x);
+  x = enc_res_block(enc_middle_[0], x, "encoder.middle.0", sink);
+  emit(sink, "middle.0", x);
+  x = enc_attention(x, sink);
+  emit(sink, "middle.1", x);
+  x = enc_res_block(enc_middle_[1], x, "encoder.middle.2", sink);
+  emit(sink, "middle.2", x);
 
   const auto g5 = [](const at::Tensor &g) { return g.reshape({1, g.numel(), 1, 1, 1}); };
   x = vae_rms_norm(x, g5(enc_head_gamma_), static_cast<double>(enc_head_gamma_.numel()));
+  emit(sink, "op:encoder.head.0", x);
   x = at::silu(x);
+  emit(sink, "op:encoder.head.1", x);
   x = conv3(enc_head_conv_, x, 1, 1);
+  emit(sink, "op:encoder.head.2", x);
+  emit(sink, "encoder.head.2", x);
+  emit(sink, "encoder", x);  // Encoder3d's forward ends at the head
   x = conv3(mu_conv_, x, 0, 0);           // WanVAE.conv1 (vae2_2.py:702)
+  emit(sink, "conv1", x);
   x = x.chunk(2, 1)[0].squeeze(2);        // the mean half
+  emit(sink, "mu", x);
   return x;
 }
 

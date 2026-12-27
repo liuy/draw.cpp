@@ -75,6 +75,10 @@ class VAE {
    *  opaque alpha channel (sd.py:1150-1158, pad_channel_value = 1.0). The encoder runs
    *  5-D with the temporal axis at 1: AvgDown3D needs the axis for its zero pad. */
   at::Tensor encode(const at::Tensor &image) const;
+  /** encode() with the stage sink wired at the coarse boundaries dump_vae_encode_stages.py
+   *  records ("input", "encoder.conv1", "downsamples.i", "middle.i", "encoder",
+   *  "encoder.head.2", "conv1", "mu"). */
+  at::Tensor encode(const at::Tensor &image, const StageSink &sink) const;
 
   int upscale() const { return 1 << static_cast<int>(config_.dim_mult.size()) - 1; }
 
@@ -111,8 +115,11 @@ class VAE {
 
   // Encoder side (Encoder3d, vae2_2.py:422-538). Same ResBlock layout as the decoder but
   // run 5-D; mu_conv_ is WanVAE.conv1, the mean/log-variance split.
-  at::Tensor enc_res_block(const ResBlock &block, const at::Tensor &x) const;
-  at::Tensor enc_attention(const at::Tensor &x) const;
+  at::Tensor enc_res_block(const ResBlock &block, const at::Tensor &x, const std::string &p,
+                           const StageSink &sink = nullptr) const;
+  at::Tensor enc_res_chain(const ResBlock &block, const at::Tensor &x, const std::string &p,
+                           const StageSink &sink) const;
+  at::Tensor enc_attention(const at::Tensor &x, const StageSink &sink = nullptr) const;
   /** AvgDown3D (vae2_2.py:234-274): zero-pad the temporal axis to a multiple of factor_t,
    *  then channel-average each (factor_t, factor_s, factor_s) block. */
   at::Tensor avg_down(const at::Tensor &x, int64_t out_dim, int64_t factor_t, int64_t factor_s) const;
