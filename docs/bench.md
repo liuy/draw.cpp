@@ -195,10 +195,13 @@ mlp_out（K=12288）同 tile 上比 stream-K 慢 2.5 倍。tile/swizzle 选择�
 未测形状的选择（img2img 的 M=8250 在内）。故 fleet 分层：race 只跑 vLLM 表 T0..T2，
 probe 背书的形状用 pin。
 
-e2e（PNG 双锚逐字节 cb513759/4d6b3504）+ 干净 GPU 整机两轮（graph 默认关，2026-12-27
-收口实测）：txt2img **1.44 / 1.44 s/it**（追平 comfy 全 native 1.44）、img2img
-**1.99 / 1.99 s/it**（反超 comfy 2.12/2.04）；TE 相 2.25/2.27 s（t2i）与 6.81/6.85 s
-（ref）。第二十八轮基线 1.51 与 2.04-2.06。
+e2e（PNG 双锚逐字节 cb513759/4d6b3504，每模式两轮）+ 干净 GPU 整机（2026-12-27 收口实测，
+graph 默认关）：txt2img **1.44 / 1.44 s/it**（eager 默认，追平 comfy 全 native 1.44）、
+`DRAW_CUDA_GRAPH=1` **1.44 / 1.44**；img2img eager **2.01 / 1.98**、`DRAW_CUDA_GRAPH=1`
+**1.99 / 1.99**（反超 comfy 2.12/2.04）；TE 相 2.25/2.27 s（t2i）与 6.81/6.85 s（ref）。
+第二十八轮基线 1.51 与 2.04-2.06。归因口径：GEMM pin 的 probe 热钟模型 −17.3 ms/forward
+（gate_up −8.2、qkv −4.6、to_out −0.9，×32 块，折 −0.028 s/it），实测 −0.07 s/it——
+其余 ~0.04 s/it 为会话间分量（同轮内部 ±0.5% 一致，未做同会话 A/B，残余不确定项）。
 
 ## ComfyUI 全景对照（第二十一轮，2026-12-27 全 native 实验）
 
