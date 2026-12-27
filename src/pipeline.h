@@ -4,11 +4,14 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <torch/torch.h>
 
 #include "dit.h"
+#include "flux2_vae.h"
+#include "flux3_dit.h"
 #include "sampler.h"
 #include "safetensors.h"
 #include "te.h"
@@ -29,10 +32,16 @@ std::string weights_root(const std::string &models_dir);
  *  generate() only accepts references already at it (the lanczos resize is unported). */
 std::pair<int64_t, int64_t> ref_target_size(int64_t width, int64_t height);
 
-/** SaveImage's PNG bytes: (1, 4, H, W) fp32 in [0, 1] -> an RGBA 8-bit PNG identical to
- *  PIL's (nodes.py:1698-1699 rounding + PngImagePlugin/ZipEncode.c compression). Exported
- *  so the fixture tests can gate on md5 equality, not just SSIM. */
+/** SaveImage's PNG bytes: (1, C in {3, 4}, H, W) fp32 in [0, 1] -> an RGB(A) 8-bit PNG
+ *  identical to PIL's (nodes.py rounding + PngImagePlugin/ZipEncode.c compression).
+ *  Exported so the fixture tests can gate on md5 equality, not just SSIM. */
 std::vector<uint8_t> encode_png(const at::Tensor &img01);
+/** The full SaveImage form: compress_level (SaveImage passes 4), truncate (the current
+ *  nodes.py does 255*image -> clip -> astype(uint8), no round), and tEXt chunks (the
+ *  prompt metadata PngInfo). The 1-arg call is the qwen21 fixture form (level 6, round,
+ *  no text). */
+std::vector<uint8_t> encode_png(const at::Tensor &img01, int compress_level, bool truncate,
+                                const std::vector<std::pair<std::string, std::string>> &text = {});
 
 struct GenResult {
   std::vector<uint8_t> png;  // RGBA 8-bit PNG, the SaveImage encoding
@@ -48,10 +57,15 @@ struct GenResult {
  * Entering a stage drops every other component's GPU tensors and empty_cache()s first,
  * so the peak footprint is one component; generate() ends with release_all(), which is
  * what the server's memory_allocated baseline assertion leans on.
- */
+ *
+ * model "flux3-klein" switches the component family: the Qwen3-VL-4B TE (chat template
+ * padded to 80), the Flux3 DiT and the FLUX.2 VAE. The files keep the
+ * diffusion_models/text_encoders/vae layout under --models-dir; the klein names are
+ * fixed in this build (see AGENTS.md). */
 class Pipeline {
  public:
-  Pipeline(const std::string &models_dir, const std::string &tokenizer_dir, at::Device device);
+  Pipeline(const std::string &models_dir, const std::string &tokenizer_dir, at::Device device,
+           const std::string &model = "qwen21");
 
   GenResult generate(const SampleParams &params);
 
@@ -59,8 +73,10 @@ class Pipeline {
   enum class Stage { TE, DIT, VAE };
   void enter(Stage stage);
   void release_all();
+  GenResult generate_flux3(const SampleParams &params);
 
   std::string models_dir_;
+  std::string model_;
   at::Device device_;
   Qwen2Tokenizer tok_;
   // The mmaps stay for the page cache across generations; only the GPU components cycle.
@@ -68,6 +84,8 @@ class Pipeline {
   std::unique_ptr<Qwen3VL8B> te_;
   std::unique_ptr<DiT> dit_;
   std::unique_ptr<VAE> vae_;
+  std::unique_ptr<Flux3DiT> flux3_dit_;
+  std::unique_ptr<Flux2VAE> flux2_vae_;
 };
 
 }  // namespace draw

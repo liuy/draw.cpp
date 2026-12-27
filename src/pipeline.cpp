@@ -11,6 +11,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <vector>
 
 #include <c10/cuda/CUDACachingAllocator.h>
 #include <zlib.h>
@@ -33,13 +34,20 @@ double ms_since(std::chrono::steady_clock::time_point t) {
  *  with PIL is the whole point: the acceptance gate is md5 equality against the python
  *  fixtures, so no stb writer here. */
 std::vector<uint8_t> encode_png(const at::Tensor &img01) {
+  return encode_png(img01, 6, /*truncate=*/false, {});
+}
+
+std::vector<uint8_t> encode_png(const at::Tensor &img01, int compress_level, bool truncate,
+                                const std::vector<std::pair<std::string, std::string>> &text) {
   TORCH_CHECK(img01.is_cpu() && img01.scalar_type() == at::kFloat,
               "encode_png reads host memory; move the image to CPU first");
   const int64_t h = img01.size(2), w = img01.size(3), c = img01.size(1);
   // numpy round is half-to-even and so is torch.round; astype(uint8) truncates but the
-  // values are integers already.
-  const at::Tensor hwc = img01.mul(255.0).round().clamp(0.0, 255.0).to(at::kByte)
-                             .squeeze(0).permute({1, 2, 0}).contiguous();
+  // values are integers already. The current SaveImage (nodes.py:1710-1712) skips the
+  // round entirely: 255*image, clip, astype - a floor for non-negative floats.
+  at::Tensor shaped = truncate ? img01.mul(255.0).clamp(0.0, 255.0).floor().to(at::kByte)
+                               : img01.mul(255.0).round().clamp(0.0, 255.0).to(at::kByte);
+  const at::Tensor hwc = shaped.squeeze(0).permute({1, 2, 0}).contiguous();
   const uint8_t *pixels = hwc.const_data_ptr<uint8_t>();
   const size_t row = static_cast<size_t>(w * c);
   const int bpp = static_cast<int>(c);  // ZipEncode.c's (state->bits + 7) / 8
@@ -87,10 +95,10 @@ std::vector<uint8_t> encode_png(const at::Tensor &img01) {
     std::swap(cur, prev);
   }
 
-  // deflateInit2 exactly as ZipEncode.c (level -1 = Z_DEFAULT_COMPRESSION, windowBits 15,
-  // memLevel 9, strategy Z_FILTERED for PNG).
+  // deflateInit2 exactly as ZipEncode.c (windowBits 15, memLevel 9, strategy Z_FILTERED
+  // for PNG); SaveImage passes compress_level=4, PIL's default is 6.
   z_stream zs{};
-  if (deflateInit2(&zs, 6, Z_DEFLATED, 15, 9, Z_FILTERED) != Z_OK) {
+  if (deflateInit2(&zs, compress_level, Z_DEFLATED, 15, 9, Z_FILTERED) != Z_OK) {
     throw std::runtime_error("deflateInit2 failed");
   }
   std::vector<uint8_t> idat;
@@ -159,17 +167,130 @@ std::vector<uint8_t> encode_png(const at::Tensor &img01) {
   };
   be32_bytes(static_cast<uint32_t>(w), ihdr);
   be32_bytes(static_cast<uint32_t>(h), ihdr + 4);
-  ihdr[8] = 8;   // bit depth
-  ihdr[9] = 6;   // color type RGBA
-  ihdr[10] = 0;  // deflate
-  ihdr[11] = 0;  // adaptive filtering per row
-  ihdr[12] = 0;  // no interlace
+  ihdr[8] = 8;                   // bit depth
+  ihdr[9] = c == 4 ? 6 : 2;      // color type: RGBA, RGB
+  ihdr[10] = 0;                  // deflate
+  ihdr[11] = 0;                  // adaptive filtering per row
+  ihdr[12] = 0;                  // no interlace
   append_chunk(png, "IHDR", ihdr, 13);
+  // PngInfo text chunks sit between IHDR and IDAT (PngImagePlugin._save).
+  for (const auto &[key, value] : text) {
+    std::vector<uint8_t> body(key.begin(), key.end());
+    body.push_back(0);
+    body.insert(body.end(), value.begin(), value.end());
+    append_chunk(png, "tEXt", body.data(), body.size());
+  }
   for (size_t i = 0; i < idat.size(); i += 65536) {
     append_chunk(png, "IDAT", idat.data() + i, std::min<size_t>(65536, idat.size() - i));
   }
   append_chunk(png, "IEND", nullptr, 0);
   return png;
+}
+
+/** comfy/utils.py:1131-1146's torch>=2.12 branch for 3-channel, no-alpha images: lanczos
+ *  resampling runs on the CPU in float32 (aten's _upsample_lanczos2d_aa, the kernel
+ *  torch.nn.functional.interpolate(mode="lanczos") dispatches to) and clamps to [0, 1]. */
+at::Tensor flux3_lanczos(const at::Tensor &samples, int64_t width, int64_t height) {
+  at::Tensor images = samples.dim() == 3 ? samples.unsqueeze(1) : samples;
+  images = images.to(at::kCPU).to(at::kFloat);
+  at::Tensor result = at::_upsample_lanczos2d_aa(images, at::IntArrayRef{height, width},
+                                                 /*align_corners=*/false, std::nullopt);
+  return result.clamp(0.0, 1.0).to(samples.device()).to(samples.scalar_type());
+}
+
+GenResult Pipeline::generate_flux3(const SampleParams &params) {
+  if (params.width % 16 != 0 && !(params.ref_image.defined() && params.ref_image.numel() > 0)) {
+    throw std::runtime_error("width and height must be multiples of 16 (latent /16)");
+  }
+  const bool has_ref = params.ref_image.defined() && params.ref_image.numel() > 0;
+  GenResult res;
+  res.seed = params.seed;
+  // The i2i target dims come from the scaled reference (the Output size subgraph feeds
+  // GetImageSize into EmptyFlux2LatentImage), not from the request.
+  int64_t req_w = params.width, req_h = params.height;
+  // TE phase: the Qwen3-VL-4B chat template, pad-to-80, tap [4,8,12,16,20,24,28,32]
+  // layer inputs, movedim(1,2).flatten(2) contexts (flux.py:205-247).
+  auto t0 = std::chrono::steady_clock::now();
+  enter(Stage::TE);
+  const draw::Flux3Prompt pos = flux3_tokenize(tok_, params.prompt);
+  const draw::Flux3Prompt neg = flux3_tokenize(tok_, params.negative);
+  const auto real_mask = [](const Flux3Prompt &p) {
+    std::vector<int8_t> m(p.ids.size(), 0);
+    for (int64_t i = 0; i < p.real_len && i < static_cast<int64_t>(m.size()); i++) {
+      m[static_cast<size_t>(i)] = 1;
+    }
+    return m;
+  };
+  const std::vector<int8_t> pos_mask = real_mask(pos), neg_mask = real_mask(neg);
+  const std::vector<int> taps = {4, 8, 12, 16, 20, 24, 28, 32};
+  auto [pos_out, neg_out] =
+      te_->encode_pair(pos.ids, neg.ids, taps, taps, nullptr, nullptr, &pos_mask, &neg_mask);
+  // model_base casts the cond to the DiT dtype before forward; the fixture gate runs on
+  // the same bf16 cast.
+  at::Tensor ctx_pos = flux3_context(pos_out).to(at::kBFloat16);
+  at::Tensor ctx_neg = flux3_context(neg_out).to(at::kBFloat16);
+  // The reference chain of the Image to image subgraph, inside the TE phase (a transient
+  // Flux2VAE keeps the phase peak at one component): ImageScaleToTotalPixels("area",
+  // 4.0MP) sizes the target and feeds ReferenceMultiLatent, which lanczos-resizes to 1.0
+  // MP and vae.encode()s the result (nodes_edit_model.py:66-73).
+  at::Tensor ref_latent;
+  if (has_ref) {
+    at::Tensor img = params.ref_image;
+    const int64_t w0 = img.size(2), h0 = img.size(1);
+    // python round() is banker's rounding; nearbyint matches it at the .5 boundary.
+    const auto py_round = [](double v) { return static_cast<int64_t>(std::nearbyint(v)); };
+    const double scale_by = std::sqrt(4.0 * 1024.0 * 1024.0 / (static_cast<double>(w0) * h0));
+    const int64_t tw = py_round(static_cast<double>(w0) * scale_by);
+    const int64_t th = py_round(static_cast<double>(h0) * scale_by);
+    // F.interpolate(mode="area") dispatches to _adaptive_avg_pool2d for explicit sizes.
+    at::Tensor area = at::_adaptive_avg_pool2d(img.permute({0, 3, 1, 2}), {th, tw})
+                          .permute({0, 2, 3, 1});
+    const double r_scale = std::sqrt(1.0 * 1024.0 * 1024.0 / (static_cast<double>(tw) * th));
+    const int64_t r_w = std::max<int64_t>(1, py_round(static_cast<double>(tw) * r_scale));
+    const int64_t r_h = std::max<int64_t>(1, py_round(static_cast<double>(th) * r_scale));
+    req_w = tw;
+    req_h = th;
+    // common_upscale/lanczos work channel-first; nodes_edit_model moves HWC->CHW and back.
+    at::Tensor ref = flux3_lanczos(area.movedim(-1, 1), r_w, r_h).movedim(1, -1);
+    Flux2VAE enc_vae(device_, *vae_file_);
+    ref_latent = enc_vae.encode(ref).to(at::kBFloat16);
+  }
+  const int64_t lh = req_h / 16, lw = req_w / 16;
+  res.te_ms = ms_since(t0);
+  // DiT + sampling phase. The klein workflow pins ModelSamplingFlux max_shift =
+  // base_shift = ln(16), whose resolution lerp then degenerates to ln16 at any size.
+  t0 = std::chrono::steady_clock::now();
+  enter(Stage::DIT);
+  at::Tensor noise = make_noise(params.seed, {1, 128, lh, lw}).to(device_);
+  const std::vector<double> sigmas = simple_sigmas(2.772588722239781, params.steps);
+  // _apply_model (model_base.py:240-252) casts every list cond entry to the inference
+  // dtype and device before the forward.
+  std::vector<at::Tensor> ref_latents;
+  if (has_ref) ref_latents.push_back(ref_latent);
+  auto denoise = [&](const at::Tensor &x, double sigma, const at::Tensor &ctx) {
+    at::Tensor t = at::tensor({sigma}, x.options());
+    at::Tensor out =
+        flux3_dit_->forward(x.to(at::kBFloat16), t, ctx.to(at::kBFloat16), sigmas, ref_latents);
+    return x - out.to(at::kFloat) * sigma;  // CONST.calculate_denoised
+  };
+  res.latent_raw = sample(denoise, ctx_pos, ctx_neg, noise, sigmas, params.cfg);
+  // Flux2's latent format is pass-through (latent_formats.py:243-244).
+  res.latent = res.latent_raw;
+  res.sample_ms = ms_since(t0);
+  // VAE phase: decode already leaves the image on the CPU in fp32.
+  t0 = std::chrono::steady_clock::now();
+  enter(Stage::VAE);
+  // The klein i2i anchor's decode hit the OOM fallback (sd.py:1459): comfy's untiled
+  // decode of the 104x156 latent ran out of VRAM in that render, so the reference bytes
+  // come from decode_tiled_. The i2i path always decodes tiled to match it.
+  at::Tensor img = has_ref ? flux2_vae_->decode_tiled(res.latent_raw)
+                           : flux2_vae_->decode(res.latent_raw);
+  res.vae_ms = ms_since(t0);
+  release_all();
+  img = img.add_(1.0).div_(2.0).clamp_(0.0, 1.0);  // sd.py:540 process_output, in place
+  // SaveImage passes compress_level 4 and the current nodes.py truncates 255*image.
+  res.png = encode_png(img, 4, /*truncate=*/true, params.png_text);
+  return res;
 }
 
 std::string weights_root(const std::string &models_dir) {
@@ -190,12 +311,21 @@ std::pair<int64_t, int64_t> ref_target_size(const int64_t width, const int64_t h
 }
 
 Pipeline::Pipeline(const std::string &models_dir, const std::string &tokenizer_dir,
-                   at::Device device)
-    : models_dir_(models_dir), device_(device), tok_(tokenizer_dir) {
+                   at::Device device, const std::string &model)
+    : models_dir_(models_dir), model_(model), device_(device), tok_(tokenizer_dir) {
   const std::string root = weights_root(models_dir_);
-  te_file_ = std::make_unique<SafeFile>(root + "/text_encoders/qwen3vl_8b_int8_convrot.safetensors");
-  dit_file_ = std::make_unique<SafeFile>(root + "/diffusion_models/qwen_image_2.1_int8_convrot.safetensors");
-  vae_file_ = std::make_unique<SafeFile>(root + "/vae/qwen_image_2.1_vae_bf16.safetensors");
+  if (model_ == "qwen21") {
+    te_file_ = std::make_unique<SafeFile>(root + "/text_encoders/qwen3vl_8b_int8_convrot.safetensors");
+    dit_file_ = std::make_unique<SafeFile>(root + "/diffusion_models/qwen_image_2.1_int8_convrot.safetensors");
+    vae_file_ = std::make_unique<SafeFile>(root + "/vae/qwen_image_2.1_vae_bf16.safetensors");
+  } else if (model_ == "flux3-klein") {
+    te_file_ = std::make_unique<SafeFile>(root + "/text_encoders/qwen3vl_4b_int8_convrot.safetensors");
+    dit_file_ = std::make_unique<SafeFile>(root + "/diffusion_models/flux3-image-klein-int8-convrot.safetensors");
+    vae_file_ = std::make_unique<SafeFile>(root + "/vae/flux2-vae.safetensors");
+  } else {
+    throw std::runtime_error("unknown model family " + model_ +
+                             " (qwen21 or flux3-klein)");
+  }
 }
 
 void Pipeline::enter(Stage stage) {
@@ -204,16 +334,36 @@ void Pipeline::enter(Stage stage) {
   te_.reset();
   dit_.reset();
   vae_.reset();
+  flux3_dit_.reset();
+  flux2_vae_.reset();
   if (device_.is_cuda()) c10::cuda::CUDACachingAllocator::emptyCache();
   switch (stage) {
     case Stage::TE:
-      te_ = std::make_unique<Qwen3VL8B>(TEConfig{}, device_, *te_file_);
+      if (model_ == "flux3-klein") {
+        // llama.py Qwen3VL_4BConfig: the 8B's attention geometry over a 2560-wide body,
+        // stored under model.language_model.*.
+        TEConfig cfg;
+        cfg.hidden = 2560;
+        cfg.intermediate = 9728;
+        cfg.key_prefix = "model.language_model.";
+        te_ = std::make_unique<Qwen3VL8B>(cfg, device_, *te_file_);
+      } else {
+        te_ = std::make_unique<Qwen3VL8B>(TEConfig{}, device_, *te_file_);
+      }
       break;
     case Stage::DIT:
-      dit_ = std::make_unique<DiT>(DiTConfig{}, device_, *dit_file_);
+      if (model_ == "flux3-klein") {
+        flux3_dit_ = std::make_unique<Flux3DiT>(Flux3Config{}, device_, *dit_file_);
+      } else {
+        dit_ = std::make_unique<DiT>(DiTConfig{}, device_, *dit_file_);
+      }
       break;
     case Stage::VAE:
-      vae_ = std::make_unique<VAE>(VAEConfig{}, device_, *vae_file_);
+      if (model_ == "flux3-klein") {
+        flux2_vae_ = std::make_unique<Flux2VAE>(device_, *vae_file_);
+      } else {
+        vae_ = std::make_unique<VAE>(VAEConfig{}, device_, *vae_file_);
+      }
       break;
   }
 }
@@ -222,10 +372,13 @@ void Pipeline::release_all() {
   te_.reset();
   dit_.reset();
   vae_.reset();
+  flux3_dit_.reset();
+  flux2_vae_.reset();
   if (device_.is_cuda()) c10::cuda::CUDACachingAllocator::emptyCache();
 }
 
 GenResult Pipeline::generate(const SampleParams &params) {
+  if (model_ == "flux3-klein") return generate_flux3(params);
   if (params.width % 16 != 0 || params.height % 16 != 0) {
     throw std::runtime_error("width and height must be multiples of 16 (latent /16)");
   }

@@ -5,6 +5,7 @@
 #include <array>
 #include <functional>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <torch/torch.h>
@@ -22,6 +23,8 @@ struct SampleParams {
   // means txt2img; the pipeline resizes to the node's 1024-resolution grid, runs it
   // through the vision tower and the VAE, and splices both into the sequence.
   at::Tensor ref_image;
+  // tEXt chunks for the output PNG (SaveImage's PngInfo prompt metadata).
+  std::vector<std::pair<std::string, std::string>> png_text;
 };
 
 /**
