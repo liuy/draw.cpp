@@ -75,3 +75,33 @@ N=4096 慢 24%（小 GEMM 时非融合 rotate/quant 占比变大）。
 - img2img：PNG 逐字节相同（md5 e6efcfa6…原样）。
 - DiT 预算参考：txt2img 每样本 ≈44.3 s / 50 forward ≈ 884 ms/forward（第八轮测量，本季
   op 优化后推算 ≈42.1 s，见上）。
+
+## ComfyUI 全景对照（第二十一轮，2026-12-27 全 native 实验）
+
+venv214 in-process dump_sample（8188 停机独占 GPU；25 步 / cfg 2.5 / seed 42；每臂 2 轮，
+run1/run2，run_to_run_max_abs=0.0 逐位确定）。工具（experimental，已入库）：
+`tools/bench/full_native_patch.py`（`CK_FULL_NATIVE=1` 时把 comfy_kitchen cuda 后端全部
+62 个 func 路由进 `_C.so`，并 `registry.enable("cuda")` 复现 cu130 分发态；缺省即 8188 生产
+补丁语义，仅 {int8_linear, dequantize_int8_simple(+dtype)}；CPU 张量调用回落默认分发，
+native 抛错单次回退 eager 并计数）+ `tools/bench/bench_comfy_native.py`（套壳 dump_sample）。
+
+| 配置 | txt2img s/it | img2img s/it |
+|---|---|---|
+| ComfyUI 官方 eager（无补丁，int8 链全 eager） | 6.3 | 7.05–7.17 |
+| ComfyUI patch 后（int8 native，rms_rope/adaln 仍 eager = 8188 生产现状） | 1.78 / 1.70 | 2.48 / 2.41 |
+| ComfyUI 全 native（62 func 全路由 `_C.so`） | 1.44 / 1.36 | 2.12 / 2.04 |
+| ours（draw.cpp，README 2026-12-27 口径） | 1.96–1.97 | 4.44 |
+
+- 官方 eager 行：txt2img 6.3 与 img2img 7.05/7.17 出自 fixture 冻结 meta 与第十七轮测量
+  （159.3 s/176.3 s 每样本）；"patch 后 ≈2.0" 是此前轮 txt2img 口径，本轮受控复测 1.78/1.70。
+- 全 native 相对 patch 后：txt2img −19%、img2img −15%，与 op 表推算一致——int8 补丁已搬走
+  大头（GEMM + swiglu 量化链），剩余 eager 面 = rms_rope + adaln ≈ 0.34–0.37 s/it。
+- 位级（PSNR，RGBA uint8）：全 native vs draw.cpp 锚（16e195ec/e6efcfa6）= 46.1 / 41.5 dB；
+  全 native vs patch 后 = 42.8 / 42.3 dB——同数学不同归约序，全部在 ≥40 dB 验收线内。本轮
+  PNG md5：84bb1a56 / c985a511（t2i base/nat），d692a47c / eeec27c8（ref base/nat）。
+- 全 native 路由计数（25 步样本）：int8_linear 19968、adaln 7012、rms_rope 3328、TE 侧
+  dequantize_int8_convrot_weight_dtype 504（load 期）；apply_rope_split_half 72/126 次 native
+  拒收 fp32 回退 eager（与 constraint 判定一致，TE 两臂同路，不污染对照归因）。
+- 注意：comfy 全 native img2img（2.04 s/it）已低于 ours（4.44）——上游 prefix-KV 拆分
+  （1d61dcc3，用户裁决维持 0.36.0 语义不跟随）在 int8/native 补齐后开始兑现速度差；
+  是否跟进属用户裁决点（docs/backport-eval.md）。
