@@ -649,7 +649,7 @@ namespace {
 // is deliberate: a three-stage variant showed a rare one-row corruption on
 // real hardware.
 constexpr int kRqWarps = 16;
-constexpr int kRqRows = 16;
+constexpr int kRqRows = 32;
 constexpr int kRqNCols = 16;
 constexpr int kRqGroups = 16;
 constexpr int kRqRowElems = kRqGroups * 256;
@@ -671,6 +671,18 @@ __global__ void __launch_bounds__(kRqWarps * 32) rotate_quant_fused_kernel(
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
   const int u = lane & 3, gid = lane >> 2;
   const int row0 = blockIdx.x * kRqRows;
+
+  // Rows 0..4 go to L2 ahead of the B loads, so the prologue copy of row 0 and
+  // the first cp.asyncs hit L2 instead of serializing a cold DRAM latency the
+  // 16-step k-loop cannot hide (the loop is ~3x shorter than the swiglu
+  // kernel's 48 steps, so nothing else covers it).
+#pragma unroll
+  for (int p = 0; p < 5; p++) {
+    const int row = row0 + p;
+    if (row < rows) {
+      asm volatile("prefetch.global.L2 [%0];\n" ::"l"(x + (int64_t)row * 4096 + warp * 256 + 8 * lane));
+    }
+  }
 
   unsigned b[2][16][2];
   const int n0 = kRqNCols * warp;
@@ -707,6 +719,15 @@ __global__ void __launch_bounds__(kRqWarps * 32) rotate_quant_fused_kernel(
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
       asm volatile("cp.async.commit_group;\n");
 #endif
+    }
+    // Rolling L2 prefetch two rows ahead of the cp.async that consumes it, so
+    // the end-of-row wait_group 0 never exposes the full DRAM latency behind
+    // this short 16-step k-loop.
+    if (r + 2 < kRqRows && row + 2 < rows) {
+      asm volatile("prefetch.global.L2 [%0];\n" ::"l"(x + (int64_t)(row + 2) * 4096 + warp * 256 + 8 * lane));
+    }
+    if (r + 3 < kRqRows && row + 3 < rows) {
+      asm volatile("prefetch.global.L2 [%0];\n" ::"l"(x + (int64_t)(row + 3) * 4096 + warp * 256 + 8 * lane));
     }
 
     float amax = 0.0f;

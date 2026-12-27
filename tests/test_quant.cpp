@@ -193,6 +193,32 @@ TEST_CASE("the CUDA fused path is bitwise the ATen chain at the sampler's real s
   }
 }
 
+// The rotate+quant kernel walks blocks of 32 rows; these M values pin the
+// tail-block guards (8250 = 257 full blocks + 26 rows) and the exact-multiple
+// grid (4160 = 130 blocks), plus the real prefix/target row counts. All stay
+// in the large-M regime where the ATen rotate reference keeps the mma order.
+TEST_CASE("the K=4096 fused rotate+quant kernel is bitwise at block tails and real M") {
+  if (!at::cuda::is_available()) return;
+  auto fopts = at::TensorOptions().dtype(at::kChar);
+  const int64_t k = 4096, n = 64;
+  for (const int64_t m : {int64_t(1024), int64_t(4154), int64_t(4160), int64_t(8250)}) {
+    at::Tensor x = (at::randn({m, k}) * 3).to(at::kBFloat16).to(at::kCUDA);
+    at::Tensor h = draw::hadamard_t(256, at::kCUDA, at::kBFloat16);
+    at::Tensor q = at::empty({m, k}, fopts.device(at::kCUDA));
+    at::Tensor xs = at::empty({m, 1}, at::TensorOptions().dtype(at::kFloat).device(at::kCUDA));
+    draw_rotate_quant_fused(x.const_data_ptr(), h.const_data_ptr(), q.data_ptr(),
+                            xs.data_ptr(), m, at::cuda::getCurrentCUDAStream());
+
+    at::Tensor x_rot = draw::rotate_act(x, draw::hadamard(256, at::kCUDA, at::kBFloat16));
+    at::Tensor want_q, want_xs;
+    std::tie(want_q, want_xs) = draw::quant_rowwise(x_rot);
+
+    CAPTURE(m);
+    CHECK(at::equal(q, want_q));
+    CHECK(at::equal(xs, want_xs));
+  }
+}
+
 TEST_CASE("a non-bf16 CUDA input takes the ATen chain, not the bf16 fused kernels") {
   if (!at::cuda::is_available()) return;
   auto iopts = at::TensorOptions().dtype(at::kChar);
