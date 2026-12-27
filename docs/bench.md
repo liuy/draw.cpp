@@ -103,6 +103,23 @@ B-寄存器设计的 1 CTA/SM（117 寄存器）下的每行延迟链，2 行交
   img2img **2.04 / 2.06**（graph）vs **2.04**（eager）——两模式差在 ±1% 噪声带内。
   sample_ms 含 DiT 权重 build ~1.8-1.9 s/样本（txt2img 37.8 s 中 forward 占 ~36.0 s）。
 
+## FLUX.3 Klein Goal ② 收官基线（Round B，2026-12-28）
+
+- **位级锚**：txt2img PNG md5 `d6a1cad8…`（comfy 服务器实渲，PHASE0 锚）逐字节复现；
+  i2i PNG md5 `77deb480…`（官方 i2i 工作流语义 in-process 复现，Prompt Upsampler bypass）
+  逐字节复现；i2i 的 16 步 latent 亦逐位（`tests/fixtures/flux3/i2i.safetensors`）。
+- **整机基线（RTX 4060 Ti，与 qwen21 基线同机）**：`draw gen --model flux3-klein
+  --seed 7 --steps 16 --cfg 1.0` → te 1.46 s / sample 10.78 s = **0.67 s/it** / vae 1.40 s，
+  墙钟 13.8 s。comfy 对照（PHASE0 实测，同机）：**1.97 s/it**（含加载 40.2 s）——
+  达标线 ≤1.97 s/it，实际 0.67（约 2.9 倍）。TE/VAE 单独计时见 gen 输出行
+  （seed/te/sample/vae/s-it 格式）。
+- i2i（104x156 latent ≈ 4.2 倍 t2i token 数；tiled 解码 ×3 pass）：te 2.38 s / sample
+  59.9 s = **3.74 s/it** / vae 19.2 s，墙钟 82 s（test_flux3_i2i e2e 行）。解码走
+  decode_tiled_ 兜底是锚渲染的实测行为（untiled OOM）；comfy 侧 i2i 未测对照
+  （PHASE0 只给 t2i 1.97 s/it 靶）。
+- 环境注记：klein 的 VAE/TE/DiT 全部 fp16-eager 组合由 registry 策略决定（quant_ops.py:23
+  禁 cuda 后端），位级锚绑定 venv214 + 此卡 + zlib 1.2.11，与 qwen21 同一份声明。
+
 ## CUDA Graph 实验 + 5% 机器级差距归因（第二十八轮，2026-12-27）
 
 **实验裁决（用户拍板重试）**：DiT split 路径的 target forward 已按 CFG branch 捕获重放

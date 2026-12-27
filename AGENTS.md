@@ -197,6 +197,57 @@ dtype 提升、查表计算设备、标量语义、张量布局。位级锚定�
   denoise 闭包必须自己折算 CONST calculate_denoised（`x - out.float()*sigma`），直接把
   模型输出喂给 sample() 会让循环从第 1 步起跑飞——sampler 契约是"denoised 预测"。
 
+### FLUX.2 VAE（flux2_vae.cpp / kitchen_gn.cpp，Round B 2026-12-28）
+
+- **家族判别**：checkpoint 带 `bn.running_mean`（sd.py:731-737）→ SD 系 AutoencoderKL +
+  `batch_norm_latent` + `fused_norm`，latent 32ch、patchify 2x2（条件里的 128ch = 32x4），
+  /16 比例、fp16 全程。权重名保持 SD 原名（`decoder.post_quant_conv.*`、
+  `encoder.quant_conv.*`——sd.py 只在内存里 prefix replace，文件里没有裸名字）。
+- **解码走 forward_fused（model.py:941-967），不是 eager Decoder**：`fused_norm_served`
+  （ck 已装 + cuda + fp16）为真；strip_conv/strip_rows/halve_in_place 的分条是 load-bearing
+  ——每条把更小的 conv 问题喂给 cudnn，位随分条走。STRIP_ELEMS=2^24 的 strips 数用
+  `max(输入 numel, 输出 numel)` 算；halve 只在 in==2*out 且 B=1 CL contiguous 时走；
+  in!=out 且非 halve 的第三分支（encoder 128→256/256→512）是 `out = nin_shortcut(x)` 上
+  累积 conv2 链。参考实现把 hidden/interleave 别名进 x 自身存储（省显存的写序 dance），
+  C++ 用独立 CL 张量放同样的值——每个 conv 看到的输入逐位相同。
+- **kitchen 的 group_norm 走 EAGER 后端（kitchen_gn.cpp），不是 fused kernel**：comfy 在
+  torch cu126 上 `ck.registry.disable("cuda")`（quant_ops.py:23，与 rms_rope 同一策略），
+  group_norm_stats3d / group_norm_silu_pad3d 全部 dispatch 到 eager
+  （comfy_kitchen/backends/eager/group_norm_pad3d.py，纯 ATen）。fused CUDA kernel 的 fp32
+  统计与 eager 差 1 ulp（PTX 相同、ptxas 13.0 vs 12.8 不同），**位级闸门必须按 eager 链
+  移植**：stats = var_mean(fp32)+rsqrt；normalize = fp32 scale/shift 折进一次 addcmul 再
+  舍入回 fp16。EAGER 路径两边同一 libtorch，逐位由构造保证。
+- **编码（ReferenceMultiLatent 的 vae.encode 入口）**：`crop_input` 保持类默认 True
+  （sd.py:549，flux2 分支不清）→ vae_encode_crop_pixels 把 H/W 以中心裁到 /16 倍数
+  （offset = 余数/2：836→832 / 1254→1248），movedim(-1,1)，process_input = *2-1（SD 系
+  默认，**没有** alpha 补垫），fused Encoder，quant_conv 1x1，DiagonalGaussian 取 mean
+  （sample=False，确定性），2x2 patchify，fp16 running-stats batch_norm（eps 1e-4）。
+- **i2i 解码是 TILED**：klein i2i 锚渲染时 untiled decode OOM → sd.py:1459 的
+  decode_tiled_ 兜底（(32,128)/(128,32)/(64,64) 三个 tile pass、overlap 16、feather
+  16*16 行线性 ramp、fp32 CPU 加权平均后 /3，process_output 在平均之后）。i2i 路径固定走
+  tiled 以复现锚；tile 内的 decode 与 untiled 同代码。
+- **flux3 PNG 与 qwen21 不同**：当前 nodes.py 是 `255.*image → clip → astype(uint8)`
+  （**截断不是 round**）、`compress_level=4`（SaveImage 显式传）、RGB 三通道（color type 2）、
+  带 tEXt "prompt" chunk（内容 = API graph 的 json.dumps）。encode_png 的扩展参数
+  （level/truncate/text）两族各用各的；md5 闸门依赖全部四处。
+
+### FLUX.3 Klein 管线（pipeline.cpp generate_flux3，Round B 2026-12-28）
+
+- `--model flux3-klein` 显式选择（不用 header 自动识别：选型是意图而非探测，显式 flag 让
+  gen 命令可预期，也省一次大文件的 header 探测）。模型目录沿用 --models-dir：
+  text_encoders/qwen3vl_4b_int8_convrot、diffusion_models/flux3-image-klein-int8-convrot、
+  vae/flux2-vae。
+- ModelSamplingFlux：官方工作流 max_shift = base_shift = ln16，分辨率插值退化 → shift 恒
+  ln16（与分辨率无关）；euler/simple，Flux2 latent process_in/out = 恒等（latent_formats.py:243）。
+- i2i 链 = 官方 i2i 子图语义（Prompt Upsampler 非确定性，锚渲染 bypass 用原 prompt）：
+  ImageScaleToTotalPixels("area", 4MP)（其尺寸即目标 latent 尺寸，`//16`）→
+  ReferenceMultiLatent("resize", 1MP)：lanczos（torch 2.12+ 的 `interpolate(mode="lanczos")`
+  = aten `_upsample_lanczos2d_aa`，CPU fp32，clamp [0,1]）→ flux2 encode → reference_latents
+  （bf16 随 forward cast）。i2i PNG md5 = 锚 `77deb480…`
+  （tests/fixtures/flux3/i2i_anchor.png，工具 tools/align/dump_flux3_i2i.py）。
+- CLI：`--png-prompt-file` 把文件字节作为 tEXt "prompt" 嵌入（锚的 metadata chunk）；
+  不传则无 metadata——像素仍逐位，文件 md5 自然不同。
+
 ### VAE 编码
 
 - 编码链位级可对齐，分岔源是 SDPA 输入连续性（见 ATen 语义首条）与**因果卷积的执行形态**：
