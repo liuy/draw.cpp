@@ -219,6 +219,17 @@ safetensors 里每量化层三件套：`weight` I8 `[N,K]`、`weight_scale` F32 
   `y.float() * (s ⊗ w_scale)` → bf16。
 - padding：M→32（CUDA）、K→8、N→8（sm89 非 Turing），补零后裁回。
 - 分块重标度 `chunk_rows = max(1, min(M, 256*1024*1024/(N*4)))` —— **单位是字节**（fp32 中间张量 ≤256MiB）。
+- **int8 GEMM 的 tile/swizzle 选择是逐形状属性，不是全局最优**（第二十九轮判例：基准形状
+  不等于生产形状）：int32 累加器精确 ⇒ 任意 tile/splitK/swizzle 位级全等（探针 16-40 候选
+  ×4 形状零位差），选择是纯性能竞赛。实例：identity swizzle 128x256 在 M=4096 的
+  gate_up/qkv/to_out 胜出（173-178 TOPS），同一个 swizzle 在 mlp_out（K=12288）比
+  stream-K 慢 2.5 倍；M=8250 的胜者（T0 stream-K）在 M=4096 反而慢 7-11%。因此
+  cutlass_gemm.cu 分两层：**首调 autotune race 只跑 vLLM 表 base fleet（T0..T2）**——
+  新 tile 进 race 会按首调噪声静默重排所有未测形状的选择；**probe 背书的生产形状用
+  `draw_scaled_mm_shape_override` pin**（证据与完整候选表见 docs/bench.md 第二十九轮节，
+  探针 tools/bench/probe_scaled.cpp 可复测任意形状）。cuBLASLt 路线（config -1）在大 N
+  形状判死：GEMM 本体再快也要背 int32 落盘回读的 rescale（402MiB 级），fused epilogue
+  是 load-bearing。
 
 ### WT 预转置（与 Python 的唯一有意偏离）
 
@@ -308,11 +319,12 @@ GEMM 序列不变故位级安全），峰值 <3GB；DiT 相 int8 6.9GB 常驻；
   （quant_ops.py: cu126 < cu130），triton 需 `--enable-triton-backend` opt-in。这只是 ComfyUI
   的运行时策略：native `_C.so` 本体在 cu126 加载成功（`_EXT_AVAILABLE=True`），不 import comfy
   的进程（如 bench）不受限。
-- **CUDA Graph（第二十八轮落地，默认开启，`DRAW_CUDA_GRAPH=0` 关闭）**：split 路径的
+- **CUDA Graph（第二十八轮落地，默认关闭，`--cuda-graph`（gen/serve）或 `DRAW_CUDA_GRAPH=1` 开启）**：split 路径的
   target forward 按 CFG branch 捕获重放（`PrefixKV::graph`）。早期评估"kernel 启动开销
   ~0.3% 不值得"已被实证坐实——单 forward kernel 间隙仅 0.9 ms，重放样本级收益在噪声带
   内（详见 docs/bench.md 第二十八轮节）；保留是因为不慢、锚全绿、测试顺带覆盖捕获路径，
   而**不是**把它当 5% 差距的药（差距真身是 gate_up N=24576 GEMM，见「性能可行动项」）。
+  默认关的原因：零收益不值得背 1.2-1.4 GB 图池（用户裁决 12-27）。
   捕获约束/陷阱（缺一即翻车）：
   - **捕获必须在非默认流**：ATen `capture_begin` 拒绝默认流（抛错），用
     `getStreamFromPool` + `CUDAStreamGuard`，replay 回默认流是明确支持的。
@@ -359,13 +371,13 @@ AGPL-3.0。参考代码 ComfyUI（GPL-3.0）与 Draw Things（GPL-3.0）可合�
   body 10 行，不 amend，仅记录勿重犯）。
 - docs/vram-v2.md — 显存 v2 研究（Draw Things 层粒度卸载策略读源笔记），未实现。
 - README.md — 安装、权重、用法、HTTP API。
-- 性能可行动项（第二十八轮更新：5% 机器级差距已归因到单个 GEMM shape，见 docs/bench.md
-  第二十八轮节）：
-  1. **gate_up int8 GEMM (M=4096, K=4096, N=24576)**：ours 5.10 ms vs comfy native
-     4.61 ms（161 vs 179 TOPS），×32 块 = +15.7 ms/forward，是 txt2img 1.51 vs 1.44 的
-     大头。comfy 用非 stream-K (32,96) tile；ours 三 config 全 stream-K 系 5.10-5.22 ms。
-     第二十七轮"ours N=24576 快 9-10%"只在 M=8250 成立，M=4096 反超——probe_scaled.cpp
-     可直测全 config；补 tile 需动 cutlass_gemm.cu（工程量另立一轮）。
+- 性能可行动项（第二十九轮更新）：
+  1. ~~gate_up int8 GEMM (M=4096, K=4096, N=24576)~~ **第二十九轮已收**：identity swizzle
+     128x256x64 st4 pin 后 5.10→4.75 ms（174 TOPS），同法收掉 qkv (4096,4096,12288)
+      2.46→2.31 ms 与 to_out (4096,4096,4096) 0.85→0.82 ms；整机 txt2img 1.51→1.44、
+      img2img 2.06→1.99（两轮一致，graph 默认关，锚逐字节；见 docs/bench.md 第二十九轮节）。**剩余**：comfy 该 shape 的
+     4.61 ms（179 TOPS）仍快 3%——其 tile 不在 CUTLASS sm89 IMMA 常规几何（128/256 系）
+     也不在 cuBLASLt 表内，追平需试 128x192 等 6-warp 几何（另立一轮）。
   2. int8 GEMM 的 N=4096 族（to_q/k/v 拆分侧）：第二十七轮后 ours 全链 2298µs vs native
      2172µs（高 6%）。rotate→quant 核已两轮打磨：0b40934 融合 + 第二十七轮 L2 行预取
      （0-4 行前导、r+2/r+3 滚动）+ 32 行/块（653→517µs@M=8250）。**≤2100 实测不可达**：

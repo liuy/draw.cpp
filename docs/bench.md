@@ -97,7 +97,7 @@ B-寄存器设计的 1 CTA/SM（117 寄存器）下的每行延迟链，2 行交
   层锁步：每层权重物化一次（7 个 int8 张量共 ~193MB/层），上传走侧流超前一层，
   事件双缓冲与主流汇合；分 prompt 的 GEMM 序列逐位不变。
 - DiT 预算参考（第二十八轮实测，graph on/off 各两轮，全部 PNG 逐字节锚不红）：
-  txt2img **1.51 / 1.51**（graph）vs **1.52 / 1.50**（`DRAW_CUDA_GRAPH=0`）；
+  txt2img **1.51 / 1.51**（graph）vs **1.52 / 1.50**（eager，现默认）；
   img2img **2.04 / 2.06**（graph）vs **2.04**（eager）——两模式差在 ±1% 噪声带内。
   sample_ms 含 DiT 权重 build ~1.8-1.9 s/样本（txt2img 37.8 s 中 forward 占 ~36.0 s）。
 
@@ -137,6 +137,66 @@ AGENTS.md）。结论：
    5.10-5.22 ms 无一接近。第二十七轮「N=24576 ours 快 9-10%」的结论只在 M=8250 成立，
    **M=4096（txt2img target）反超**——小 M 下 tile 选择是另一盘棋。probe_scaled.cpp
    可直测全 config 地板。
+
+## gate_up tile 修正 + per-shape algo 选择（第二十九轮，2026-12-27）
+
+**方法**：`tools/bench/probe_scaled.cpp`（第二十八轮单形状探针扩展）对给定形状做三件事——
+跑我们全部后端（config -1 cuBLASLt+rescale、CUTLASS 全 fleet）、枚举 cuBLASLt 候选
+（`cublasLtMatmulAlgoGetHeuristic` 64 槽 + `GetIds`×tiles×stages 全扫，splitk=1）、逐候选
+与现结果做**位级比对**（int32 累加器 + bf16 输出）。冷/热钟各一轮。全部候选
+（4 形状 × 2 轮 × 16-40 个）**bits 全等**——int8 GEMM 的 int32 累加器精确，任意
+tile/splitK/swizzle 选择都位级安全，epilogue（acc·(xs·ws) 先乘 scale 对）相同；位级闸门
+对 algo 选择不设约束，纯性能竞赛。
+
+**候选表（gate_up M=4096，热钟；冷/热全表用探针命令复现：
+`probe_scaled 4096 4096 24576 4096 4096 12288 4096 12288 4096 4096 4096 4148 4096 24576
+8250 4096 24576`，构建命令见探针头注释）**：
+
+| 候选 | tile / swizzle | ms/次 | TOPS |
+|---|---|---|---|
+| T4（选中） | 128x256x64 st4, identity | **4.752** | 173.5 |
+| T3 | 128x256x64 st3, identity | 4.810 | 171.5 |
+| T5 | 128x128x64 st4, identity | 4.841 | 170.3 |
+| T1（原 race 选中） | 256x128x64 st3, stream-K | 5.007 | 164.7 |
+| T0 | 128x128x64 st5, stream-K | 5.107 | 161.5 |
+| cuBLASLt 最优（algo 21, 256x128 st 64x3，纯 GEMM） | — | 5.099 | 161.7 |
+| cuBLASLt sweep 最优（algo 21, 128x256 st 64x3，纯 GEMM） | — | 4.952 | 166.5 |
+| config -1（cuBLASLt+rescale，管线实付） | — | 7.188 | 114.7 |
+| comfy native（第二十八轮 nsys） | 非 stream-K | 4.61 | 179 |
+
+- cuBLASLt 路线判死：GEMM 本体最快 4.95ms 仍不及我们的 fused T4，而管线实付还要加
+  402MiB int32 回读的 rescale（+2.4ms）——**fused epilogue 在大 N 形状是 load-bearing**。
+  cuBLASLt 穷举的最终价值 = tile oracle：硬件最爱的 128x256/256x128 正是 T3/T4 的几何。
+- comfy 仍快 3%（4.61 vs 4.75，179 vs 173.5 TOPS）：其 tile 不在我们的 CUTLASS 候选集
+  （sm89 IMMA 64/128 系）也不在 cuBLASLt 表内，追平需要另立轮次试 128x192 等 6-warp 几何。
+
+**按形状接线**（cutlass_gemm.cu `draw_scaled_mm_shape_override`，M=8250 与全部未测形状
+零改动——autotune race 限定在 base fleet T0..T2，新 tile 仅 pin 可达）：
+
+| 形状 | pin | tile | before（race 选中） | after | Δ/forward |
+|---|---|---|---|---|---|
+| (4096, 4096, 24576) gate_up | T4 | 128x256 st4 id | 5.007 ms | 4.752 ms | −8.2 ms |
+| (4148, 4096, 24576) gate_up | T4 | 同上 | 5.310 ms | 4.918 ms | — |
+| (4096, 4096, 12288) qkv 打包 | T3 | 128x256 st3 id | 2.456 ms | 2.313 ms（178 TOPS） | −4.6 ms |
+| (4096, 4096, 4096) to_out | T5 | 128x128 st4 id | 0.847 ms | 0.819 ms | −0.9 ms |
+| (4096, 12288, 4096) mlp_out | 无 pin | T0 stream-K 已最优（2.387 ms） | — | 不变 | — |
+| (8250, 4096, 24576) gate_up | 无 pin | T0 stream-K 已最优（10.687 ms；identity 12.7-28 ms 全面劣） | — | 不变 | — |
+
+**第二十八轮"未归因 ~7ms/forward"闭环**：qkv +1.4、to_out +1.5（本轮 T3/T5 pin 收掉
+合计 −5.5）、mlp_out +0.9（本轮证实 T0 已是全 fleet 最优，剩余为 comfy tile 差异）、
+SDPA +2.6 与 elementwise+cat +4.0（非 GEMM，未动）、量化核 −6.3（ours 领先）。
+
+**判例（基准形状 ≠ 生产形状）**：第二十七轮"N=24576 ours 快 9-10%"在 M=8250 成立、
+M=4096 反向 11%；本轮补充——identity swizzle 在 M=4096 大 N 全面胜出，在
+mlp_out（K=12288）同 tile 上比 stream-K 慢 2.5 倍。tile/swizzle 选择是逐形状属性，
+首调 race 没有生产形状概念：race 只测首调墙钟，且新 tile 进 race 会静默重排所有
+未测形状的选择（img2img 的 M=8250 在内）。故 fleet 分层：race 只跑 vLLM 表 T0..T2，
+probe 背书的形状用 pin。
+
+e2e（PNG 双锚逐字节 cb513759/4d6b3504）+ 干净 GPU 整机两轮（graph 默认关，2026-12-27
+收口实测）：txt2img **1.44 / 1.44 s/it**（追平 comfy 全 native 1.44）、img2img
+**1.99 / 1.99 s/it**（反超 comfy 2.12/2.04）；TE 相 2.25/2.27 s（t2i）与 6.81/6.85 s
+（ref）。第二十八轮基线 1.51 与 2.04-2.06。
 
 ## ComfyUI 全景对照（第二十一轮，2026-12-27 全 native 实验）
 
