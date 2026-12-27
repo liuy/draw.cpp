@@ -43,7 +43,7 @@ at::Tensor rms(const at::Tensor &x, const at::Tensor &w, double eps) {
 std::tuple<at::Tensor, at::Tensor, at::Tensor> te_freqs_cis(int64_t seq_len, at::Device device,
                                                             const TEConfig &cfg) {
   return te_freqs_cis(
-      at::arange(seq_len, at::TensorOptions().device(device)).to(at::kFloat), cfg);
+      at::arange(seq_len, at::TensorOptions().device(device)).to(at::kFloat).unsqueeze(0), cfg);
 }
 
 std::tuple<at::Tensor, at::Tensor, at::Tensor> te_freqs_cis(const at::Tensor &position_ids,

@@ -41,6 +41,14 @@ cmake --build build -j$(nproc)
 | doctest | 2.4.11 | doctest/doctest (MIT) | 44faa038e9c3f972 |
 | stb_image_write | master | nothings/stb (MIT/PD) | 5d89edc8bffd848f |
 | stb_image | v2.28 | nothings/stb (MIT/PD) | 38e08c1c5ab8869a |
+| comfy-kitchen SAGE attention | v0.2.45 | Comfy-Org/comfy-kitchen (Apache-2.0) | tag v0.2.45（tag 校验，勿混 main）|
+
+comfy-kitchen vendor 说明：只拷了 SAGE attention 的 `.cu/.cuh`（`sage_attention/` 全量 +
+`dtype_dispatch.cuh`/`float_utils.cuh`/`turing_mma.cuh`/`utils.cuh`/`cublaslt_runtime.h` +
+`ops/cublas_gemm_int8.cu`），未拷 pybind 绑定层；`kitchen_attn.cpp` 按
+`dlpack_bindings.cpp` 的 launch_sage_sdpa 复刻参数打包。**编译器是 ~/apps/cuda-12.8 的
+nvcc（out-of-band 自定义命令），不是项目的 12.6**——上游 flag（--use_fast_math 等）一个
+都不能改，改了就不是同一颗 kernel。
 
 ## 数值对齐铁律
 
@@ -141,6 +149,53 @@ dtype 提升、查表计算设备、标量语义、张量布局。位级锚定�
 - **conditioning 重建必须带 `image_slots`**（TE 的 encode_token_weights 写进 extra dict，
   qwen_image21.py:76）：丢了它 build_sequence 的分段布局静默改变——前几行逐位相同、其余全错，
   伪装成"逐行数值噪声"。
+
+### FLUX.3 Klein（flux3_dit.cpp / kitchen_attn.cpp，Round A 2026-12-28）
+
+- **注意力分派是逐块的，不是逐模型的**：checkpoint 每块带 `comfy_attention.config`
+  U8 blob。klein 里 `content_mode_blocks.image.*` 与 `single_blocks.*` 带
+  `{"attention":"comfy_kitchen_int8"}` → comfy 走 **SAGE INT8 attention**（quant_ops 的
+  cu126 禁用只管 rms_rope/adaln 后端，attention 注册表不受影响）；`txt_mode_blocks.*` 与
+  `content_mode_blocks.image_cond.*` **没有** blob → 全局 optimized_attention =
+  attention_pytorch。C++ 必须同样逐块分派：int8 量化的注意力与任何 fp32 SDPA 位级不同
+  （PHASE0「实跑 pytorch SDPA」的结论只对 rms_rope 成立）。
+- SAGE INT8 attention 以 v0.2.45 源码整体 vendor（`third_party/comfy-kitchen`，Apache-2.0，
+  `launch_sage_attn_kernel`/`launch_quant_qk_per_thread_int8`/`launch_quant_v_int8_kernel`
+  extern "C" 直接调用，`kitchen_attn.cpp` 复刻 dlpack_bindings.cpp 的 stride 打包与
+  sage_attention.py 的 workspace 布局）。**必须用上游 nvcc flags（含 --use_fast_math）**，
+  且 `float_utils.cuh` 的向量化加载被 `#if CUDA_VERSION >= 12080` 门控——需要
+  **CUDA 12.8+ toolkit**（`/usr/local/cuda-12.8`，系统默认 cuda 仍是 12.6；该 toolkit 仅
+  编译用，SASS 在旧驱动上可运行）。CMake 里独立 `kitchen_sage` 库，flags 不许漏进
+  kernels.cu。
+- int8 attention 的调用布局：comfy 传入的是 rms_rope 后 (B,N,H,Dh) 密集张量 flatten(2) →
+  view → transpose(1,2) 的**跨步视图**（V 的 token 步长 9216，不是 contiguous）——quant
+  kernel 校验 stride %4/%16 对齐，复刻时保持同布局。
+- flow_map（klein 蒸馏步）：每步 `vec += ref_time_in(te(target_sigma))`，target =
+  sample_sigmas[argmin|sigma-t| + 1]（**含尾部 0**）。早期三流块因此每步重跑
+  （model_base.py:1153 对 flow_map 不缓存）。
+- 早期块调制 vec = time_in(te(zeros bf16)) + vec_target；主 vec 用 `cat([t,0]).to(bf16)`
+  后进 timestep_embedding（bf16 进 bf16 出）。Modulation lin 的 chunk 顺序是
+  shift|scale|gate；LastLayer 的 adaLN chunk 顺序是 shift|scale（先 shift）。
+- TE（Qwen3-VL-4B 纯文本）：模板 `<|im_start|>user\n{}<|im_end|>\n<|im_start|>assistant\n`，
+  151643 补到 80 倍数；position_ids = cumsum-1 且 pad 落在 1（transformers 4.57）；
+  tap [4,8,12,16,20,24,28,32] 取**层输入**（= prelayers 已有语义），context =
+  movedim(1,2).flatten(2) → (1,S,20480)，无 system 切片。encode_pair 的 o_proj 缓冲
+  形状曾是 (hidden,hidden)——8B 的 hidden==4096 掩盖了它，4B 会当场爆。
+- 对拍工具：`tools/align/dump_flux3.py`（flux3 侧 fixtures：tokens/TE context/逐步 DiT
+  x,t,out/终态 latent，在 ComfyUI-ref 里 in-process 跑 comfy.sample.sample，脚本内即验
+  锚点位级一致；DiT 逐阶段 bisect 靠两边探针——comfy-ref 的 `DRAW_FLUX3_DEBUG=<dir>`
+  环境变量钩子已写进 `~/repos/ComfyUI-ref/comfy/ldm/flux3/model.py`（env-gated，首次
+  forward 落盘），C++ 侧对应 `DRAW_FLUX3_BISECT=<dir>`（flux3_dit.cpp dbg()，同样首次
+  forward 落盘，probe 文件名逐一对齐）。两探针常驻，属对拍设施不是调试残留。
+
+- 采样：ModelSamplingFlux 节点 max=base=ln16 → shift 恰等于 base；euler/simple 16 步
+  cfg=1.0 复用既有 sample()/simple_sigmas()。锚点 seed=7：
+  tests/fixtures/flux3/（tools/align/dump_flux3.py 生成，latent 与 anchors/klein_ref_s7
+  位级同）。
+- Round A 闸门（tests/test_flux3_dit.cpp）：单步 forward（fixture 第 0/15 步）与 16 步
+  euler 终态 latent 全部与 comfy dump 位级一致（dump 脚本内已验 = PHASE0 锚）。测试的
+  denoise 闭包必须自己折算 CONST calculate_denoised（`x - out.float()*sigma`），直接把
+  模型输出喂给 sample() 会让循环从第 1 步起跑飞——sampler 契约是"denoised 预测"。
 
 ### VAE 编码
 
