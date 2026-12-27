@@ -123,9 +123,8 @@ TEST_CASE("the image conditioning matches ComfyUI's TE") {
                                at::TensorOptions().dtype(at::kLong))
                         .unsqueeze(0);
   auto in = image_input(image_span(pos_ids).first, grid, fx);
-  auto pos = te.encode(pos_ids, {}, &in);
   auto neg_in = image_input(image_span(neg_ids).first, grid, fx);
-  auto neg = te.encode(neg_ids, {}, &neg_in);
+  auto [pos, neg] = te.encode_pair(pos_ids, neg_ids, {}, {}, &in, &neg_in);
 
   const int64_t merged = meta["merged_tokens"].get<int64_t>();
   auto [ctx_pos, slots_pos] = draw::te_slice_context_with_images(

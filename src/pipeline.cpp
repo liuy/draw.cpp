@@ -278,10 +278,9 @@ GenResult Pipeline::generate(const SampleParams &params) {
       in.merged = vout.merged;
       in.deepstack = vout.deepstack;
       const int64_t merged = vout.merged.size(0);
-      TEContext p = te_slice_context_with_images(te_->encode(pos_ids, {}, &in).hidden, pos_ids,
-                                                 {{in.start, merged}});
-      TEContext n = te_slice_context_with_images(te_->encode(neg_ids, {}, &in).hidden, neg_ids,
-                                                 {{span(neg_ids), merged}});
+      auto [pos_out, neg_out] = te_->encode_pair(pos_ids, neg_ids, {}, {}, &in, &in);
+      TEContext p = te_slice_context_with_images(pos_out.hidden, pos_ids, {{in.start, merged}});
+      TEContext n = te_slice_context_with_images(neg_out.hidden, neg_ids, {{span(neg_ids), merged}});
       if (p.slots != n.slots) throw std::runtime_error("pos/neg image slots diverged");
       slots = p.slots;
       ctx_pos = p.context;
@@ -305,8 +304,9 @@ GenResult Pipeline::generate(const SampleParams &params) {
   } else {
     pos_ids = tokenize_prompt(tok_, params.prompt);
     neg_ids = tokenize_prompt(tok_, params.negative);
-    ctx_pos = te_slice_context(te_->encode(pos_ids).hidden, pos_ids);
-    ctx_neg = te_slice_context(te_->encode(neg_ids).hidden, neg_ids);
+    auto [pos_out, neg_out] = te_->encode_pair(pos_ids, neg_ids);
+    ctx_pos = te_slice_context(pos_out.hidden, pos_ids);
+    ctx_neg = te_slice_context(neg_out.hidden, neg_ids);
   }
   res.te_ms = ms_since(t0);
   // DiT + sampling phase. The DiT build (6.9 GB copy + WT transpose) is part of this

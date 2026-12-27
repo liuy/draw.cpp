@@ -46,6 +46,19 @@ struct TEContext {
   std::vector<int> slots;  // kept-token index each image splice goes back into
 };
 
+/** One prompt's run state through the decoder loop (te.cpp's internal helper,
+ *  header-visible for the private method signatures). */
+struct TEPromptRun {
+  at::Tensor x;                // (1, S, hidden) fp32
+  at::Tensor matrix;           // rope matrices (1, 1, S, 64, 2, 2) fp32
+  at::Tensor attn_mask;        // (S, S) fp32, bias above the diagonal
+  int64_t total = 0;
+  const std::vector<int> *prelayer_blocks = nullptr;
+  const TEImageInput *image = nullptr;
+  at::Tensor vision_rows;      // deepstack target rows, defined iff image has deepstack
+  std::vector<at::Tensor> pres;
+};
+
 /** rope tables for a (1, S) position run (llama.py:543-556 normal branch):
  *  (cos (1,1,S,128), sin (1,1,S,64), -sin[..., 64:]). */
 std::tuple<at::Tensor, at::Tensor, at::Tensor> te_freqs_cis(int64_t seq_len, at::Device device,
@@ -87,9 +100,23 @@ class Qwen3VL8B {
                   const std::vector<int> &prelayer_blocks = {},
                   const TEImageInput *image = nullptr) const;
 
+  /** Both prompts through one pass: each layer's weights upload + dequant once
+   *  (shared by the two hidden streams) instead of once per prompt, with the
+   *  int8 upload one layer ahead on a side stream. Per-prompt numerics are the
+   *  same op sequence as encode(), so the outputs are bitwise identical. */
+  std::pair<TEOutput, TEOutput> encode_pair(
+      const std::vector<int32_t> &pos_tokens, const std::vector<int32_t> &neg_tokens,
+      const std::vector<int> &pos_prelayers = {}, const std::vector<int> &neg_prelayers = {},
+      const TEImageInput *pos_image = nullptr, const TEImageInput *neg_image = nullptr) const;
+
  private:
   /** One quantized [N,K] weight, dequantized to fp32 on the GPU. */
   at::Tensor layer_weight(const std::string &name) const;
+  TEPromptRun prepare_prompt(const std::vector<int32_t> &tokens,
+                             const std::vector<int> &prelayer_blocks,
+                             const TEImageInput *image) const;
+  void run_layer(TEPromptRun &run, const at::Tensor (&w)[7], int i) const;
+  TEOutput finish_prompt(TEPromptRun &run) const;
 
   TEConfig cfg_;
   at::Device device_;

@@ -149,8 +149,7 @@ void cmd_dump_te(GenArgs a, const nlohmann::json &prompts, const std::string &mo
   draw::Qwen2Tokenizer tok(tokenizer_dir(m));
   const auto pos_ids = draw::tokenize_prompt(tok, prompts["prompt"]);
   const auto neg_ids = draw::tokenize_prompt(tok, prompts["negative"]);
-  auto pos = te.encode(pos_ids, {0, 18, 35});
-  auto neg = te.encode(neg_ids);
+  auto [pos, neg] = te.encode_pair(pos_ids, neg_ids, {0, 18, 35}, {});
   draw::save_safetensors(a.out_dir + "/te.safetensors",
                          {{"context_pos", draw::te_slice_context(pos.hidden, pos_ids).cpu()},
                           {"context_neg", draw::te_slice_context(neg.hidden, neg_ids).cpu()},

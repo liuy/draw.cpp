@@ -2,9 +2,14 @@
 // body point at that file unless noted otherwise.
 #include "te.h"
 
+#include <ATen/cuda/CUDAContext.h>
+#include <cuda_runtime.h>
+
 #include <algorithm>
 #include <limits>
 #include <stdexcept>
+#include <array>
+#include <utility>
 
 #include "ops.h"
 #include "quant.h"
@@ -165,9 +170,124 @@ at::Tensor Qwen3VL8B::layer_weight(const std::string &name) const {
   return dequant_convrot_weight(w8, s, cfg_.group, at::kFloat);
 }
 
+namespace {
+
+// llama.py's layer weight order: q, k, v, o, then the MLP trio.
+constexpr const char *kLayerWeights[7] = {"self_attn.q_proj", "self_attn.k_proj",
+                                          "self_attn.v_proj", "self_attn.o_proj",
+                                          "mlp.gate_proj", "mlp.up_proj", "mlp.down_proj"};
+
+}  // namespace
+
 TEOutput Qwen3VL8B::encode(const std::vector<int32_t> &tokens,
                            const std::vector<int> &prelayer_blocks,
                            const TEImageInput *image) const {
+  TEPromptRun run = prepare_prompt(tokens, prelayer_blocks, image);
+  for (int i = 0; i < cfg_.layers; i++) {
+    const std::string p = "model.layers." + std::to_string(i) + ".";
+    at::Tensor w[7];
+    for (int j = 0; j < 7; j++) w[j] = layer_weight(p + kLayerWeights[j]);
+    run_layer(run, w, i);
+  }
+  return finish_prompt(run);
+}
+
+std::pair<TEOutput, TEOutput> Qwen3VL8B::encode_pair(
+    const std::vector<int32_t> &pos_tokens, const std::vector<int32_t> &neg_tokens,
+    const std::vector<int> &pos_prelayers, const std::vector<int> &neg_prelayers,
+    const TEImageInput *pos_image, const TEImageInput *neg_image) const {
+  TEPromptRun pos = prepare_prompt(pos_tokens, pos_prelayers, pos_image);
+  TEPromptRun neg = prepare_prompt(neg_tokens, neg_prelayers, neg_image);
+
+  // Both prompts share every layer weight, so the int8 upload (PCIe, the long
+  // pole: ~34 ms per layer at the ~5.7 GB/s this link sustains) happens once
+  // per layer and rides a side stream one layer ahead: layer N's dequant and
+  // GEMMs proceed while layer N+1's bytes are in flight. Two buffers rotate;
+  // s2 never rewrites a buffer until s1's dequant of it has completed (the
+  // consumed events), and s1 never reads one before its uploaded event fires.
+  const cudaStream_t s1 = at::cuda::getCurrentCUDAStream();
+  static const cudaStream_t s2 = [] {
+    cudaStream_t s = nullptr;
+    if (cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking) != cudaSuccess) {
+      throw std::runtime_error("cudaStreamCreate for the TE weight prefetch failed");
+    }
+    return s;
+  }();
+  cudaEvent_t uploaded[2], consumed[2];
+  for (auto &ev : uploaded) cudaEventCreate(&ev);
+  for (auto &ev : consumed) cudaEventCreate(&ev);
+
+  // The buffer shapes follow the layer weight geometry (hidden = 4096,
+  // heads*head_dim, kv_heads*head_dim, intermediate = 12288).
+  const std::array<std::pair<int64_t, int64_t>, 7> kWeightShapes = {
+      std::make_pair(static_cast<int64_t>(cfg_.heads * cfg_.head_dim), cfg_.hidden),
+      std::make_pair(static_cast<int64_t>(cfg_.kv_heads * cfg_.head_dim), cfg_.hidden),
+      std::make_pair(static_cast<int64_t>(cfg_.kv_heads * cfg_.head_dim), cfg_.hidden),
+      std::make_pair(cfg_.hidden, cfg_.hidden),
+      std::make_pair(cfg_.intermediate, cfg_.hidden),
+      std::make_pair(cfg_.intermediate, cfg_.hidden),
+      std::make_pair(cfg_.hidden, cfg_.intermediate)};
+  // Allocated once, outside the layer loop: a per-layer at::empty would free
+  // and immediately re-serve the same blocks through the caching allocator,
+  // and the interleaving with the side stream's raw memcpy writes - which the
+  // allocator knows nothing about - is exactly the kind of aliasing that
+  // corrupts in-flight bytes (observed as NaN rows two prompts wide).
+  at::Tensor w8[2][7], scale[2][7];
+  for (int b = 0; b < 2; b++) {
+    for (int j = 0; j < 7; j++) {
+      w8[b][j] = at::empty({kWeightShapes[j].first, kWeightShapes[j].second},
+                           at::TensorOptions().dtype(at::kChar).device(device_));
+      scale[b][j] = at::empty({kWeightShapes[j].first, 1},
+                              at::TensorOptions().dtype(at::kFloat).device(device_));
+    }
+  }
+  const auto start_upload = [&](int layer, int buf) {
+    cudaStreamWaitEvent(s2, consumed[buf]);
+    const std::string p = "model.layers." + std::to_string(layer) + ".";
+    for (int j = 0; j < 7; j++) {
+      at::Tensor w_cpu = weights_.load(p + kLayerWeights[j] + ".weight");
+      at::Tensor s_cpu = weights_.load(p + kLayerWeights[j] + ".weight_scale");
+      if (cudaMemcpyAsync(w8[buf][j].data_ptr(), w_cpu.const_data_ptr(),
+                          w_cpu.numel() * w_cpu.element_size(), cudaMemcpyHostToDevice,
+                          s2) != cudaSuccess ||
+          cudaMemcpyAsync(scale[buf][j].data_ptr(), s_cpu.const_data_ptr(),
+                          s_cpu.numel() * s_cpu.element_size(), cudaMemcpyHostToDevice,
+                          s2) != cudaSuccess) {
+        throw std::runtime_error("TE weight prefetch memcpy failed");
+      }
+    }
+    cudaEventRecord(uploaded[buf], s2);
+  };
+  // The buffers start fresh; recording the consumed events on s1 now lets the
+  // first two uploads pass their wait without special cases.
+  cudaEventRecord(consumed[0], s1);
+  cudaEventRecord(consumed[1], s1);
+  start_upload(0, 0);
+
+  for (int i = 0; i < cfg_.layers; i++) {
+    cudaStreamWaitEvent(s1, uploaded[i & 1]);
+    at::Tensor w[7];
+    for (int j = 0; j < 7; j++) {
+      w[j] = dequant_convrot_weight(w8[i & 1][j], scale[i & 1][j], cfg_.group, at::kFloat);
+    }
+    // The event covers the dequant kernels above (s1 records before the
+    // layer's GEMMs), which is what gates s2's rewrite of this buffer.
+    cudaEventRecord(consumed[i & 1], s1);
+    if (i + 1 < cfg_.layers) start_upload(i + 1, (i + 1) & 1);
+
+    run_layer(pos, w, i);
+    run_layer(neg, w, i);
+  }
+  // Join the side stream before the buffers go out of scope.
+  cudaStreamWaitEvent(s1, uploaded[(cfg_.layers - 1) & 1]);
+  for (auto ev : uploaded) cudaEventDestroy(ev);
+  for (auto ev : consumed) cudaEventDestroy(ev);
+  return {finish_prompt(pos), finish_prompt(neg)};
+}
+
+TEPromptRun Qwen3VL8B::prepare_prompt(const std::vector<int32_t> &tokens,
+                                    const std::vector<int> &prelayer_blocks,
+                                    const TEImageInput *image) const {
   const int64_t S = static_cast<int64_t>(tokens.size());
   if (S == 0) throw std::runtime_error("TE encode: empty token sequence");
   at::Tensor ids =
@@ -201,56 +321,59 @@ TEOutput Qwen3VL8B::encode(const std::vector<int32_t> &tokens,
                                .first,
                            cfg_)
             : te_freqs_cis(total, device_, cfg_);
-  const at::Tensor matrix = te_rope_matrix(cos, sin, neg_sin);
+  TEPromptRun run;
+  run.x = x;
+  run.matrix = te_rope_matrix(cos, sin, neg_sin);
   // llama.py:937: the causal mask is a float bias at finfo.min / 4 above the diagonal.
   const float bias = std::numeric_limits<float>::lowest() / 4.0f;
-  const at::Tensor attn_mask =
+  run.attn_mask =
       at::full({total, total}, bias, at::TensorOptions().dtype(at::kFloat).device(device_)).triu(1);
+  run.total = total;
+  run.prelayer_blocks = &prelayer_blocks;
+  run.image = image;
   // The deepstack features land on the vision rows after the first decoder layers
   // (llama.py:1006-1008); index_add_ is the masked add x[visual_pos_masks] += d.
-  at::Tensor vision_rows;
   if (image && !image->deepstack.empty()) {
-    vision_rows = at::nonzero(mask).flatten();
+    run.vision_rows = at::nonzero(mask).flatten();
   }
+  return run;
+}
 
-  TEOutput out;
-  std::vector<at::Tensor> pres;
-  auto want = [&](int i) {
-    return std::find(prelayer_blocks.begin(), prelayer_blocks.end(), i) != prelayer_blocks.end();
+void Qwen3VL8B::run_layer(TEPromptRun &run, const at::Tensor (&w)[7], int i) const {
+  const auto want = [blocks = run.prelayer_blocks](int i) {
+    return std::find(blocks->begin(), blocks->end(), i) != blocks->end();
   };
+  if (want(i)) run.pres.push_back(run.x.clone());  // llama.py:972-974: the layer's INPUT
+  const Norms &n = norms_[i];
 
-  for (int i = 0; i < cfg_.layers; i++) {
-    if (want(i)) pres.push_back(x.clone());  // llama.py:972-974: the layer's INPUT
-    const std::string p = "model.layers." + std::to_string(i) + ".";
-    const Norms &n = norms_[i];
+  at::Tensor h = rms(run.x, n.ln1, cfg_.norm_eps);
+  at::Tensor q = at::linear(h, w[0]).view({1, run.total, cfg_.heads, cfg_.head_dim}).transpose(1, 2);
+  at::Tensor k =
+      at::linear(h, w[1]).view({1, run.total, cfg_.kv_heads, cfg_.head_dim}).transpose(1, 2);
+  at::Tensor v =
+      at::linear(h, w[2]).view({1, run.total, cfg_.kv_heads, cfg_.head_dim}).transpose(1, 2);
+  q = rms(q, n.qn, cfg_.norm_eps);
+  k = rms(k, n.kn, cfg_.norm_eps);
+  q = apply_rope_split_half1(q, run.matrix);
+  k = apply_rope_split_half1(k, run.matrix);
+  at::Tensor o = at::scaled_dot_product_attention(q, k, v, run.attn_mask, 0.0, false, std::nullopt, true);
+  o = o.transpose(1, 2).reshape({1, run.total, cfg_.heads * cfg_.head_dim});
+  run.x = run.x + at::linear(o, w[3]);
 
-    at::Tensor h = rms(x, n.ln1, cfg_.norm_eps);
-    at::Tensor q = layer_weight(p + "self_attn.q_proj");
-    at::Tensor k = layer_weight(p + "self_attn.k_proj");
-    at::Tensor v = layer_weight(p + "self_attn.v_proj");
-    q = at::linear(h, q).view({1, total, cfg_.heads, cfg_.head_dim}).transpose(1, 2);
-    k = at::linear(h, k).view({1, total, cfg_.kv_heads, cfg_.head_dim}).transpose(1, 2);
-    v = at::linear(h, v).view({1, total, cfg_.kv_heads, cfg_.head_dim}).transpose(1, 2);
-    q = rms(q, n.qn, cfg_.norm_eps);
-    k = rms(k, n.kn, cfg_.norm_eps);
-    q = apply_rope_split_half1(q, matrix);
-    k = apply_rope_split_half1(k, matrix);
-    at::Tensor o = at::scaled_dot_product_attention(q, k, v, attn_mask, 0.0, false, std::nullopt, true);
-    o = o.transpose(1, 2).reshape({1, total, cfg_.heads * cfg_.head_dim});
-    x = x + at::linear(o, layer_weight(p + "self_attn.o_proj"));
+  h = rms(run.x, n.ln2, cfg_.norm_eps);
+  at::Tensor gate = at::linear(h, w[4]);
+  at::Tensor up = at::linear(h, w[5]);
+  run.x = run.x + at::linear(at::silu(gate) * up, w[6]);
 
-    h = rms(x, n.ln2, cfg_.norm_eps);
-    at::Tensor gate = at::linear(h, layer_weight(p + "mlp.gate_proj"));
-    at::Tensor up = at::linear(h, layer_weight(p + "mlp.up_proj"));
-    x = x + at::linear(at::silu(gate) * up, layer_weight(p + "mlp.down_proj"));
-
-    if (image && i < static_cast<int>(image->deepstack.size())) {
-      x.index_add_(1, vision_rows, image->deepstack[i].to(device_).unsqueeze(0));
-    }
+  if (run.image && i < static_cast<int>(run.image->deepstack.size())) {
+    run.x.index_add_(1, run.vision_rows, run.image->deepstack[i].to(device_).unsqueeze(0));
   }
+}
 
-  out.hidden = x;
-  if (!pres.empty()) out.prelayers = at::stack(pres, 1);  // (1, n, S, hidden)
+TEOutput Qwen3VL8B::finish_prompt(TEPromptRun &run) const {
+  TEOutput out;
+  out.hidden = run.x;
+  if (!run.pres.empty()) out.prelayers = at::stack(run.pres, 1);  // (1, n, S, hidden)
   return out;
 }
 

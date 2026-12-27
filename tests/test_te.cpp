@@ -61,8 +61,9 @@ TEST_CASE("contexts and pre-layer tensors match ComfyUI's TE") {
   REQUIRE_EQ(pos_ids.size(), static_cast<size_t>(gt["positive"]["n"].get<int>()));
   REQUIRE_EQ(neg_ids.size(), static_cast<size_t>(gt["negative"]["n"].get<int>()));
 
-  draw::TEOutput pos = te.encode(pos_ids, {0, 18, 35});
-  draw::TEOutput neg = te.encode(neg_ids);
+  // encode_pair (the production path: one weight materialization for both
+  // prompts, side-stream upload) must stay bitwise against the same fixtures.
+  auto [pos, neg] = te.encode_pair(pos_ids, neg_ids, {0, 18, 35}, {});
   REQUIRE(sizes(pos.hidden) == std::vector<int64_t>({1, 66, 4096}));
 
   at::Tensor ctx_pos = draw::te_slice_context(pos.hidden, pos_ids);
