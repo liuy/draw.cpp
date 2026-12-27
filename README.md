@@ -79,10 +79,10 @@ ComfyUI 的内核质量足够好，但没有 Python 就跑不起来。draw.cpp �
 
 | 路径 | draw.cpp | ComfyUI（同机） | 说明 |
 |---|---|---|---|
-| txt2img | **1.96–1.97 s/it**（冷 1.96 / 温 1.97，49.1 s 采样，~55 s 总） | ~2.0 s/it | 与现役持平；QKV 打包 + CUTLASS 融合（打包前 1.99 s/it）。op 表推算 ≈1.68 s/it（bench.md 十八轮口径，未在整机兑现，见 docs/bench.md） |
-| img2img（grey1024 参考） | **4.44 s/it**（111 s 采样，~122 s 总） | 7.06 s/it（176.4s/25） | 参考图使序列翻 2.4 倍（vision + ref latent + target）；op 表推算 ≈3.9 s/it |
+| txt2img | **1.65–1.66 s/it**（冷 1.65 / 温 1.66，41.3 s 采样，~47 s 总） | ~2.0 s/it | 快于现役 patch 后 ComfyUI（1.78/1.70）；QKV 打包 + 三融合核（rms_rope/adaln/swiglu 位级融合，M=8250/4148 均低于 native） |
+| img2img（grey1024 参考） | **3.81–3.82 s/it**（95.3 s 采样，~107 s 总） | 7.06 s/it（176.4s/25） | 参考图使序列翻 2.4 倍（vision + ref latent + target）；与全 native ComfyUI（2.12/2.04）的差距来自上游 prefix-KV 拆分（未跟随，见 docs/backport-eval.md） |
 
-冷/温两轮 PNG md5 与锚一致（16e195ec，确定性）；CUDA Graph 评估后放弃（第八轮）：单次 DiT 前向 ~884 ms 纯大 GEMM，kernel 启动开销 ~0.3%，到不了 10% 收益门槛。
+冷/温两轮 PNG md5 与锚一致（16e195ec，确定性）；CUDA Graph 评估后放弃（第八轮）：单次 DiT 前向纯大 GEMM，kernel 启动开销 ~0.3%，到不了 10% 收益门槛。
 
 数值对拍（vs ComfyUI 同权重同输入）：现行闸门全部逐位/逐字节（AGENTS.md「数值对齐铁律」）——tokenizer 逐 id、sigmas/noise 逐位、TE / DiT 单步 / sampler forward / VAE encode+decode / PNG 逐字节；`tools/align/dump_*.py` + `make align` 可复现全部中间张量比较。
 

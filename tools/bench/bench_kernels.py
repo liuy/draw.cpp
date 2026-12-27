@@ -197,8 +197,8 @@ def main():
     # GEMMs: the (4096,4096) family runs 3x per block on comfy (to_q/k/v) and the packed
     # (4096,12288) 1x on ours — same FLOPs; gate_up (4096,24576) 1x per block. The
     # (12288,4096) down proj is not benched, so the %DiT lines understate the GEMM share.
-    # DiT total per sample: 44.3 s / 50 forwards ≈ 884 ms/forward (round-8 measurement).
-    BLOCKS, FORWARDS, SAMPLE_DIT_MS = 32, 50, 44_300.0
+    # DiT total per sample: 41.3 s / 50 forwards ≈ 826 ms/forward (round-22 txt2img).
+    BLOCKS, FORWARDS, SAMPLE_DIT_MS = 32, 50, 41_300.0
 
     def calls_per_sample(r):
         if r["op"] == "adaln":

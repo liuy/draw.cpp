@@ -68,6 +68,11 @@ dtype 提升、查表计算设备、标量语义、张量布局。位级锚定�
 - **native `_C.so` ≠ eager 位级（第十八轮探针实证）**：rms_rope 差 0.002%、adaln 差 34%、
   swiglu 量化链差 8.6% 且 scale 全行不同——comfy_kitchen 的 cuda 后端不是 eager 的逐位复刻，
   不能当 fixture，也不能证明"融合必位级安全"。位级唯一参照是 ATen 链本身。
+- **融合核 guard 必须覆盖 e2e 真实布局**：DiT 的 q/k 是 packed-qkv GEMM 输出的 chunk 视图
+  （token stride 12288，非 contiguous）；contiguous-only guard 会静默回落全 eager 链，数值
+  逐位不变（PNG 锚不红，只有 s/it 红——第二十二轮 1.96→1.65 s/it 回归根因，r17 基 1.76）。
+  bench_ops 的 `rms_rope_qkv` 行按该布局计时防复发；新融合核验收必须同时喂 contiguous 与
+  e2e 视图两种输入。
 - **cuBLAS bf16 GEMM 的归约序 = mma.sync m16n8k16 递增 k**（sm_89 实证，0/101M 差异）：自写
   kernel 用相同 HMMA 指令序列（k 升序、fp32 累加、无 split-K）即逐位复刻 ATen bmm——swiglu
   融合核走的就是这条路线。A 片寄存器序 {a0=(g,cc), a1=(g+8,cc), a2=(g,cc+8), a3=(g+8,cc+8)}；

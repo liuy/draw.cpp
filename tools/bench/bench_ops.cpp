@@ -70,6 +70,20 @@ void bench_m(int64_t m) {
   at::Tensor qs = at::randn({kHeadDim}, opts);
   bench_row("rms_rope", shape, [&] { draw::rms_rope(q, k, pe, qs, qs, eps); });
 
+  // The e2e layout: the packed-qkv GEMM's chunk(3) views are [1, m, 32, 128] with token
+  // stride 12288, not contiguous - the exact tensors DiT::attention feeds. The contiguous
+  // row above can pass while this one falls back to the ATen chain (the round-19 1.96
+  // s/it regression), so the fused dispatch is only real if this row stays at the fused
+  // kernel's time.
+  {
+    char shape_qkv[32];
+    std::snprintf(shape_qkv, sizeof(shape_qkv), "M=%lld qkv-view", (long long)m);
+    at::Tensor qkv = at::randn({1, m, 3 * kHeads * kHeadDim}, opts);
+    at::Tensor qv = qkv.chunk(3, -1)[0].reshape({1, m, kHeads, kHeadDim});
+    at::Tensor kv = qkv.chunk(3, -1)[1].reshape({1, m, kHeads, kHeadDim});
+    bench_row("rms_rope_qkv", shape_qkv, [&] { draw::rms_rope(qv, kv, pe, qs, qs, eps); });
+  }
+
   // adaln: draw::adaln = at::layer_norm + draw_affine_add.
   at::Tensor x = at::randn({1, m, kDim}, opts);
   at::Tensor scale = at::randn({1, 1, kDim}, opts);

@@ -16,7 +16,9 @@
 （dit_ref_step）：rms_rope q/k `(1,M,32,128)` bf16 + pe `(1,M,1,64,2,2)` fp32；adaln
 `(1,M,4096)` bf16；swiglu 链 `(M,24576)→(M,12288)`——swiglu 在 comfy 不是独立 op：折进
 int8_linear 的 ConvRot 量化链（`input_act="swiglu"`），比的是**激活+Hadamard 旋转+逐行量化**
-这一段（GEMM 两侧同为 cuBLAS 系，二轮已比过）；int8 GEMM 取 K=4096 三类投影 N=4096（to_q；
+这一段（GEMM 两侧同为 cuBLAS 系，二轮已比过）；ours 另加 `rms_rope_qkv` 行，喂
+DiT::attention 的真实布局（packed-qkv GEMM 输出的 chunk 视图，token stride 12288）——
+contiguous 输入的行测不出 dispatch 失配（第二十二轮根因），该行专防复发；int8 GEMM 取 K=4096 三类投影 N=4096（to_q；
 comfy 侧按 q/k/v 跑 3 次/块）/ N=12288（ours 打包 qkv，1 次/块，FLOPs 与 3×4096 等价）/
 N=24576（gate_up），down proj（12288→4096）未测。M=4148（txt2img）/8250（img2img），表中
 括号值为 M=4148。GEMM 各列：eager = comfy 现役链 rotate→quant→`_int_mm`→分块 rescale
@@ -31,31 +33,35 @@ adaln 全行 3250 + prefix 3200 次；分母 = e2e 锚点的 DiT 每样本预算
 ComfyUI 运行时禁用 cuda/triton 的现役状态对 eager(dispatch) 行生效（bench 进程不 import
 comfy 就不受限；可达性勘误见 AGENTS.md）。换卡/换 torch 版本需重跑 `make bench`。
 
-## 2026-12-27 基线（第十八轮，`make bench` 全量实测）
+## 2026-12-27 基线（第二十二轮，`make bench` 全量实测）
 
-环境：RTX 4060 Ti 16GB / driver 580.178.04 / libtorch 2.14.0+cu126（venv214 torch 同版同核）/ zlib 1.2.11（系统与 venv 同版）。测量方法见「方法论」。第十八轮落地 rms_rope / adaln / swiglu 三个位级融合核（native≠eager 实证与归约序契约见 AGENTS.md「ATen 语义」）。
+环境：RTX 4060 Ti 16GB / driver 580.178.04 / libtorch 2.14.0+cu126（venv214 torch 同版同核）/ zlib 1.2.11（系统与 venv 同版）。测量方法见「方法论」。第十八轮落地 rms_rope / adaln / swiglu 三个位级融合核（native≠eager 实证与归约序契约见 AGENTS.md「ATen 语义」）；第二十二轮修复 rms_rope 融合核在 packed-qkv 分块视图上的 guard 失配（e2e 从未走过融合路径，回落全 eager 链，1.96 s/it 的根因），`rms_rope_qkv` 行按 e2e 真实布局（token stride 12288 的 chunk 视图）计时以防复发。
 
 ### 小 op（融合核，µs 中位）
 
 | op | eager 现役(dispatch) | eager(direct) | triton | native | ours |
 |---|---|---|---|---|---|
-| rms_rope | 9925 (5065) | 9874 (4971) | 1482 (791) | 1165 (617) | **1119 (564)** |
-| adaln 全行 | 1652 (873) | 1601 (824) | 640 (366) | 602 (336) | **543 (281)** |
-| adaln prefix 行 | — (—) | 824 (115) | 366 (141) | 336 (109) | **283 (24)** |
-| swiglu 量化链 | 13937 (7035) | 同左 | 6734 (3403) | 1948 (1012) | 4404 (2406) |
+| rms_rope | 9925 (5044) | 9870 (4971) | 1484 (793) | 1166 (618) | **1123 (567)** |
+| rms_rope qkv 视图 | — (—) | — (—) | — (—) | — (—) | **1122 (569)** |
+| adaln 全行 | 1653 (875) | 1601 (824) | 638 (369) | 602 (337) | **547 (282)** |
+| adaln prefix 行 | — (—) | 825 (117) | 369 (144) | 338 (110) | **283 (24)** |
+| swiglu 量化链 | 13942 (7035) | 同左 | 6734 (3402) | 1950 (1014) | 4414 (2414) |
 
-括号值 M=4148。rms_rope 与 adaln（全行 + prefix）已**全部低于 native**；swiglu 位级融合核
-5098→4404µs（-14%）但未过 native 线（原因与剩余路线见 AGENTS.md 性能可行动项）。
+括号值 M=4148。rms_rope 与 adaln（全行 + prefix）**全部低于 native**，`rms_rope_qkv` 行
+= e2e 实际喂进来的分块视图布局（contiguous 行会掩盖 dispatch miss：第二十二轮前该项为
+5512/10913 µs 的全 eager 链）。swiglu 位级融合核 5098→4414µs（-14%）但未过 native 线
+（原因与剩余路线见 AGENTS.md 性能可行动项）。
 
-### 每样本占比（25 步样本折算，计数见「方法论」；分母 = 44.3 s DiT 预算）
+### 每样本占比（25 步样本折算，计数见「方法论」；分母 = 41.3 s txt2img DiT 预算）
 
-- ours 三 op 合计 = 11.5 s/样本（26% DiT）：rms_rope 4.04%、adaln 3.98% + prefix 2.04%、
-  swiglu 15.92%。vs native：三 op 合计 8.0 s（18%）——rms_rope / adaln / prefix 已赢，
-  swiglu 尚差 7.05 vs 3.12 s/样本。
-- vs 现役 eager（今天真实服务路径）：rms_rope 8.9×、adaln 3.0×、swiglu 3.2×；
-  eager 三 op 合计 ≈ 104% DiT，ours 26%。
-- 每样本节省（op 表推算）：img2img ≈5.5 s（103→97.8 s，4.13→≈3.9 s/it）、
-  txt2img ≈2.2 s（44.3→42.1 s，1.78→≈1.68 s/it）。e2e 锚逐字节不变，故节省纯来自 op 表。
+- ours 三 op 合计 = 11.5 s/样本（27.9% DiT）：rms_rope 4.35%、adaln 4.30% + prefix 2.20%、
+  swiglu 17.10%。vs native：三 op 合计 8.0 s（19.4%）——rms_rope / adaln / prefix 已赢，
+  swiglu 尚差 7.06 vs 3.12 s/样本。
+- vs 现役 eager（今天真实服务路径）：rms_rope 8.8×、adaln 3.0×、swiglu 3.2×；
+  eager 三 op 合计 ≈ 112% DiT，ours 28%。
+- 每样本节省（op 表推算，第二十二轮已在整机兑现）：txt2img 1.96→**1.65 s/it**（49.1→41.3 s
+  采样，826 ms/forward）；img2img 4.44→**3.82 s/it**（111→95.3 s）。e2e 锚逐字节不变，
+  故节省纯来自 op 表。
 
 ### int8 GEMM（K=4096 三类投影，µs 中位）
 
@@ -73,8 +79,8 @@ N=4096 慢 24%（小 GEMM 时非融合 rotate/quant 占比变大）。
 
 - txt2img：PNG 与 ComfyUI 逐字节相同（md5 16e195ec…原样），e2e 3/3 绿。
 - img2img：PNG 逐字节相同（md5 e6efcfa6…原样）。
-- DiT 预算参考：txt2img 每样本 ≈44.3 s / 50 forward ≈ 884 ms/forward（第八轮测量，本季
-  op 优化后推算 ≈42.1 s，见上）。
+- DiT 预算参考：txt2img 每样本 ≈41.3 s / 50 forward ≈ 826 ms/forward（第二十二轮实测，
+  32 blocks attn 397 + mlp 374 = 771 ms + 尾段/采样器开销）；img2img ≈95.3 s。
 
 ## ComfyUI 全景对照（第二十一轮，2026-12-27 全 native 实验）
 
@@ -90,7 +96,7 @@ native 抛错单次回退 eager 并计数）+ `tools/bench/bench_comfy_native.py
 | ComfyUI 官方 eager（无补丁，int8 链全 eager） | 6.3 | 7.05–7.17 |
 | ComfyUI patch 后（int8 native，rms_rope/adaln 仍 eager = 8188 生产现状） | 1.78 / 1.70 | 2.48 / 2.41 |
 | ComfyUI 全 native（62 func 全路由 `_C.so`） | 1.44 / 1.36 | 2.12 / 2.04 |
-| ours（draw.cpp，README 2026-12-27 口径） | 1.96–1.97 | 4.44 |
+| ours（draw.cpp，第二十二轮 rms_rope 修复后） | 1.65–1.66 | 3.81–3.82 |
 
 - 官方 eager 行：txt2img 6.3 与 img2img 7.05/7.17 出自 fixture 冻结 meta 与第十七轮测量
   （159.3 s/176.3 s 每样本）；"patch 后 ≈2.0" 是此前轮 txt2img 口径，本轮受控复测 1.78/1.70。
@@ -102,6 +108,9 @@ native 抛错单次回退 eager 并计数）+ `tools/bench/bench_comfy_native.py
 - 全 native 路由计数（25 步样本）：int8_linear 19968、adaln 7012、rms_rope 3328、TE 侧
   dequantize_int8_convrot_weight_dtype 504（load 期）；apply_rope_split_half 72/126 次 native
   拒收 fp32 回退 eager（与 constraint 判定一致，TE 两臂同路，不污染对照归因）。
-- 注意：comfy 全 native img2img（2.04 s/it）已低于 ours（4.44）——上游 prefix-KV 拆分
+- 注意：comfy 全 native img2img（2.04 s/it）仍低于 ours（3.82）——上游 prefix-KV 拆分
   （1d61dcc3，用户裁决维持 0.36.0 语义不跟随）在 int8/native 补齐后开始兑现速度差；
   是否跟进属用户裁决点（docs/backport-eval.md）。
+- ours 行说明：1.96–1.97 / 4.44 是第二十二轮修复前的数字（rms_rope 融合核 guard 在
+  packed-qkv 分块视图上失配、全 forward 回落 eager 链）；修复后 1.65–1.66 / 3.81–3.82，
+  锚点 PNG 双 md5 不变。

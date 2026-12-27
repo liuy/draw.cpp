@@ -157,37 +157,42 @@ __device__ __forceinline__ Bf16x4 norm_rope_row(const Bf16x4 &x, const __nv_bflo
   return out;
 }
 
+// The q/k rows may be strided views into the packed qkv GEMM output (DiT::attention's
+// chunk(3) layout: token stride 3*heads*128), so the input offset walks the token stride
+// while the outputs are written dense.
 __global__ void rms_rope_fused_kernel(const __nv_bfloat16 *__restrict__ q,
                                       const __nv_bfloat16 *__restrict__ k,
                                       const float *__restrict__ pe,
                                       const __nv_bfloat16 *__restrict__ qg,
                                       const __nv_bfloat16 *__restrict__ kg,
                                       __nv_bfloat16 *__restrict__ qo, __nv_bfloat16 *__restrict__ ko,
-                                      int rows, int heads, float eps) {
+                                      int rows, int heads, int64_t row_stride, float eps) {
   const int lane = threadIdx.x & 31;
   const int64_t w = static_cast<int64_t>(blockIdx.x) * (blockDim.x >> 5) + (threadIdx.x >> 5);
   if (w >= rows) return;
-  const int64_t off = w * 128;
+  const int64_t off = (w / heads) * row_stride + (w % heads) * 128;
+  const int64_t out_off = w * 128;
   const float *pf = pe + (w / heads) * 256;
   const Bf16x4 qx = *reinterpret_cast<const Bf16x4 *>(q + off + 4 * lane);
   const Bf16x4 kx = *reinterpret_cast<const Bf16x4 *>(k + off + 4 * lane);
-  *reinterpret_cast<Bf16x4 *>(qo + off + 4 * lane) = norm_rope_row(qx, qg, pf, eps);
-  *reinterpret_cast<Bf16x4 *>(ko + off + 4 * lane) = norm_rope_row(kx, kg, pf, eps);
+  *reinterpret_cast<Bf16x4 *>(qo + out_off + 4 * lane) = norm_rope_row(qx, qg, pf, eps);
+  *reinterpret_cast<Bf16x4 *>(ko + out_off + 4 * lane) = norm_rope_row(kx, kg, pf, eps);
 }
 
 }  // namespace
 
 extern "C" void draw_rms_rope_fused(const void *q_bf16, const void *k_bf16, const void *pe_f32,
                                     const void *q_gamma, const void *k_gamma, void *q_out,
-                                    void *k_out, int64_t rows, int64_t heads, float eps,
-                                    cudaStream_t stream) {
+                                    void *k_out, int64_t rows, int64_t heads,
+                                    int64_t row_stride, float eps, cudaStream_t stream) {
   constexpr int kWarpsPerBlock = 8;
   const int64_t blocks = (rows + kWarpsPerBlock - 1) / kWarpsPerBlock;
   rms_rope_fused_kernel<<<static_cast<unsigned int>(blocks), kWarpsPerBlock * 32, 0, stream>>>(
       static_cast<const __nv_bfloat16 *>(q_bf16), static_cast<const __nv_bfloat16 *>(k_bf16),
       static_cast<const float *>(pe_f32), static_cast<const __nv_bfloat16 *>(q_gamma),
       static_cast<const __nv_bfloat16 *>(k_gamma), static_cast<__nv_bfloat16 *>(q_out),
-      static_cast<__nv_bfloat16 *>(k_out), static_cast<int>(rows), static_cast<int>(heads), eps);
+      static_cast<__nv_bfloat16 *>(k_out), static_cast<int>(rows), static_cast<int>(heads),
+      row_stride, eps);
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 

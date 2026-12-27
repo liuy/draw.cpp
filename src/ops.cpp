@@ -96,23 +96,30 @@ std::pair<at::Tensor, at::Tensor> rms_rope(const at::Tensor &q, const at::Tensor
   // eager/rope.py:110-118. F.rms_norm runs on x in its own dtype (fp32 accumulation inside
   // the kernel, bf16 result), and only the rope step upcasts to the fp32 frequency table.
   // Casting x to fp32 first would round the normalized value differently before the rotation.
-  const bool fast = q.is_cuda() && q.is_contiguous() && k.is_contiguous() && pe.is_contiguous() &&
+  // The DiT feeds the packed-qkv chunk views (token stride 3*heads*128) here, so the fused
+  // path must take strided rows too - a contiguous-only guard silently falls back to the
+  // full ATen chain (rms_norm + apply_rope1), which is slower than the pre-fusion code.
+  const bool fast = q.is_cuda() && pe.is_contiguous() &&
                     q_scale.is_contiguous() && k_scale.is_contiguous() &&
                     q.scalar_type() == at::kBFloat16 && k.scalar_type() == at::kBFloat16 &&
                     q_scale.scalar_type() == at::kBFloat16 && k_scale.scalar_type() == at::kBFloat16 &&
                     pe.scalar_type() == at::kFloat && pe.dim() == 6 && pe.size(0) == 1 &&
-                    pe.size(2) == 1 && pe.size(4) == 2 && pe.size(5) == 2 && q.size(0) == 1 &&
-                    k.size(0) == 1 && q.sizes() == k.sizes() && q.size(3) == 128 &&
+                    pe.size(2) == 1 && pe.size(4) == 2 && pe.size(5) == 2 && q.dim() == 4 &&
+                    q.size(0) == 1 && k.size(0) == 1 && q.sizes() == k.sizes() &&
+                    q.strides() == k.strides() && q.size(3) == 128 && q.stride(3) == 1 &&
+                    q.stride(2) == 128 && q.stride(1) >= q.size(2) * 128 &&
+                    (q.stride(1) & 3) == 0 &&
                     pe.size(1) == q.size(1) && pe.size(3) == q.size(3) / 2;
   if (fast) {
     // One kernel replaces both rms_norms and the rotation: the ATen rms_norm reduction
     // (whose order is part of the value) runs in-register per warp, so the fused values
-    // are bitwise the ATen chain with a single memory pass.
-    at::Tensor q_out = at::empty_like(q);
-    at::Tensor k_out = at::empty_like(k);
+    // are bitwise the ATen chain with a single memory pass. The outputs are dense, like
+    // the ATen chain's, so the downstream SDPA layout is unchanged.
+    at::Tensor q_out = at::empty(q.sizes(), q.options());
+    at::Tensor k_out = at::empty(k.sizes(), k.options());
     draw_rms_rope_fused(q.const_data_ptr(), k.const_data_ptr(), pe.const_data_ptr(),
                         q_scale.const_data_ptr(), k_scale.const_data_ptr(), q_out.data_ptr(),
-                        k_out.data_ptr(), q.size(1) * q.size(2), q.size(2),
+                        k_out.data_ptr(), q.size(1) * q.size(2), q.size(2), q.stride(1),
                         static_cast<float>(eps), at::cuda::getCurrentCUDAStream());
     return {q_out, k_out};
   }
