@@ -246,7 +246,8 @@ dtype 提升、查表计算设备、标量语义、张量布局。位级锚定�
   （bf16 随 forward cast）。i2i PNG md5 = 锚 `77deb480…`
   （tests/fixtures/flux3/i2i_anchor.png，工具 tools/align/dump_flux3_i2i.py）。
 - CLI：`--png-prompt-file` 把文件字节作为 tEXt "prompt" 嵌入（锚的 metadata chunk）；
-  不传则无 metadata——像素仍逐位，文件 md5 自然不同。
+  不传则无 metadata——像素仍逐位，文件 md5 自然不同。复现锚 md5 时该文件必须是锚里
+  那段 `json.dumps(API graph)` 的字节（1616 B），不是原始 API json 文件本身。
 
 ### VAE 编码
 
