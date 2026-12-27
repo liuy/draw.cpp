@@ -47,6 +47,8 @@ fixtures:
 	tools/align/dump_tokens.py
 	tools/align/dump_te.py
 	tools/align/dump_dit.py
+	tools/align/dump_dit_prefix.py
+	tools/align/dump_dit_prefix.py --ref
 	tools/align/dump_sample.py
 	tools/align/dump_sample.py --ref
 	tools/align/dump_vision.py

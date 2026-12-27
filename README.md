@@ -5,7 +5,7 @@ C++ 图像生成引擎：用 libtorch/ATen 逐行复刻 ComfyUI 对 **Qwen-Image
 **特性**
 
 - 文生图（txt2img）与参考图编辑（img2img，`--ref-image`），1024×1024，euler + simple scheduler，25 步
-- 与 ComfyUI 同 seed 同参数出图**逐字节相同**（PNG md5 一致——对 ComfyUI 的独特成就）：txt2img 46.76 dB / SSIM 0.9999962，img2img 52.95 dB / SSIM 1.0000
+- 与 ComfyUI 同 seed 同参数出图**逐字节相同**（PNG md5 一致——对 ComfyUI 的独特成就）：txt2img `cb513759…` / img2img `4d6b3504…`（锚 = 新栈 ComfyUI 42fcf290 in-process 产出，连跑逐位确定）
 - Qwen3-VL-8B 文本编码器（int8 convrot 权重，逐层上 GPU 反量化 fp32）+ 视觉塔（参考图条件）
 - QwenImage21 DiT：int8 convrot GEMM（Hadamard 旋转 + 逐行量化 + `_int_mm`/cuBLASLt/CUTLASS 融合 epilogue），QKV 打包单 GEMM
 - Wan 2.2 VAE 解码 + 编码（bf16）
@@ -75,12 +75,12 @@ ComfyUI 的内核质量足够好，但没有 Python 就跑不起来。draw.cpp �
 
 响应：`{"seed", "png_base64", "timings":{...}}`。错误为 OpenAI 风格 `{"error":{"message",...}}`（400 参数 / 503 忙）。`GET /health` 报告进程与显存水位。
 
-## 性能（RTX 4060 Ti 16GB，1024×1024 / 25 步 / cfg 2.5 / seed 42；2026-12-27 整机实测，两轮）
+## 性能（RTX 4060 Ti 16GB，1024×1024 / 25 步 / cfg 2.5 / seed 42；2026-12-27 整机实测）
 
 | 路径 | draw.cpp | ComfyUI（同机） | 说明 |
 |---|---|---|---|
-| txt2img | **1.62–1.63 s/it**（40.6 s 采样，~47 s 总） | ~2.0 s/it | 快于现役 patch 后 ComfyUI（1.78/1.70）；QKV 打包 + 三融合核（rms_rope/adaln/swiglu 位级融合，M=8250/4148 均低于 native） |
-| img2img（grey1024 参考） | **2.18–2.19 s/it**（54.6 s 采样，~65 s 总） | 7.06 s/it（176.4s/25） | prefix-KV（1d61dcc3 语义：文本+参考前缀单独前向 + 跨步 K/V 缓存，每 conditioning 一槽）砍掉 49/50 次前缀重算；快于 patch 后 ComfyUI（2.48/2.41），与全 native（2.12/2.04）基本持平 |
+| txt2img | **1.50 s/it**（37.5 s 采样，~44 s 总） | ~2.0 s/it | 快于现役 patch 后 ComfyUI（1.78/1.70）；QKV 打包 + 四融合核（rms_rope/adaln/swiglu/K=4096 旋转量化，位级融合；小 op 表五项全低于 native） |
+| img2img（grey1024 参考） | **2.07 s/it**（51.9 s 采样，~62 s 总） | 7.06 s/it（176.4s/25） | prefix-KV（1d61dcc3 语义：文本+参考前缀单独前向 + 跨步 K/V 缓存，每 conditioning 一槽）砍掉 49/50 次前缀重算；快于 patch 后 ComfyUI（2.48/2.41），与全 native（2.12/2.04）基本持平 |
 
 两轮 PNG md5 与新栈锚一致（txt2img `cb513759…` / img2img `4d6b3504…`，确定性；锚 = ComfyUI 42fcf290 in-process 产出）；CUDA Graph 评估后放弃（第八轮）：单次 DiT 前向纯大 GEMM，kernel 启动开销 ~0.3%，到不了 10% 收益门槛。
 

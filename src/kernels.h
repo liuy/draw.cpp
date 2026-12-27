@@ -53,6 +53,11 @@ void draw_adaln_fused(const void *x_bf16, const void *s2_bf16, const void *shift
 void draw_swiglu_quant_fused(const void *x_bf16, const void *h_bf16, void *q_int8,
                              void *scale_f32, int64_t rows, cudaStream_t stream);
 
+/** Hadamard rotate + rowwise int8 quantize in one pass for the K=4096 projections
+ *  (no activation): x bf16 [rows, 4096] contiguous, h bf16 [256, 256], out q int8
+ *  [rows, 4096] and scale fp32 [rows]. Same mma.sync rotate (bitwise the ATen bmm's
+ *  cuBLAS accumulation, k ascending) and quantize rounding sequence as the swiglu
+ *  kernel's; the pure-copy A stage rides cp.async. 32 KiB shared per block. */
 void draw_rotate_quant_fused(const void *x_bf16, const void *h_bf16, void *q_int8,
                              void *scale_f32, int64_t rows, cudaStream_t stream);
 

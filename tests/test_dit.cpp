@@ -101,9 +101,10 @@ TEST_CASE("the prefix-KV split step matches ComfyUI's cached forward bitwise") {
   MESSAGE("step-2 (cached) out bitwise: " << at::equal(out2.cpu(), f.load("out2").to(at::kBFloat16)));
   CHECK(at::equal(out2.cpu(), f.load("out2").to(at::kBFloat16)));
 
-  // The cache must not be refilled on a hit: a refill would recompute the prefix rows
-  // identically, so gate it by running a third forward and requiring the same output
-  // path (bitwise, since the inputs repeat step 1 exactly).
+  // A value comparison cannot see a refill (recomputing the prefix would give
+  // identical bits), so the third forward pins what is actually observable here: the
+  // cache-hit path is deterministic - step-1's inputs re-run against the cache the
+  // later forwards exercised must reproduce step-1's output bitwise.
   at::Tensor out3 = dit.forward(x, t, context, {}, {}, &cache);
   CHECK(at::equal(out3.cpu(), f.load("out").to(at::kBFloat16)));
 }
