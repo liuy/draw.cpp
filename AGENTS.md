@@ -77,11 +77,25 @@ dtype 提升、查表计算设备、标量语义、张量布局。位级锚定�
   kernel 用相同 HMMA 指令序列（k 升序、fp32 累加、无 split-K）即逐位复刻 ATen bmm——swiglu
   融合核走的就是这条路线。A 片寄存器序 {a0=(g,cc), a1=(g+8,cc), a2=(g,cc+8), a3=(g+8,cc+8)}；
   B 片每线程持同一 n 列的 (k,k+1) 与 (k+8,k+9) 两对（ht [n][k] 布局下一次 4B load 一对）。
+  第二十四轮管线结构（swiglu 1946µs / rotate+quant 638µs@M=8250 的形态）：16 个同构 warp
+  各持 16 个固定 n 列的**全量 B 片寄存器**（64×4B，每块一次 8 KiB 读）；swiglu 后的 A 片走
+  双缓冲共享 [group][k]、16B 单元 XOR(g&7) 混洗 + ldmatrix.x4；rot 值停第二组双缓冲
+  [group][n]（字级 XOR 4×(g&7)）等行 absmax；**swiglu 代数与上一行的 quantize 交织进 TC
+  bound 的 k-loop**（mma 段 12.1k cy/行 vs issue 仅 ~4k，代数链 ~680µs 由此吸收），r+2 行
+  x 预取 L2，每行单屏障 + 各 warp 自归约 absmax（lane 跨步 LDS + butterfly，除数落寄存器）。
+  纯拷贝侧（K=4096 无激活）producer 用 cp.async 两级。产出单元的地址数学坍缩为
+  g = warp+16p、c = lane——pg/pc 数组是纯浪费。
 - **ATen 把 3D@2D matmul 折叠成 2D GEMM，且小 M' 会换 kernel**（第二十三轮实证）：convrot
   激活旋转 `torch.matmul((M, n_groups, 256), h)` 实际跑 `(M*n_groups, 256)@(256,256)`；
   down-proj 旋转（48 组）在 M'≈2496-2784 区间切到不同归约序的 algo（数据依赖地差 1 ulp），
   M≥64 逐位一致。融合 swiglu 核的 mma 旋转只钉死大 M 行为——guard 要求 `M*(K/group) >= 4096`，
-  更小的 M 走 ATen 镜像链。prefix-KV 的前缀 pass（52 行）是真实命中者。
+  更小的 M 走 ATen 镜像链。prefix-KV 的前缀 pass（52 行）是真实命中者。K=4096 侧（16 组）
+  的 mma 序在 M'=65536/66464/132000（m=4096/4154/8250，即 prefix-KV 的 target/prefix/full
+  三形态）都与 fixture 逐位一致（第二十四轮 test_dit 前缀拆分 fixture 全绿）。
+- **cp.async 流水深度上不去**（第二十四轮实证）：swiglu/rotate 核的 A 暂存用 3 级 cp.async
+  （发出 r+2 行、wait_group 1）在真机上出现 ~1/250 万行的单行 2 组损坏（相邻 group 全错、
+  scale 不变——A 片陈旧）；逻辑上 hazard/屏障完备，疑为 sm_89 cp.async→ldmatrix 可见性
+  边角。2 级（发出 r+1、wait 0）+ 前导行普通拷贝稳定全绿——深度收益只有 ~10µs，不值得追。
 - **process_in 类查表先升 fp32**：comfy 的 mu 在 sd.py:1418 先升 fp32 才进 process_latent_in；
   C++ 若按 VAE 输出的 bf16 scalar_type 建 mean/std 表，减/除每步 bf16 舍入。
 - **TE embedding 保留 checkpoint 的 bf16 颗粒**：weight 为 bf16 时禁用 fp32 out_dtype（ops.py:771），
@@ -302,7 +316,7 @@ AGPL-3.0。参考代码 ComfyUI（GPL-3.0）与 Draw Things（GPL-3.0）可合�
 
 - e2e 回归底线（同 seed 出图 vs ComfyUI）：SSIM ≥0.95、VAE PSNR ≥40dB。当前基线数字与 PNG
   md5 见 docs/bench.md；现行分层闸门远严于底线（逐位/逐字节，见「数值对齐铁律」开头）。
-- 速度：txt2img ≤2.2 s/it（ComfyUI eager 同机 ~2s/it）；两条路径当前基线见 docs/bench.md。
+- 速度：txt2img ≤2.2 s/it；当前基线 1.50 s/it（txt2img）/ 2.07 s/it（img2img），见 docs/bench.md。
 
 ## 指针
 
@@ -311,12 +325,15 @@ AGPL-3.0。参考代码 ComfyUI（GPL-3.0）与 Draw Things（GPL-3.0）可合�
   body 10 行，不 amend，仅记录勿重犯）。
 - docs/vram-v2.md — 显存 v2 研究（Draw Things 层粒度卸载策略读源笔记），未实现。
 - README.md — 安装、权重、用法、HTTP API。
-- 性能可行动项（第十八轮后更新：rms_rope / adaln / swiglu 三项已落地，见 docs/bench.md 新基线）：
-  1. **swiglu 追平 native 尚未达成**：融合核（位级全绿）4404µs vs native 1948µs。瓶颈是 TC
-     利用率 ~50%（21 cy/HMMA vs cuBLAS 12 cy，零 B 片实验证明与访存无关）；HMMA 总量被位级
-     语义钉死在 25.9G MAC（TC 物理下限 1.58 ms，cuBLAS 实测 32.8 TFLOPS），要打进 1948µs
-     需 CUTLASS 级管线（cp.async + shared-staged B + ldmatrix + 每 warp 4+ 独立 acc 链），
-     且 96 KiB shared 的 rot 暂存把占用压在 12 warp/SM——下一步应从「rot 去共享化（寄存器
-     持有）+ cp.async 双缓冲 ht 窗口」入手。
-  2. 剩余可行动项：int8 GEMM 的 N=4096 族（to_q/k/v 拆分侧）慢 native 27%；DiT 采样器其余
-     融合核已接近访存下限。
+- 性能可行动项（第二十四轮后更新：五个小 op 全部低于 native，见 docs/bench.md 新基线）：
+  1. ~~swiglu 追平 native~~ **已达成并反超**（4414→1946µs @M=8250，native 1949；第二十四轮
+     B-寄存器管线核）。瓶颈归因修正：第十八轮把 2.3× 差距归为 TC 利用率，实测（零 B 片
+     对照 + 相位隔离）真凶是 **B 片加载的 L2 洪水**——v1 每 warp 以 4B 散射重复读全量 128
+     KiB Hadamard（6.3 GB L2 sector 流量，占总时长 2.2 ms）；寄存器化 B（每 warp 一次 8 KiB
+     读）后剩余差距来自 swiglu 代数链（位级钉死 ~30 指令/元素，与 mma 串行）与行级串行段，
+     以 k-loop 交织吸收。详见下方第二十四轮记录。
+  2. int8 GEMM 的 N=4096 族（to_q/k/v 拆分侧）：ours 全链 2357µs vs native 2175µs（高 8%）。
+     纯 GEMM 本体（1714µs / 161 TOPS）已低于 native 全链；差距是串行 rotate/quant 尾巴
+     （643µs）。串行地板：GEMM + rotate/quant 的 DRAM 下限 ≈ 2118µs——native 自身也未低于，
+     打平需把 rotate→quant 融进 GEMM 的 CUTLASS mainloop（native 同款路线，工程量另立一轮）。
+  3. DiT 采样器其余融合核已接近访存下限。
