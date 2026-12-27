@@ -9,6 +9,29 @@
 
 namespace draw {
 
+/** ATen/SDPBackend.h values in comfy.ops's SDPA_BACKEND_PRIORITY order (ops.py:70):
+ *  flash first, cudnn second. ATen's built-in default puts cudnn fourth, so for any call
+ *  that flash refuses the reference lands on cudnn attention while a default-order
+ *  dispatch picks mem-efficient - different kernels, different bits. comfy.ops also
+ *  bypasses the priority wrapper entirely for small inputs (ops.py:74: < 128K elements
+ *  runs on the plain global order), which matters for the short text segments of the
+ *  reference-image path - mirror both branches. The guard restores the library default. */
+class SdpPriority {
+ public:
+  explicit SdpPriority(int64_t nelements) {
+    small_ = nelements < 1024 * 128;
+    if (!small_) at::globalContext().setSDPPriorityOrder({1, 3, 2, 0});
+  }
+  ~SdpPriority() {
+    if (!small_) at::globalContext().setSDPPriorityOrder({1, 2, 0, 3, 4});
+  }
+  SdpPriority(const SdpPriority &) = delete;
+  SdpPriority &operator=(const SdpPriority &) = delete;
+
+ private:
+  bool small_ = false;
+};
+
 /** flux/layers.py:29-48: sinusoidal timestep embedding, scaled by time_factor=1000. */
 at::Tensor timestep_embedding(const at::Tensor &t, int dim, double max_period = 10000.0,
                               double time_factor = 1000.0);

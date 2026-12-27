@@ -6,6 +6,7 @@
 #include <string>
 #include <vector>
 
+#include "te.h"
 #include "tokenizer.h"
 
 namespace draw {
@@ -42,5 +43,18 @@ std::vector<int32_t> tokenize_prompt(const Qwen2Tokenizer &tok, const std::strin
  *  vision span, which the caller replaces with the merged tower output. */
 std::vector<int32_t> tokenize_prompt_with_image(const Qwen2Tokenizer &tok,
                                                 const std::string &prompt);
+
+// FLUX.3 Klein (flux.py:205-215): the Qwen3-VL-4B instruct template - no system turn, no
+// vision block - right-padded with 151643 to a multiple of 80 tokens.
+struct Flux3Prompt {
+  std::vector<int32_t> ids;
+  int64_t real_len = 0;  // ids before the pad tail; 1s in the attention mask
+};
+
+Flux3Prompt flux3_tokenize(const Qwen2Tokenizer &tok, const std::string &prompt);
+
+/** flux.py:236: the 8 tapped prelayer states movedim(1,2).flatten(2) - token-major rows,
+ *  the tap index concatenated along the last dim: (1, S, 8 * hidden). */
+at::Tensor flux3_context(const TEOutput &out);
 
 }  // namespace draw

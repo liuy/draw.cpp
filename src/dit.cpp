@@ -59,21 +59,7 @@ std::atomic<bool> &graph_dead() {
 // bypasses the priority wrapper entirely for small inputs (ops.py:74: < 128K elements
 // runs on the plain global order), which matters for the short text segments of the
 // reference-image path - mirror both branches. The guard restores the library default.
-class SdpPriority {
- public:
-  explicit SdpPriority(int64_t nelements) {
-    small_ = nelements < 1024 * 128;
-    if (!small_) at::globalContext().setSDPPriorityOrder({1, 3, 2, 0});
-  }
-  ~SdpPriority() {
-    if (!small_) at::globalContext().setSDPPriorityOrder({1, 2, 0, 3, 4});
-  }
-  SdpPriority(const SdpPriority &) = delete;
-  SdpPriority &operator=(const SdpPriority &) = delete;
-
- private:
-  bool small_ = false;
-};
+// (The class itself lives in ops.h since the flux3 DiT shares it.)
 
 double ms_since_(std::chrono::steady_clock::time_point t) {
   return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t).count();

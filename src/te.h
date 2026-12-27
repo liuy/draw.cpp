@@ -24,6 +24,9 @@ struct TEConfig {
   int group = 256;
   // Qwen3VL_8BConfig (llama.py:346-347): the interleaved-MRoPE section table.
   std::vector<int> rope_dims = {24, 20, 20};
+  // The FLUX.3 Klein TE is the Qwen3-VL-4B language-only checkpoint, stored under
+  // "model.language_model.*" instead of the 8B's "model.*" (PHASE0_NOTES.md).
+  std::string key_prefix = "model.";
 };
 
 /** One reference image wired into an encode() call. `start` is the expanded-sequence
@@ -98,29 +101,37 @@ class Qwen3VL8B {
 
   TEOutput encode(const std::vector<int32_t> &tokens,
                   const std::vector<int> &prelayer_blocks = {},
-                  const TEImageInput *image = nullptr) const;
+                  const TEImageInput *image = nullptr,
+                  const std::vector<int8_t> *attention_mask = nullptr) const;
 
   /** Both prompts through one pass: each layer's weights upload + dequant once
    *  (shared by the two hidden streams) instead of once per prompt, with the
    *  int8 upload one layer ahead on a side stream. Per-prompt numerics are the
-   *  same op sequence as encode(), so the outputs are bitwise identical. */
+   *  same op sequence as encode(), so the outputs are bitwise identical.
+   *  attention_mask (0 = pad key, 1 = real) is the FLUX.3 right-padding form:
+   *  rope positions compact over the real tokens (pads all sit at 1,
+   *  flux.py:223) and the SDPA mask biases the pad columns (llama.py:1206-1217). */
   std::pair<TEOutput, TEOutput> encode_pair(
       const std::vector<int32_t> &pos_tokens, const std::vector<int32_t> &neg_tokens,
       const std::vector<int> &pos_prelayers = {}, const std::vector<int> &neg_prelayers = {},
-      const TEImageInput *pos_image = nullptr, const TEImageInput *neg_image = nullptr) const;
+      const TEImageInput *pos_image = nullptr, const TEImageInput *neg_image = nullptr,
+      const std::vector<int8_t> *pos_mask = nullptr,
+      const std::vector<int8_t> *neg_mask = nullptr) const;
 
  private:
   /** One quantized [N,K] weight, dequantized to fp32 on the GPU. */
   at::Tensor layer_weight(const std::string &name) const;
   TEPromptRun prepare_prompt(const std::vector<int32_t> &tokens,
                              const std::vector<int> &prelayer_blocks,
-                             const TEImageInput *image) const;
+                             const TEImageInput *image,
+                             const std::vector<int8_t> *attention_mask) const;
   void run_layer(TEPromptRun &run, const at::Tensor (&w)[7], int i) const;
   TEOutput finish_prompt(TEPromptRun &run) const;
 
   TEConfig cfg_;
   at::Device device_;
   SafeFile &weights_;
+  const std::string &prefix() const { return cfg_.key_prefix; }
   at::Tensor embed_q_;  // int8 [vocab, hidden], resident on the GPU
   at::Tensor embed_scale_;
   struct Norms {  // resident: bf16 checkpoint values are exact in fp32

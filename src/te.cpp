@@ -42,26 +42,17 @@ at::Tensor rms(const at::Tensor &x, const at::Tensor &w, double eps) {
 
 std::tuple<at::Tensor, at::Tensor, at::Tensor> te_freqs_cis(int64_t seq_len, at::Device device,
                                                             const TEConfig &cfg) {
-  at::Tensor numerator =
-      at::arange(0, cfg.head_dim, 2, at::TensorOptions().device(device)).to(at::kFloat);
-  at::Tensor inv_freq =
-      1.0 / at::pow(at::scalar_tensor(cfg.rope_theta, at::TensorOptions().dtype(at::kFloat).device(device)),
-                    numerator / cfg.head_dim);
-  at::Tensor pos = at::arange(seq_len, at::TensorOptions().device(device)).to(at::kFloat);
-  // inv_freq (1, 64, 1) @ pos (1, 1, S) -> (1, 64, S) -> (1, S, 64)
-  at::Tensor freqs = at::matmul(inv_freq.unsqueeze(0).unsqueeze(2), pos.unsqueeze(0).unsqueeze(1))
-                         .transpose(1, 2);
-  at::Tensor emb = at::cat({freqs, freqs}, -1);  // (1, S, 128)
-  at::Tensor cos = emb.cos().unsqueeze(1);       // (1, 1, S, 128)
-  at::Tensor sin = emb.sin().unsqueeze(1);       // (1, 1, S, 128)
-  const int64_t split = sin.size(-1) / 2;
-  return {cos, sin.slice(-1, 0, split), -sin.slice(-1, split, sin.size(-1))};
+  return te_freqs_cis(
+      at::arange(seq_len, at::TensorOptions().device(device)).to(at::kFloat), cfg);
 }
 
 std::tuple<at::Tensor, at::Tensor, at::Tensor> te_freqs_cis(const at::Tensor &position_ids,
                                                             const TEConfig &cfg) {
-  // llama.py:529-541 for (3, S) ids with rope_dims [24, 20, 20]: T fills all dims, H
-  // overwrites 1::3 of the first 60, W 2::3; dims 60..63 keep T.
+  // llama.py:750-795, branching on the position axes the way precompute_freqs_cis does:
+  // one row is the plain branch (the FLUX.3 padded prompts, cos/sin at (1, 1, S, 128)),
+  // three rows with interleaved_mrope take the T/H/W interleave (llama.py:529-541,
+  // rope_dims [24, 20, 20]: T fills all dims, H overwrites 1::3 of the first 60, W 2::3;
+  // dims 60..63 keep T).
   const int64_t axes = position_ids.size(0);
   at::Tensor numerator =
       at::arange(0, cfg.head_dim, 2, at::TensorOptions().device(position_ids.device())).to(at::kFloat);
@@ -71,19 +62,25 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> te_freqs_cis(const at::Tensor &po
                     numerator / cfg.head_dim);  // (head_dim/2,)
   at::Tensor freqs =
       at::matmul(inv_freq.expand({axes, -1}).unsqueeze(2), position_ids.unsqueeze(1))
-          .transpose(1, 2);  // (3, S, head_dim/2)
-  at::Tensor inter = freqs.select(0, 0).clone();
-  for (const auto &[axis, offset] : {std::pair<int, int>{1, 1}, std::pair<int, int>{2, 2}}) {
-    const int64_t length = cfg.rope_dims[axis] * 3;
-    inter.slice(-1, offset, length, /*step=*/3) = freqs.select(0, axis).slice(-1, offset, length, 3);
+          .transpose(1, 2);  // (axes, S, head_dim/2)
+  at::Tensor emb, cos, sin;
+  if (axes == 1) {
+    emb = at::cat({freqs.select(0, 0), freqs.select(0, 0)}, -1);  // (S, head_dim)
+    cos = emb.cos().unsqueeze(0).unsqueeze(1);                    // (1, 1, S, head_dim)
+    sin = emb.sin().unsqueeze(0).unsqueeze(1);
+  } else {
+    at::Tensor inter = freqs.select(0, 0).clone();
+    for (const auto &[axis, offset] : {std::pair<int, int>{1, 1}, std::pair<int, int>{2, 2}}) {
+      const int64_t length = cfg.rope_dims[axis] * 3;
+      inter.slice(-1, offset, length, /*step=*/3) = freqs.select(0, axis).slice(-1, offset, length, 3);
+    }
+    emb = at::cat({inter, inter}, -1);  // (S, head_dim)
+    cos = emb.cos().unsqueeze(0);       // (1, S, head_dim)
+    sin = emb.sin().unsqueeze(0);
   }
-  at::Tensor emb = at::cat({inter, inter}, -1);  // (S, head_dim)
-  at::Tensor cos = emb.cos().unsqueeze(0);       // (1, S, head_dim)
-  at::Tensor sin = emb.sin().unsqueeze(0);
   const int64_t split = sin.size(-1) / 2;
   return {cos, sin.slice(-1, 0, split), -sin.slice(-1, split, sin.size(-1))};
 }
-
 /** qwen3vl.py:70-92 for one image: (position_ids (3, S) fp32, mask (S) bool over the
  *  merged span). S is the expanded prompt length; merged_tokens = (gh/m)*(gw/m). */
 std::pair<at::Tensor, at::Tensor> te_image_inputs(int64_t seq, int64_t start,
@@ -147,13 +144,13 @@ TEContext te_slice_context_with_images(const at::Tensor &hidden,
 
 Qwen3VL8B::Qwen3VL8B(const TEConfig &cfg, at::Device device, SafeFile &weights)
     : cfg_(cfg), device_(device), weights_(weights) {
-  // resident: a 622 MB int8 gather table keeps the embedding a cheap row gather instead
+  // resident: an int8 gather table keeps the embedding a cheap row gather instead
   // of a full-table upload per encode
-  embed_q_ = weights_.load("model.embed_tokens.weight").to(device_);
-  embed_scale_ = weights_.load("model.embed_tokens.weight_scale").to(device_);
+  embed_q_ = weights_.load(prefix() + "embed_tokens.weight").to(device_);
+  embed_scale_ = weights_.load(prefix() + "embed_tokens.weight_scale").to(device_);
   norms_.reserve(cfg_.layers);
   for (int i = 0; i < cfg_.layers; i++) {
-    const std::string p = "model.layers." + std::to_string(i) + ".";
+    const std::string p = prefix() + "layers." + std::to_string(i) + ".";
     Norms n;
     // resident, tiny; the checkpoint bf16 values are exact in fp32
     n.ln1 = weights_.load(p + "input_layernorm.weight").to(device_).to(at::kFloat);
@@ -181,10 +178,11 @@ constexpr const char *kLayerWeights[7] = {"self_attn.q_proj", "self_attn.k_proj"
 
 TEOutput Qwen3VL8B::encode(const std::vector<int32_t> &tokens,
                            const std::vector<int> &prelayer_blocks,
-                           const TEImageInput *image) const {
-  TEPromptRun run = prepare_prompt(tokens, prelayer_blocks, image);
+                           const TEImageInput *image,
+                           const std::vector<int8_t> *attention_mask) const {
+  TEPromptRun run = prepare_prompt(tokens, prelayer_blocks, image, attention_mask);
   for (int i = 0; i < cfg_.layers; i++) {
-    const std::string p = "model.layers." + std::to_string(i) + ".";
+    const std::string p = prefix() + "layers." + std::to_string(i) + ".";
     at::Tensor w[7];
     for (int j = 0; j < 7; j++) w[j] = layer_weight(p + kLayerWeights[j]);
     run_layer(run, w, i);
@@ -195,9 +193,10 @@ TEOutput Qwen3VL8B::encode(const std::vector<int32_t> &tokens,
 std::pair<TEOutput, TEOutput> Qwen3VL8B::encode_pair(
     const std::vector<int32_t> &pos_tokens, const std::vector<int32_t> &neg_tokens,
     const std::vector<int> &pos_prelayers, const std::vector<int> &neg_prelayers,
-    const TEImageInput *pos_image, const TEImageInput *neg_image) const {
-  TEPromptRun pos = prepare_prompt(pos_tokens, pos_prelayers, pos_image);
-  TEPromptRun neg = prepare_prompt(neg_tokens, neg_prelayers, neg_image);
+    const TEImageInput *pos_image, const TEImageInput *neg_image,
+    const std::vector<int8_t> *pos_mask, const std::vector<int8_t> *neg_mask) const {
+  TEPromptRun pos = prepare_prompt(pos_tokens, pos_prelayers, pos_image, pos_mask);
+  TEPromptRun neg = prepare_prompt(neg_tokens, neg_prelayers, neg_image, neg_mask);
 
   // Both prompts share every layer weight, so the int8 upload (PCIe, the long
   // pole: ~34 ms per layer at the ~5.7 GB/s this link sustains) happens once
@@ -217,13 +216,15 @@ std::pair<TEOutput, TEOutput> Qwen3VL8B::encode_pair(
   for (auto &ev : uploaded) cudaEventCreate(&ev);
   for (auto &ev : consumed) cudaEventCreate(&ev);
 
-  // The buffer shapes follow the layer weight geometry (hidden = 4096,
-  // heads*head_dim, kv_heads*head_dim, intermediate = 12288).
+  // The buffer shapes follow the layer weight geometry (q = heads*head_dim wide,
+  // kv = kv_heads*head_dim, o_proj maps heads*head_dim back to hidden). The 8B's
+  // hidden happens to equal heads*head_dim, which hid a wrong o_proj shape here
+  // until the 2560-wide 4B fell over on it.
   const std::array<std::pair<int64_t, int64_t>, 7> kWeightShapes = {
       std::make_pair(static_cast<int64_t>(cfg_.heads * cfg_.head_dim), cfg_.hidden),
       std::make_pair(static_cast<int64_t>(cfg_.kv_heads * cfg_.head_dim), cfg_.hidden),
       std::make_pair(static_cast<int64_t>(cfg_.kv_heads * cfg_.head_dim), cfg_.hidden),
-      std::make_pair(cfg_.hidden, cfg_.hidden),
+      std::make_pair(cfg_.hidden, static_cast<int64_t>(cfg_.heads * cfg_.head_dim)),
       std::make_pair(cfg_.intermediate, cfg_.hidden),
       std::make_pair(cfg_.intermediate, cfg_.hidden),
       std::make_pair(cfg_.hidden, cfg_.intermediate)};
@@ -243,7 +244,7 @@ std::pair<TEOutput, TEOutput> Qwen3VL8B::encode_pair(
   }
   const auto start_upload = [&](int layer, int buf) {
     cudaStreamWaitEvent(s2, consumed[buf]);
-    const std::string p = "model.layers." + std::to_string(layer) + ".";
+    const std::string p = prefix() + "layers." + std::to_string(layer) + ".";
     for (int j = 0; j < 7; j++) {
       at::Tensor w_cpu = weights_.load(p + kLayerWeights[j] + ".weight");
       at::Tensor s_cpu = weights_.load(p + kLayerWeights[j] + ".weight_scale");
@@ -286,10 +287,17 @@ std::pair<TEOutput, TEOutput> Qwen3VL8B::encode_pair(
 }
 
 TEPromptRun Qwen3VL8B::prepare_prompt(const std::vector<int32_t> &tokens,
-                                    const std::vector<int> &prelayer_blocks,
-                                    const TEImageInput *image) const {
+                                      const std::vector<int> &prelayer_blocks,
+                                      const TEImageInput *image,
+                                      const std::vector<int8_t> *attention_mask) const {
   const int64_t S = static_cast<int64_t>(tokens.size());
   if (S == 0) throw std::runtime_error("TE encode: empty token sequence");
+  if (attention_mask != nullptr && static_cast<int64_t>(attention_mask->size()) != S) {
+    throw std::runtime_error("TE encode: attention mask size != token count");
+  }
+  if (attention_mask != nullptr && image != nullptr) {
+    throw std::runtime_error("TE encode: padded prompts and image spans are not combined");
+  }
   at::Tensor ids =
       at::tensor(tokens, at::TensorOptions().dtype(at::kLong)).to(device_);  // (S,)
   // The embedding module keeps the checkpoint's bf16 dtype (ops.py:903-908: a bf16 weight
@@ -315,12 +323,29 @@ TEPromptRun Qwen3VL8B::prepare_prompt(const std::vector<int32_t> &tokens,
   }
   const int64_t total = x.size(1);
 
-  auto [cos, sin, neg_sin] =
+  std::tuple<at::Tensor, at::Tensor, at::Tensor> freqs =
       image ? te_freqs_cis(te_image_inputs(total, image->start, image->merged.size(0), image->grid,
-                                           device_)
-                               .first,
-                           cfg_)
-            : te_freqs_cis(total, device_, cfg_);
+                                         device_)
+                             .first,
+                         cfg_)
+            : [&] {
+                if (attention_mask == nullptr) return te_freqs_cis(total, device_, cfg_);
+                // transformers 4.57 padding (flux.py:223): rope positions compact over the
+                // attended tokens; every pad row sits at 1. The mask itself is the causal
+                // bias plus the pad columns of llama.py:1206-1217.
+                std::vector<float> posv(static_cast<size_t>(total));
+                int64_t run = 0;
+                for (int64_t i = 0; i < total; i++) {
+                  if ((*attention_mask)[static_cast<size_t>(i)]) {
+                    posv[static_cast<size_t>(i)] = static_cast<float>(run++);
+                  } else {
+                    posv[static_cast<size_t>(i)] = 1.0f;
+                  }
+                }
+                return te_freqs_cis(
+                    at::tensor(posv, at::TensorOptions().device(device_)).unsqueeze(0), cfg_);
+              }();
+  auto [cos, sin, neg_sin] = freqs;
   TEPromptRun run;
   run.x = x;
   run.matrix = te_rope_matrix(cos, sin, neg_sin);
@@ -328,6 +353,15 @@ TEPromptRun Qwen3VL8B::prepare_prompt(const std::vector<int32_t> &tokens,
   const float bias = std::numeric_limits<float>::lowest() / 4.0f;
   run.attn_mask =
       at::full({total, total}, bias, at::TensorOptions().dtype(at::kFloat).device(device_)).triu(1);
+  if (attention_mask != nullptr) {
+    // Pad keys are biased for every query (llama.py:1206-1209), then the causal triu
+    // adds on top - the reference builds (1 - mask) first and adds the causal term.
+    std::vector<float> padv(static_cast<size_t>(total), 0.0f);
+    for (int64_t i = 0; i < total; i++) {
+      if (!(*attention_mask)[static_cast<size_t>(i)]) padv[static_cast<size_t>(i)] = bias;
+    }
+    run.attn_mask += at::tensor(padv, at::TensorOptions().device(device_)).unsqueeze(0);
+  }
   run.total = total;
   run.prelayer_blocks = &prelayer_blocks;
   run.image = image;

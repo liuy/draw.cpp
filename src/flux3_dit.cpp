@@ -1,0 +1,380 @@
+// Ported from ComfyUI comfy/ldm/flux3/model.py (GPL-3.0). Line references in the body
+// point at that file unless noted.
+#include "flux3_dit.h"
+
+#include <ATen/cuda/CUDAContext.h>
+
+#include <cmath>
+#include <optional>
+#include <stdexcept>
+
+#include <nlohmann/json.hpp>
+
+#include "ops.h"
+
+namespace draw {
+namespace {
+
+// DRAW_FLUX3_BISECT=<dir>: save the FIRST forward's stage tensors (fp32 copies) next to
+// the comfy-ref probe (DRAW_FLUX3_DEBUG, comfy/ldm/flux3/model.py, also first-forward
+// only) so a divergence is located stage by stage. Off in normal runs.
+const char *bisect_dir() {
+  static const char *d = std::getenv("DRAW_FLUX3_BISECT");
+  return d;
+}
+
+void dbg(const std::string &name, const at::Tensor &t) {
+  static int forwards = -1;
+  if (bisect_dir() == nullptr) return;
+  if (name == "dbg_forward_start") forwards++;
+  if (forwards != 0) return;
+  // bf16 stays bf16: the values are bf16 already, the python probe compares in fp32.
+  save_safetensors(std::string(bisect_dir()) + "/" + name + ".safetensors",
+                   {{name, t.cpu().contiguous()}});
+}
+
+// The checkpoint's comfy_quant blob is JSON; only int8_tensorwise + convrot exists here,
+// which is what every quantized layer of this model carries.
+int convrot_group(const SafeFile &file, const std::string &layer) {
+  const std::optional<std::string> blob = file.comfy_quant(layer);
+  if (!blob) throw std::runtime_error(layer + ": expected an int8 convrot layer, found none");
+  const nlohmann::json conf = nlohmann::json::parse(*blob);
+  if (conf.value("format", "") != "int8_tensorwise") {
+    throw std::runtime_error(layer + ": unsupported quant format " + conf.value("format", "?"));
+  }
+  if (!conf.value("convrot", false)) {
+    throw std::runtime_error(layer + ": int8 weights without convrot are not supported");
+  }
+  return conf.value("convrot_groupsize", 256);
+}
+
+at::Tensor load_bf16(const SafeFile &file, const std::string &key, at::Device device) {
+  return file.load(key).to(at::kBFloat16).contiguous().to(device);
+}
+
+QuantLinear load_quant(const SafeFile &file, const std::string &layer, at::Device device,
+                       QuantMode mode) {
+  const int group = convrot_group(file, layer);
+  at::Tensor w = file.load(layer + ".weight");
+  at::Tensor s = file.load(layer + ".weight_scale").to(at::kFloat);
+  QuantLinear out;
+  out.group = group;
+  out.mode = mode;
+  if (mode == QuantMode::INT8_MM) {
+    out.w = w.contiguous().to(device);
+    out.w_scale = s.to(device);
+  } else {
+    out.w_deq = dequant_convrot_weight(w, s, group, at::kBFloat16).to(device);
+  }
+  return out;
+}
+
+}  // namespace
+
+Flux3DiT::Flux3DiT(const Flux3Config &config, at::Device device, const SafeFile &weights)
+    : config_(config), device_(device) {
+  emb_in_image_ = load_bf16(weights, "emb_in.image.weight", device);
+  emb_in_cond_ = load_bf16(weights, "emb_in.image_cond.weight", device);
+  txt_in_w_ = load_bf16(weights, "txt_in.weight", device);
+  time_in_1_ = load_bf16(weights, "time_in.in_layer.weight", device);
+  time_in_2_ = load_bf16(weights, "time_in.out_layer.weight", device);
+  ref_time_in_1_ = load_bf16(weights, "ref_time_in.in_layer.weight", device);
+  ref_time_in_2_ = load_bf16(weights, "ref_time_in.out_layer.weight", device);
+  early_image_ = load_bf16(weights, "early_stream_modulations.image.lin.weight", device);
+  early_cond_ = load_bf16(weights, "early_stream_modulations.image_cond.lin.weight", device);
+  early_txt_ = load_bf16(weights, "early_stream_modulations.txt.lin.weight", device);
+  single_image_ = load_bf16(weights, "single_stream_modulations.image.lin.weight", device);
+  single_cond_ = load_bf16(weights, "single_stream_modulations.image_cond.lin.weight", device);
+  single_txt_ = load_bf16(weights, "single_stream_modulations.txt.lin.weight", device);
+  final_ada_ = load_bf16(weights, "final_layer.image.adaLN_modulation.1.weight", device);
+  final_lin_ = load_bf16(weights, "final_layer.image.linear.weight", device);
+
+  const auto load_block = [&](const std::string &p) {
+    Block b;
+    b.qkv = load_quant(weights, p + ".qkv", device, config.mode);
+    b.attn_out = load_quant(weights, p + ".attn_out", device, config.mode);
+    b.mlp_in = load_quant(weights, p + ".mlp_in", device, config.mode);
+    b.mlp_out = load_quant(weights, p + ".mlp_out", device, config.mode);
+    // QKNorm stores its scales under ".scale", not ".weight" (model.py:19-20).
+    b.norm_q = load_bf16(weights, p + ".norm.query_norm.scale", device);
+    b.norm_k = load_bf16(weights, p + ".norm.key_norm.scale", device);
+    return b;
+  };
+  for (int i = 0; i < config.depth; i++) {
+    image_blocks_.push_back(load_block("content_mode_blocks.image." + std::to_string(i)));
+    cond_blocks_.push_back(load_block("content_mode_blocks.image_cond." + std::to_string(i)));
+    txt_blocks_.push_back(load_block("txt_mode_blocks." + std::to_string(i)));
+  }
+  for (int i = 0; i < config.single_blocks; i++) {
+    single_blocks_.push_back(load_block("single_blocks." + std::to_string(i)));
+  }
+}
+
+at::Tensor Flux3DiT::image_ids(int64_t h, int64_t w, int64_t index) const {
+  // model.py:107-113: (t, row * 0.5, col * 0.5, l); references share the l axis.
+  const at::TensorOptions f32 = at::TensorOptions().dtype(at::kFloat).device(device_);
+  at::Tensor ids = at::zeros({h, w, 4}, f32);
+  ids.select(-1, 1) = at::arange(h, f32).unsqueeze(1) * config_.image_rope_scale;
+  ids.select(-1, 2) = at::arange(w, f32).unsqueeze(0) * config_.image_rope_scale;
+  ids.select(-1, 3) += static_cast<double>(index);
+  return ids.flatten(0, 1);
+}
+
+at::Tensor Flux3DiT::text_ids(int64_t length) const {
+  // model.py:118-121: only the l axis moves, 0..length-1.
+  const at::TensorOptions f32 = at::TensorOptions().dtype(at::kFloat).device(device_);
+  at::Tensor ids = at::zeros({length, 4}, f32);
+  ids.select(-1, 3) = at::arange(length, f32);
+  return ids;
+}
+
+at::Tensor Flux3DiT::rope(const at::Tensor &ids) const {
+  // EmbedND (flux/layers.py:25-39) with 4 axes of 32; embed_nd cats the per-axis rope
+  // tables along -3 and unsqueezes the head dim, then model.py:124 transposes to
+  // (1, N, 1, 64, 2, 2) for the packed-qkv chunk layout.
+  return embed_nd(ids.unsqueeze(0), {32, 32, 32, 32}, 10000).transpose(1, 2).contiguous();
+}
+
+std::tuple<at::Tensor, at::Tensor, at::Tensor> Flux3DiT::mod3(const at::Tensor &lin,
+                                                              const at::Tensor &vec) const {
+  at::Tensor v = vec.dim() == 2 ? vec.unsqueeze(1) : vec;
+  auto parts = at::linear(at::silu(v), lin).chunk(3, -1);
+  // ModulationOut(*out[:3]): shift | scale | gate.
+  return {parts[0], parts[1], parts[2]};
+}
+
+at::Tensor Flux3DiT::mlp_embed(const at::Tensor &in_w, const at::Tensor &out_w,
+                               const at::Tensor &x) const {
+  return at::linear(at::silu(at::linear(x, in_w)), out_w);
+}
+
+at::Tensor Flux3DiT::block_forward(
+    const Block &block, const at::Tensor &x, const at::Tensor &pe,
+    const std::vector<std::tuple<int64_t, int64_t, at::Tensor, at::Tensor, at::Tensor>> &spans,
+    const std::string &label) const {
+  const int64_t B = x.size(0), N = x.size(1);
+  const int heads = config_.heads, hd = config_.head_dim;
+
+  // model.py:58-60: the first span's shift/scale normalize every row, later spans redo
+  // their rows against the same pre_norm.
+  const auto &first = spans[0];
+  at::Tensor x_mod =
+      adaln(x, std::get<3>(first), std::get<2>(first), config_.eps);
+  for (size_t i = 1; i < spans.size(); i++) {
+    const auto &span = spans[i];
+    x_mod.slice(1, std::get<0>(span), std::get<1>(span)) =
+        adaln(x.slice(1, std::get<0>(span), std::get<1>(span)), std::get<3>(span),
+              std::get<2>(span), config_.eps);
+  }
+
+  at::Tensor qkv = block.qkv.forward(x_mod);
+  auto parts = qkv.chunk(3, -1);
+  at::Tensor q = parts[0].reshape({B, N, heads, hd});
+  at::Tensor k = parts[1].reshape({B, N, heads, hd});
+  at::Tensor v = parts[2].reshape({B, N, heads, hd});
+  at::Tensor mlp = block.mlp_in.forward(x_mod);
+  if (label == "dbg_image_b0") {
+    dbg(label + ".x_mod", x_mod);
+    dbg(label + ".qkv", qkv);
+    dbg(label + ".mlp", mlp);
+  }
+
+  std::tie(q, k) = rms_rope(q, k, pe, block.norm_q, block.norm_k, config_.eps);
+  if (label == "dbg_image_b0") {
+    dbg(label + ".q_rope", q);
+    dbg(label + ".k_rope", k);
+  }
+
+  // model.py:70: optimized_attention over the whole joint sequence, comfy.ops backend
+  // order (SdpPriority) since these calls are far above the 128K small-input branch.
+  at::Tensor qs = q.permute({0, 2, 1, 3});
+  at::Tensor ks = k.permute({0, 2, 1, 3});
+  at::Tensor vs = v.permute({0, 2, 1, 3});
+  SdpPriority comfy_order(qs.numel());
+  at::Tensor o = at::scaled_dot_product_attention(qs, ks, vs, std::nullopt, 0.0, false,
+                                                  std::nullopt, false);
+  at::Tensor merged = o.permute({0, 2, 1, 3}).reshape({B, N, heads * hd});
+  at::Tensor out = block.attn_out.forward(merged);
+  if (label == "dbg_image_b0") {
+    dbg(label + ".attn", merged);
+    dbg(label + ".attn_out", out);
+    // Per-backend SDPA for the bisect: the same inputs under each single backend.
+    for (const int be : {0, 1, 2, 3}) {
+      at::globalContext().setSDPPriorityOrder({be});
+      at::Tensor alt;
+      try {
+        at::Tensor ob = at::scaled_dot_product_attention(qs, ks, vs, std::nullopt, 0.0,
+                                                         false, std::nullopt, false);
+        alt = ob.permute({0, 2, 1, 3}).reshape({B, N, heads * hd});
+      } catch (const std::exception &) {
+        at::globalContext().setSDPPriorityOrder({1, 2, 0, 3, 4});
+        continue;
+      }
+      at::globalContext().setSDPPriorityOrder({1, 2, 0, 3, 4});
+      dbg(label + ".attn_be" + std::to_string(be), alt);
+    }
+  }
+
+  // model.py:72: linear_input_act(mlp_out, mlp, "swiglu", residual=out, ones) -
+  // addcmul(attn_out, swiglu_out, 1) in bf16, one rounding on the product.
+  at::Tensor mlp_act = block.mlp_out.forward_swiglu(mlp);
+  out = at::addcmul(out, mlp_act, at::ones_like(out.slice(-1, 0, 1)));
+  if (label == "dbg_image_b0") {
+    dbg(label + ".mlp_act", mlp_act);
+    dbg(label + ".out_total", out);
+  }
+
+  // model.py:75-76: each span's gate lands in place over its rows.
+  for (const auto &span : spans) {
+    x.slice(1, std::get<0>(span), std::get<1>(span))
+        .addcmul_(out.slice(1, std::get<0>(span), std::get<1>(span)), std::get<4>(span));
+  }
+  dbg(label, x);
+  return x;
+}
+
+at::Tensor Flux3DiT::forward(const at::Tensor &x, const at::Tensor &t,
+                             const at::Tensor &context, const std::vector<double> &sigmas,
+                             const std::vector<at::Tensor> &ref_latents) const {
+  const int64_t B = x.size(0), H = x.size(-2), W = x.size(-1);
+  const at::TensorOptions bf16 =
+      at::TensorOptions().dtype(at::kBFloat16).device(x.device());
+  dbg("dbg_forward_start", at::zeros({1}, bf16));
+
+  // model.py:164-169: the flow map embeds the sigma this step jumps to; the schedule
+  // indexes are read off the sampler's own sigmas tensor.
+  at::Tensor vec_target;
+  if (!sigmas.empty()) {
+    std::vector<float> f(sigmas.begin(), sigmas.end());
+    at::Tensor sample_sigmas = at::tensor(f, at::TensorOptions().dtype(at::kFloat).device(x.device()));
+    const int64_t i = (sample_sigmas - t[0]).abs().argmin().item<int64_t>();
+    at::Tensor target = sample_sigmas[std::min(i + 1, sample_sigmas.size(0) - 1)].reshape(1);
+    at::Tensor tet = timestep_embedding(target.to(bf16), 256);
+    dbg("dbg_tet", tet);
+    vec_target = mlp_embed(ref_time_in_1_, ref_time_in_2_, tet);
+    dbg("dbg_ref_t", vec_target);
+  }
+
+  // model.py:126-151 via the flow_map path of extra_conds: the early blocks re-run every
+  // step, with the whole vec (time 0 + vec_target) instead of just vec_target.
+  at::Tensor te0 = timestep_embedding(at::zeros({1}, bf16), 256);
+  dbg("dbg_te0", te0);
+  at::Tensor vec0 = mlp_embed(time_in_1_, time_in_2_, te0);
+  dbg("dbg_time0", vec0);
+  if (vec_target.defined()) vec0 = vec0 + vec_target;
+  dbg("dbg_vec0", vec0);
+  at::Tensor txt = at::linear(context, txt_in_w_);
+  dbg("dbg_txt_in", txt);
+  const auto [t_shift, t_scale, t_gate] = mod3(early_txt_, vec0);
+  {
+    at::Tensor ids = text_ids(txt.size(1));
+    dbg("dbg_txt_ids", ids);
+    at::Tensor pe = rope(ids);
+    const std::vector<std::tuple<int64_t, int64_t, at::Tensor, at::Tensor, at::Tensor>> spans{
+        {0, txt.size(1), t_shift, t_scale, t_gate}};
+    for (size_t bi = 0; bi < txt_blocks_.size(); bi++) {
+      txt = block_forward(txt_blocks_[bi], txt, pe, spans,
+                          "dbg_txt_b" + std::to_string(bi));
+    }
+  }
+
+  at::Tensor refs;
+  at::Tensor ref_pe_ids;
+  if (!ref_latents.empty()) {
+    std::vector<at::Tensor> flat;
+    for (const at::Tensor &ref : ref_latents) {
+      flat.push_back(ref.flatten(2).transpose(1, 2));
+    }
+    refs = at::linear(at::cat(flat, 1), emb_in_cond_);
+    // model.py:115-116: reference i gets l = -1 - i.
+    std::vector<at::Tensor> rids;
+    for (size_t i = 0; i < ref_latents.size(); i++) {
+      rids.push_back(image_ids(ref_latents[i].size(-2), ref_latents[i].size(-1),
+                               -1 - static_cast<int64_t>(i)));
+    }
+    ref_pe_ids = at::cat(rids, 0);
+    const auto [c_shift, c_scale, c_gate] = mod3(early_cond_, vec0);
+    at::Tensor pe = rope(ref_pe_ids);
+    const std::vector<std::tuple<int64_t, int64_t, at::Tensor, at::Tensor, at::Tensor>> spans{
+        {0, refs.size(1), c_shift, c_scale, c_gate}};
+    for (size_t bi = 0; bi < cond_blocks_.size(); bi++) {
+      refs = block_forward(cond_blocks_[bi], refs, pe, spans,
+                           "dbg_image_cond_b" + std::to_string(bi));
+    }
+  }
+
+  // model.py:177-182: the image stream embeds t in the compute dtype; text and
+  // references sit at t = 0.
+  at::Tensor vec = mlp_embed(time_in_1_, time_in_2_,
+                             timestep_embedding(at::cat({t, at::zeros({1}, t.options())})
+                                                    .to(at::kBFloat16),
+                                                256));
+  if (vec_target.defined()) vec = vec + vec_target;
+  at::Tensor vec_img = vec.slice(0, 0, 1), vec_zero = vec.slice(0, 1, 2);
+  dbg("dbg_vec", vec);
+  const auto [i_shift, i_scale, i_gate] = mod3(early_image_, vec_img);
+  dbg("dbg_early_shift", i_shift);
+  dbg("dbg_early_scale", i_scale);
+  dbg("dbg_early_gate", i_gate);
+
+  at::Tensor img = at::linear(x.flatten(2).transpose(1, 2), emb_in_image_);
+  dbg("dbg_img_in", img);
+  {
+    at::Tensor pe = rope(image_ids(H, W, 0));
+    const std::vector<std::tuple<int64_t, int64_t, at::Tensor, at::Tensor, at::Tensor>> spans{
+        {0, H * W, i_shift, i_scale, i_gate}};
+    for (size_t bi = 0; bi < image_blocks_.size(); bi++) {
+      img = block_forward(image_blocks_[bi], img, pe, spans,
+                          "dbg_image_b" + std::to_string(bi));
+    }
+  }
+
+  // model.py:184-194: the joint sequence is [image, image_cond, text], one span per part,
+  // the image span modulated by vec_img and the rest by vec_zero.
+  std::vector<std::tuple<int64_t, int64_t, at::Tensor, at::Tensor, at::Tensor>> spans;
+  std::vector<at::Tensor> id_parts = {image_ids(H, W, 0)};
+  std::vector<at::Tensor> joint_parts = {img};
+  int64_t start = H * W;
+  {
+    const auto [s, sc, g] = mod3(single_image_, vec_img);
+    spans.push_back({0, H * W, s, sc, g});
+  }
+  if (refs.defined()) {
+    const auto [s, sc, g] = mod3(single_cond_, vec_zero);
+    spans.push_back({start, start + refs.size(1), s, sc, g});
+    id_parts.push_back(ref_pe_ids);
+    joint_parts.push_back(refs);
+    start += refs.size(1);
+  }
+  {
+    const auto [s, sc, g] = mod3(single_txt_, vec_zero);
+    spans.push_back({start, start + txt.size(1), s, sc, g});
+  }
+  id_parts.push_back(text_ids(txt.size(1)));
+  joint_parts.push_back(txt);
+  at::Tensor ids_joint = at::cat(id_parts, 0);
+  dbg("dbg_joint_ids", ids_joint);
+  at::Tensor pe = rope(ids_joint);
+  dbg("dbg_span0_shift", std::get<2>(spans[0]));
+  dbg("dbg_span0_scale", std::get<3>(spans[0]));
+  dbg("dbg_span0_gate", std::get<4>(spans[0]));
+  dbg("dbg_span_last_shift", std::get<2>(spans.back()));
+  dbg("dbg_span_last_scale", std::get<3>(spans.back()));
+  dbg("dbg_span_last_gate", std::get<4>(spans.back()));
+
+  // model.py:210: torch.cat([img, refs, txt], dim=1).
+  at::Tensor joint = at::cat(joint_parts, 1);
+  for (size_t bi = 0; bi < single_blocks_.size(); bi++) {
+    joint = block_forward(single_blocks_[bi], joint, pe, spans,
+                          "dbg_joint_b" + std::to_string(bi));
+  }
+
+  // LastLayer (flux/layers.py:446-460): adaLN_modulation is Sequential(SiLU, Linear);
+  // shift is the first chunk, scale the second.
+  auto target = at::linear(at::silu(vec_img), final_ada_).chunk(2, -1);
+  at::Tensor out = adaln(joint.slice(1, 0, H * W), target[1], target[0], config_.eps);
+  out = at::linear(out, final_lin_);
+  return out.transpose(1, 2).reshape({B, config_.in_channels, H, W});
+}
+
+}  // namespace draw

@@ -70,4 +70,31 @@ std::vector<int32_t> tokenize_prompt_with_image(const Qwen2Tokenizer &tok,
   return tok.encode(escape_important(out));
 }
 
+Flux3Prompt flux3_tokenize(const Qwen2Tokenizer &tok, const std::string &prompt) {
+  // qwen3vl.py:169-190: a prompt that already opens a turn skips the template entirely,
+  // and an empty prompt stays empty (prevent_empty_text defaults false here).
+  std::string text = prompt;
+  if (text.rfind("<|im_start|>", 0) != 0) {
+    const char *tmpl = "<|im_start|>user\n{}<|im_end|>\n<|im_start|>assistant\n";
+    const std::size_t at = std::string(tmpl).find("{}");
+    std::string out;
+    out.reserve(std::string(tmpl).size() + text.size());
+    out.append(tmpl, 0, at);
+    out += text;
+    out.append(tmpl, at + 2, std::string::npos);
+    text = std::move(out);
+  }
+  Flux3Prompt p;
+  p.ids = tok.encode(escape_important(text));
+  p.real_len = static_cast<int64_t>(p.ids.size());
+  // flux.py:214: pad 151643 up to the next multiple of 80.
+  const size_t pad = (80 - p.ids.size() % 80) % 80;
+  p.ids.insert(p.ids.end(), pad, kEndOfText);
+  return p;
+}
+
+at::Tensor flux3_context(const TEOutput &out) {
+  return out.prelayers.movedim(1, 2).flatten(2);
+}
+
 }  // namespace draw
