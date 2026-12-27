@@ -10,6 +10,7 @@
 
 #include <nlohmann/json.hpp>
 
+#include "kitchen_attn.h"
 #include "ops.h"
 
 namespace draw {
@@ -98,6 +99,19 @@ Flux3DiT::Flux3DiT(const Flux3Config &config, at::Device device, const SafeFile 
     // QKNorm stores its scales under ".scale", not ".weight" (model.py:19-20).
     b.norm_q = load_bf16(weights, p + ".norm.query_norm.scale", device);
     b.norm_k = load_bf16(weights, p + ".norm.key_norm.scale", device);
+    // attention.py:90-102: a comfy_attention.config blob selects the attention function;
+    // comfy_kitchen_int8 lands on the SAGE kernel when it is available on this device.
+    if (weights.has(p + ".comfy_attention.config")) {
+      const at::Tensor blob = weights.load(p + ".comfy_attention.config").cpu();
+      const std::string conf(static_cast<const char *>(blob.const_data_ptr()),
+                             static_cast<const char *>(blob.const_data_ptr()) + blob.numel());
+      const nlohmann::json j = nlohmann::json::parse(conf);
+      if (j.value("attention", "") == "comfy_kitchen_int8") {
+        TORCH_CHECK(kitchen_int8_attention_is_available(),
+                    "checkpoint wants comfy_kitchen_int8 attention but it is unavailable");
+        b.kitchen_attention = true;
+      }
+    }
     return b;
   };
   for (int i = 0; i < config.depth; i++) {
@@ -185,15 +199,25 @@ at::Tensor Flux3DiT::block_forward(
     dbg(label + ".k_rope", k);
   }
 
-  // model.py:70: optimized_attention over the whole joint sequence, comfy.ops backend
-  // order (SdpPriority) since these calls are far above the 128K small-input branch.
-  at::Tensor qs = q.permute({0, 2, 1, 3});
-  at::Tensor ks = k.permute({0, 2, 1, 3});
-  at::Tensor vs = v.permute({0, 2, 1, 3});
-  SdpPriority comfy_order(qs.numel());
-  at::Tensor o = at::scaled_dot_product_attention(qs, ks, vs, std::nullopt, 0.0, false,
-                                                  std::nullopt, false);
-  at::Tensor merged = o.permute({0, 2, 1, 3}).reshape({B, N, heads * hd});
+  at::Tensor merged;
+  if (block.kitchen_attention) {
+    // attention.py:671-686 attention_comfy_kitchen_int8: (B, N, H, Dh) views transpose
+    // to (B, H, N, Dh) and go through the SAGE kernel; no SdpPriority - the reference
+    // never reaches torch SDPA on this path.
+    at::Tensor o = kitchen_int8_attention(q.transpose(1, 2), k.transpose(1, 2),
+                                          v.transpose(1, 2));
+    merged = o.transpose(1, 2).reshape({B, N, heads * hd});
+  } else {
+    // model.py:70: optimized_attention over the whole joint sequence, comfy.ops backend
+    // order (SdpPriority) since these calls are far above the 128K small-input branch.
+    at::Tensor qs = q.permute({0, 2, 1, 3});
+    at::Tensor ks = k.permute({0, 2, 1, 3});
+    at::Tensor vs = v.permute({0, 2, 1, 3});
+    SdpPriority comfy_order(qs.numel());
+    at::Tensor o = at::scaled_dot_product_attention(qs, ks, vs, std::nullopt, 0.0, false,
+                                                    std::nullopt, false);
+    merged = o.permute({0, 2, 1, 3}).reshape({B, N, heads * hd});
+  }
   at::Tensor out = block.attn_out.forward(merged);
   if (label == "dbg_image_b0") {
     dbg(label + ".attn", merged);
@@ -203,8 +227,9 @@ at::Tensor Flux3DiT::block_forward(
       at::globalContext().setSDPPriorityOrder({be});
       at::Tensor alt;
       try {
-        at::Tensor ob = at::scaled_dot_product_attention(qs, ks, vs, std::nullopt, 0.0,
-                                                         false, std::nullopt, false);
+        at::Tensor ob = at::scaled_dot_product_attention(
+            q.permute({0, 2, 1, 3}), k.permute({0, 2, 1, 3}), v.permute({0, 2, 1, 3}),
+            std::nullopt, 0.0, false, std::nullopt, false);
         alt = ob.permute({0, 2, 1, 3}).reshape({B, N, heads * hd});
       } catch (const std::exception &) {
         at::globalContext().setSDPPriorityOrder({1, 2, 0, 3, 4});

@@ -33,7 +33,46 @@ file(GLOB DRAW_CORE_SRC CONFIGURE_DEPENDS ${CMAKE_SOURCE_DIR}/src/*.cpp)
 file(GLOB DRAW_CORE_CUDA CONFIGURE_DEPENDS ${CMAKE_SOURCE_DIR}/src/*.cu)
 list(REMOVE_ITEM DRAW_CORE_SRC ${CMAKE_SOURCE_DIR}/src/main.cpp)
 
+# The comfy_kitchen SAGE INT8 attention (third_party/comfy-kitchen, Apache-2.0): FLUX.3
+# Klein's checkpoint dispatches most blocks through it, and its int8 quantization is
+# numerically unlike any fp32 SDPA, so the bit-level gate needs this exact kernel family.
+# Upstream requires CUDA >= 12.8 (float_utils.cuh gates its vectorized loads on it), so
+# these objects compile with the dedicated toolkit under ~/apps/cuda-12.8, out of band of
+# the 12.6 nvcc that builds kernels.cu - the two toolkits must never mix. Upstream flags
+# (cuda/CMakeLists.txt:81-109) including --use_fast_math, which must not leak into our
+# own kernels either.
+set(KITCHEN_DIR ${CMAKE_SOURCE_DIR}/third_party/comfy-kitchen/comfy_kitchen/backends/cuda)
+file(GLOB KITCHEN_SAGE_SRC CONFIGURE_DEPENDS ${KITCHEN_DIR}/sage_attention/*.cu)
+# turing_dense.cu reaches into the shared cublas int8 gemm helper.
+list(APPEND KITCHEN_SAGE_SRC ${KITCHEN_DIR}/ops/cublas_gemm_int8.cu)
+set(KITCHEN_NVCC "$ENV{HOME}/apps/cuda-12.8/bin/nvcc")
+set(KITCHEN_FLAGS
+  -O3 --use_fast_math -std=c++17 -arch=sm_89 -include assert.h
+  -U__CUDA_NO_HALF_OPERATORS__ -U__CUDA_NO_HALF_CONVERSIONS__
+  -U__CUDA_NO_BFLOAT16_OPERATORS__ -U__CUDA_NO_BFLOAT16_CONVERSIONS__
+  -U__CUDA_NO_BFLOAT162_OPERATORS__ -U__CUDA_NO_BFLOAT162_CONVERSIONS__
+  --expt-relaxed-constexpr --expt-extended-lambda --compress-mode=size --diag-suppress=177
+  -I${KITCHEN_DIR})
+set(KITCHEN_OBJS)
+foreach(src ${KITCHEN_SAGE_SRC})
+  get_filename_component(obj ${src} NAME_WE)
+  set(obj ${CMAKE_BINARY_DIR}/kitchen_sage/${obj}.o)
+  add_custom_command(OUTPUT ${obj}
+    COMMAND ${CMAKE_COMMAND} -E make_directory ${CMAKE_BINARY_DIR}/kitchen_sage
+    COMMAND ${KITCHEN_NVCC} ${KITCHEN_FLAGS} -c ${src} -o ${obj}
+    DEPENDS ${src}
+    VERBATIM)
+  list(APPEND KITCHEN_OBJS ${obj})
+endforeach()
+set(KITCHEN_ARCHIVE ${CMAKE_BINARY_DIR}/libkitchen_sage.a)
+add_custom_command(OUTPUT ${KITCHEN_ARCHIVE}
+  COMMAND ar rcs ${KITCHEN_ARCHIVE} ${KITCHEN_OBJS}
+  DEPENDS ${KITCHEN_OBJS}
+  VERBATIM)
+add_custom_target(kitchen_sage ALL DEPENDS ${KITCHEN_ARCHIVE})
+
 add_library(draw_core STATIC ${DRAW_CORE_SRC} ${DRAW_CORE_CUDA})
+add_dependencies(draw_core kitchen_sage)
 if(DRAW_CORE_CUDA AND CMAKE_CUDA_COMPILER)
   set_target_properties(draw_core PROPERTIES CUDA_ARCHITECTURES "61;89")
 endif()
@@ -53,10 +92,11 @@ target_include_directories(draw_core PUBLIC
   ${CMAKE_SOURCE_DIR}/third_party/stb
   ${CMAKE_SOURCE_DIR}/third_party/cutlass/include
   ${CMAKE_SOURCE_DIR}/third_party/cutlass_extensions)
-target_link_libraries(draw_core PUBLIC ${TORCH_LIBRARIES} ZLIB::ZLIB)
+target_link_libraries(draw_core PUBLIC ${TORCH_LIBRARIES} ZLIB::ZLIB ${KITCHEN_ARCHIVE})
 target_include_directories(draw_core PUBLIC ${CUDAToolkit_INCLUDE_DIRS})
 target_link_libraries(draw_core PUBLIC CUDA::cublasLt)
 target_compile_options(draw_core PUBLIC -Wall -Wextra -Wno-unused-parameter)
+
 
 add_executable(draw src/main.cpp)
 target_link_libraries(draw PRIVATE draw_core)

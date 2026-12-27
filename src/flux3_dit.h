@@ -51,6 +51,11 @@ class Flux3DiT {
   struct Block {
     QuantLinear qkv, attn_out, mlp_in, mlp_out;
     at::Tensor norm_q, norm_k;
+    // The checkpoint's comfy_attention.config blob ({"attention": "comfy_kitchen_int8"}):
+    // ComfyUI dispatches these blocks through comfy_kitchen's SAGE INT8 kernel, whose
+    // quantized math no fp32 SDPA can reproduce bitwise. Blocks without the blob (the
+    // early txt/image_cond blocks) run plain SDPA exactly as the reference does.
+    bool kitchen_attention = false;
   };
   /** model.py:54-77. spans: (start, end, shift, scale, gate) row ranges over x;
    *  label names the bisect probe files. */

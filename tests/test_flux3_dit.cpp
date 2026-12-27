@@ -45,19 +45,18 @@ TEST_CASE("one flux3 DiT forward matches ComfyUI's capture bitwise") {
   REQUIRE(ctx.sizes() == std::vector<int64_t>({1, 80, 20480}));
 
   // The first and the last sampler forward; every intermediate step shares the code path.
-  for (const char *step : {"0", "15"}) {
-    at::Tensor x = fx.load(std::string("x") + step).to(at::kBFloat16).cuda();
-    at::Tensor t = fx.load(std::string("t") + step).cuda();
+  for (const std::string step : {"0", "15"}) {
+    at::Tensor x = fx.load("x" + step).to(at::kBFloat16).cuda();
+    at::Tensor t = fx.load("t" + step).cuda();
     REQUIRE(x.sizes() == std::vector<int64_t>({1, 128, 64, 64}));
     REQUIRE(drawtest::dtype_str(t.scalar_type()) == "Float");
     at::Tensor out = dit().forward(x, t, ctx, sigmas);
     REQUIRE(out.sizes() == std::vector<int64_t>({1, 128, 64, 64}));
     // The fixture holds the fp32 copy of the reference's bf16 output; the cast back is
     // exact, so bitwise equality is the gate.
-    const double e = drawtest::rel_err(out.cpu().to(at::kFloat),
-                                       fx.load(std::string("out") + step));
+    const double e = drawtest::rel_err(out.cpu().to(at::kFloat), fx.load("out" + step));
     MESSAGE("step " << step << " rel err = " << e);
-    CHECK(out.cpu().to(at::kFloat).equal(fx.load(std::string("out") + step)));
+    CHECK(out.cpu().to(at::kFloat).equal(fx.load("out" + step)));
   }
 }
 
@@ -69,16 +68,37 @@ TEST_CASE("16 euler steps from the fixture noise reproduce the clean latent bitw
   at::Tensor ctx = fx.load("ctx0").cuda();
 
   int calls = 0;
+  std::vector<at::Tensor> step_inputs;
   const draw::DenoiseFn denoise = [&](const at::Tensor &x, double sigma,
                                       const at::Tensor &c) {
     calls++;
+    step_inputs.push_back(x.to(at::kBFloat16).cpu());
     at::Tensor t = at::tensor({sigma}, x.options());
-    return dit().forward(x.to(at::kBFloat16), t, c, sigmas);
+    at::Tensor out = dit().forward(x.to(at::kBFloat16), t, c, sigmas);
+    // CONST.calculate_denoised, exactly what the production denoise closure folds in.
+    return x - out.to(at::kFloat) * sigma;
   };
   // cfg = 1.0: the single-forward path, one DiT call per step.
   at::Tensor latent = draw::sample(denoise, ctx, ctx, noise, sigmas, 1.0);
   REQUIRE(calls == 16);
   REQUIRE(drawtest::dtype_str(latent.scalar_type()) == "Float");
+  // The loop's evolved state feeds the next forward: each step's input must be bitwise
+  // the reference's (x_i is the fp32 copy of the reference's bf16 diffusion input).
+  int first_bad = -1;
+  double first_err = 0.0;
+  for (int i = 0; i < 16; i++) {
+    at::Tensor want = fx.load("x" + std::to_string(i));
+    if (!step_inputs[i].to(at::kFloat).equal(want)) {
+      if (first_bad < 0) {
+        first_bad = i;
+        first_err = drawtest::rel_err(step_inputs[i].to(at::kFloat), want);
+      }
+    }
+  }
+  if (first_bad >= 0) {
+    MESSAGE("loop state first diverges at step " << first_bad << ", rel err " << first_err);
+  }
+  CHECK(first_bad == -1);
   const double e = drawtest::rel_err(latent.cpu(), fx.load("latent_raw"));
   MESSAGE("latent rel err = " << e);
   CHECK(latent.cpu().equal(fx.load("latent_raw")));
