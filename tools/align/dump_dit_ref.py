@@ -154,12 +154,18 @@ def main():
     latent = torch.zeros([1, 64, 64, 64], dtype=torch.float32, device="cpu")
     noise = comfy.sample.prepare_noise(latent, wf_seed)
     diffusion_model = patcher.get_model_object("diffusion_model")
+    # The sampler's pre_run re-enables the prefix cache, but this fixture pins the
+    # full-sequence forward (the no-cache semantics) - since 1d61dcc3 a cache-on run
+    # would capture the split passes instead. Block the selection outright.
+    orig_can = qm.QwenImage21Transformer2DModel.can_cache_prefix
+    qm.QwenImage21Transformer2DModel.can_cache_prefix = lambda self, to: False
     print("prefix_cache_enabled:", getattr(diffusion_model, "prefix_cache_enabled", None))
     with torch.no_grad():
         comfy.sample.sample(patcher, noise=noise, steps=args.steps, cfg=wf_cfg,
                             sampler_name="euler", scheduler="simple",
                             positive=pos, negative=neg, latent_image=latent,
                             denoise=1.0, seed=wf_seed)
+    qm.QwenImage21Transformer2DModel.can_cache_prefix = orig_can
     print("n_forwards:", fwd_n[0])
     print("prefix_cache after:", getattr(diffusion_model, "prefix_cache", None) is not None)
 

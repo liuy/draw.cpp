@@ -211,7 +211,7 @@ DiT::Sequence DiT::build_sequence(const at::Tensor &x, const at::Tensor &context
 }
 
 at::Tensor DiT::attention(const Block &block, const at::Tensor &x, const at::Tensor &pe,
-                          const std::vector<Segment> &segments) const {
+                          const std::vector<Segment> &segments, at::Tensor *kv_out) const {
   const int64_t B = x.size(0), N = x.size(1);
   const int heads = config_.heads, hd = config_.head_dim;
 
@@ -222,6 +222,12 @@ at::Tensor DiT::attention(const Block &block, const at::Tensor &x, const at::Ten
   at::Tensor v = parts[2].reshape({B, N, heads, hd});
 
   std::tie(q, k) = rms_rope(q, k, pe, block.norm_q, block.norm_k, config_.eps);
+
+  if (kv_out != nullptr) {
+    // model.py:226: the cache payload is stack([k, v], 1) - batch first, so the unbound
+    // views keep per-(token, head) rows.
+    *kv_out = at::stack({k, v}, 1);
+  }
 
   // block_causal_attention (model.py:170-172): one SDPA per segment, K/V cut at the
   // segment's own end so no segment can see a later token. The backend order follows
@@ -242,6 +248,32 @@ at::Tensor DiT::attention(const Block &block, const at::Tensor &x, const at::Ten
     outs.push_back(o.permute({0, 2, 1, 3}).reshape({B, seg.end - seg.start, heads * hd}));
   }
   at::Tensor merged = outs.size() == 1 ? outs[0] : at::cat(outs, 1);
+  return block.to_out.forward(merged);
+}
+
+at::Tensor DiT::attention_cached(const Block &block, const at::Tensor &x, const at::Tensor &pe,
+                                 const at::Tensor &prefix_kv) const {
+  const int64_t B = x.size(0), N = x.size(1);
+  const int heads = config_.heads, hd = config_.head_dim;
+
+  at::Tensor qkv = block.qkv(x);
+  auto parts = qkv.chunk(3, -1);
+  at::Tensor q = parts[0].reshape({B, N, heads, hd});
+  at::Tensor k = parts[1].reshape({B, N, heads, hd});
+  at::Tensor v = parts[2].reshape({B, N, heads, hd});
+
+  std::tie(q, k) = rms_rope(q, k, pe, block.norm_q, block.norm_k, config_.eps);
+
+  // prefix_cached_attention (model.py:239-246): target-only queries, so block-causal
+  // collapses to one full SDPA over [cached prefix K/V, target K/V]. cat materialises
+  // the (B, N, H, D) rows so the transposed SDPA view has the reference's strides.
+  at::Tensor ks = at::cat({prefix_kv.select(1, 0), k}, 1).permute({0, 2, 1, 3});
+  at::Tensor vs = at::cat({prefix_kv.select(1, 1), v}, 1).permute({0, 2, 1, 3});
+  at::Tensor qs = q.permute({0, 2, 1, 3});
+  SdpPriority comfy_order(qs.numel());
+  at::Tensor o = at::scaled_dot_product_attention(qs, ks, vs, std::nullopt, 0.0, false,
+                                                  std::nullopt, false);
+  at::Tensor merged = o.permute({0, 2, 1, 3}).reshape({B, N, heads * hd});
   return block.to_out.forward(merged);
 }
 
@@ -269,7 +301,7 @@ at::Tensor DiT::gated_residual(const at::Tensor &x, const at::Tensor &y,
 
 at::Tensor DiT::forward(const at::Tensor &x, const at::Tensor &t, const at::Tensor &context,
                         const std::vector<at::Tensor> &ref_latents,
-                        const std::vector<int> &image_slots) const {
+                        const std::vector<int> &image_slots, PrefixKV *cache) const {
   const int64_t B = x.size(0), H = x.size(-2), W = x.size(-1);
   const at::ScalarType dtype = x.scalar_type();
   Sequence seq = build_sequence(x, context, ref_latents, image_slots);
@@ -300,35 +332,98 @@ at::Tensor DiT::forward(const at::Tensor &x, const at::Tensor &t, const at::Tens
   const auto tick = [] { return std::chrono::steady_clock::now(); };
   auto t0 = tick();
   sync();
-  at::Tensor hidden = seq.hidden;
-  sync();
   const double bs_ms = ms_since_(t0);
   auto tb = tick();
   double attn_ms = 0, mlp_ms = 0;
-  for (const Block &block : blocks_) {
-    sync();
-    auto ta = tick();
-    hidden = gated_residual(
-        hidden,
-        attention(block, modulated_norm(hidden, scale1, prefix_len, zero), seq.pe, seq.segments),
-        gate1, prefix_len);
-    sync();
-    attn_ms += ms_since_(ta);
-    auto tm = tick();
-    at::Tensor normed = modulated_norm(hidden, scale2, prefix_len, zero);
+
+  // The MLP half of one block, shared by all three forward modes.
+  const auto mlp_residual = [&](const Block &block, const at::Tensor &h, int64_t plen) {
     // SwiGLUFeedForward.forward (model.py:62-64): the SiLU gate is folded into the down
     // projection's input quantizer.
-    hidden = gated_residual(hidden, block.out.forward_swiglu(block.gate_up.forward(normed)), gate2,
-                            prefix_len);
-    sync();
-    mlp_ms += ms_since_(tm);
+    return gated_residual(h, block.out.forward_swiglu(block.gate_up.forward(
+                                  modulated_norm(h, scale2, plen, zero))),
+                          gate2, plen);
+  };
+
+  at::Tensor hidden = seq.hidden;
+  int64_t out_prefix = prefix_len;  // rows the tail drops (none once the prefix is split off)
+  const bool split = cache != nullptr && prefix_len > 0;
+  if (split) {
+    // model.py:489-507: the cache holds one slot per conditioning; a hit runs the target
+    // rows only. The prefix K/V are step-independent (t = 0 modulation), so the fill on
+    // the first call of a run serves every later step.
+    TORCH_CHECK(!cache->valid || (cache->prefix_len == prefix_len &&
+                                  cache->layers.size() == blocks_.size() &&
+                                  (cache->layers.empty() || cache->layers.front().size(0) == B)),
+                "prefix KV cache does not match this forward's sequence");
+    if (!cache->valid) {
+      at::Tensor pstates = seq.hidden.slice(1, 0, prefix_len);
+      at::Tensor ppe = seq.pe.slice(1, 0, prefix_len);
+      // model.py:520: the prefix pass sees every segment except the target's own.
+      std::vector<Segment> psegments(seq.segments.begin(), seq.segments.end() - 1);
+      cache->layers.assign(blocks_.size(), at::Tensor());
+      for (size_t i = 0; i < blocks_.size(); i++) {
+        const Block &block = blocks_[i];
+        const int64_t plen = pstates.size(1);
+        sync();
+        auto ta = tick();
+        pstates = gated_residual(
+            pstates,
+            attention(block, modulated_norm(pstates, scale1, plen, zero), ppe, psegments,
+                      &cache->layers[i]),
+            gate1, plen);
+        sync();
+        attn_ms += ms_since_(ta);
+        auto tm = tick();
+        pstates = mlp_residual(block, pstates, plen);
+        sync();
+        mlp_ms += ms_since_(tm);
+      }
+      cache->prefix_len = prefix_len;
+      cache->valid = true;
+    }
+    hidden = seq.hidden.slice(1, prefix_len);
+    at::Tensor pe = seq.pe.slice(1, prefix_len);
+    for (size_t i = 0; i < blocks_.size(); i++) {
+      const Block &block = blocks_[i];
+      sync();
+      auto ta = tick();
+      hidden = gated_residual(
+          hidden,
+          attention_cached(block, modulated_norm(hidden, scale1, 0, zero), pe,
+                           cache->layers[i]),
+          gate1, 0);
+      sync();
+      attn_ms += ms_since_(ta);
+      auto tm = tick();
+      hidden = mlp_residual(block, hidden, 0);
+      sync();
+      mlp_ms += ms_since_(tm);
+    }
+    out_prefix = 0;
+  } else {
+    for (const Block &block : blocks_) {
+      sync();
+      auto ta = tick();
+      hidden = gated_residual(
+          hidden,
+          attention(block, modulated_norm(hidden, scale1, prefix_len, zero), seq.pe,
+                    seq.segments),
+          gate1, prefix_len);
+      sync();
+      attn_ms += ms_since_(ta);
+      auto tm = tick();
+      hidden = mlp_residual(block, hidden, prefix_len);
+      sync();
+      mlp_ms += ms_since_(tm);
+    }
   }
   auto t_tail = tick();
   // LastLayer.forward (model.py:157-161): scale only, and only for the target rows; the
   // shift is zeros_like(scale[:1]) there — [1, 1, D], same rank as x, never a 4-D broadcast.
   at::Tensor scale = at::linear(at::silu(temb.slice(0, 0, temb.size(0) - 1)), norm_out_w_)
                          .unsqueeze(1);
-  hidden = adaln(hidden.slice(1, prefix_len, hidden.size(1)), scale, at::zeros_like(scale),
+  hidden = adaln(hidden.slice(1, out_prefix, hidden.size(1)), scale, at::zeros_like(scale),
                  config_.eps);
   hidden = at::linear(hidden, proj_out_w_);
   sync();

@@ -588,8 +588,14 @@ at::Tensor QuantLinear::forward_swiglu(const at::Tensor &x) const {
   const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
   at::Tensor q = at::empty({m, k}, x.options().dtype(at::kChar));
   at::Tensor x_scale = at::empty({m, 1}, x.options().dtype(at::kFloat));
-  if (k == 12288 && group == 256 && x.is_contiguous() && w.is_contiguous() &&
-      cuda_has_bf16_mma(x.device().index())) {
+  // The fused kernel's mma.sync rotate is bitwise the cuBLAS bmm only on the
+  // large-M kernel; below m*48 ~ 2784 (measured switch zone on sm_89) cuBLAS picks a
+  // different algo for the (m*48, 256) @ (256, 256) rotate and the fused order stops
+  // matching the reference. The prefix-KV prefix pass feeds 52-row tensors, so keep
+  // those on the ATen-mirror branch, which calls the very same matmul.
+  const bool fused_rotate_safe = m * (k / group) >= 4096;
+  if (fused_rotate_safe && k == 12288 && group == 256 && x.is_contiguous() &&
+      w.is_contiguous() && cuda_has_bf16_mma(x.device().index())) {
     draw_swiglu_quant_fused(x2d.const_data_ptr(),
                             hadamard_t(group, x.device(), x.scalar_type()).const_data_ptr(),
                             q.data_ptr(), x_scale.data_ptr(), m, stream);

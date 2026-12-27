@@ -50,6 +50,18 @@ struct Segment {
   at::Tensor mask;  // bool [end-start, end]; undefined means fully visible
 };
 
+/** The prefix K/V cache (model.py's PoseBranchCache slots, default dtype): one entry per
+ *  block holding stack([k, v], dim=1) over the prefix rows - text plus reference images,
+ *  the step-independent part that modulates from t = 0. One slot per distinct
+ *  conditioning; the values are raw bf16 both through put and take, so the store device
+ *  is a performance choice only. */
+struct PrefixKV {
+  /** Per block: [B, 2, prefix_len, heads, head_dim]. */
+  std::vector<at::Tensor> layers;
+  int64_t prefix_len = 0;
+  bool valid = false;
+};
+
 /**
  * The causal mask for a text segment: True means "this query may attend this key". Keys run
  * over the whole sequence built so far, so the diagonal offset is the segment's start
@@ -80,10 +92,15 @@ class DiT {
                           const std::vector<at::Tensor> &ref_latents,
                           const std::vector<int> &image_slots) const;
 
-  /** x [B,in_ch,H,W] bf16, t [B] (the sigma itself), context [B,S,ctx_dim] fp32 or bf16. */
+  /** x [B,in_ch,H,W] bf16, t [B] (the sigma itself), context [B,S,ctx_dim] fp32 or bf16.
+   *  With a cache: the first call computes the prefix pass (text + reference rows, all
+   *  segments but the target) and fills it, then every call runs the target rows against
+   *  the cached prefix K/V - the 1d61dcc3 split. Without one: the full-sequence forward
+   *  (the 0.36.0 semantics, which the alignment fixtures still pin). */
   at::Tensor forward(const at::Tensor &x, const at::Tensor &t, const at::Tensor &context,
                      const std::vector<at::Tensor> &ref_latents = {},
-                     const std::vector<int> &image_slots = {}) const;
+                     const std::vector<int> &image_slots = {},
+                     PrefixKV *cache = nullptr) const;
 
   const DiTConfig &config() const { return config_; }
 
@@ -100,8 +117,16 @@ class DiT {
     }
   };
 
+  /** One attention: per-segment block-causal SDPA over the pass's own rows. kv_out, when
+   *  set, receives stack([k, v], 1) of the pass's rope'd K and raw V (model.py's
+   *  cache.put payload). */
   at::Tensor attention(const Block &block, const at::Tensor &x, const at::Tensor &pe,
-                       const std::vector<Segment> &segments) const;
+                       const std::vector<Segment> &segments,
+                       at::Tensor *kv_out = nullptr) const;
+  /** Target rows against the cached prefix: one full SDPA over cat([prefix_k, k], 1)
+   *  (model.py's prefix_cached_attention). */
+  at::Tensor attention_cached(const Block &block, const at::Tensor &x, const at::Tensor &pe,
+                              const at::Tensor &prefix_kv) const;
   at::Tensor modulated_norm(const at::Tensor &x, const std::pair<at::Tensor, at::Tensor> &scale,
                             int64_t prefix_len, const at::Tensor &zero) const;
   static at::Tensor gated_residual(const at::Tensor &x, const at::Tensor &y,

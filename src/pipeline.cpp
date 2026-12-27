@@ -321,9 +321,16 @@ GenResult Pipeline::generate(const SampleParams &params) {
   // diffusion model consumes it cast like everything else.
   std::vector<at::Tensor> ref_latents;
   if (has_ref) ref_latents.push_back(QwenImage21Latent::process_in(ref_latent_raw).to(at::kBFloat16));
+  // One prefix-KV slot per CFG branch (model_base.py's current_patcher keeps one PoseBranchCache
+  // slot per distinct conditioning for the sampling run): the contexts are distinct
+  // allocations that live through generate(), so the data pointer tells the branches
+  // apart inside the sampler's uniform denoise callback.
+  PrefixKV pos_cache, neg_cache;
   auto denoise = [&](const at::Tensor &x, double sigma, const at::Tensor &ctx) {
     at::Tensor t = at::tensor({sigma}, x.options());
-    at::Tensor out = dit_->forward(x.to(at::kBFloat16), t, ctx.to(at::kBFloat16), ref_latents, slots);
+    PrefixKV &cache = ctx.const_data_ptr() == ctx_pos.const_data_ptr() ? pos_cache : neg_cache;
+    at::Tensor out = dit_->forward(x.to(at::kBFloat16), t, ctx.to(at::kBFloat16), ref_latents,
+                                   slots, &cache);
     if (dump_steps != nullptr) {
       const std::string tag = std::to_string(forward_index);
       std::map<std::string, at::Tensor> tensors{{"x", x.cpu()}, {"t", t.cpu()},

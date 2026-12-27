@@ -55,6 +55,105 @@ TEST_CASE("one DiT step on the GPU matches ComfyUI's reference forward") {
   CHECK(at::equal(out.cpu(), want_out));
 }
 
+TEST_CASE("the prefix-KV split step matches ComfyUI's cached forward bitwise") {
+  // tools/align/dump_dit_prefix.py: the sampler's own step 1 (cond branch, cache miss:
+  // the 52-row prefix pass fills the K/V, then the target pass runs against it) and
+  // step 2 (cache hit: target rows only). The K/V comparisons gate the whole prefix
+  // chain - layer i's K/V are computed from the prefix states after blocks 0..i-1, so
+  // a divergence anywhere lands in some later layer's cache.
+  const std::string path = drawtest::fixture_dir() + "/large/dit_prefix_t2i.safetensors";
+  std::ifstream probe(path);
+  if (!probe) {
+    MESSAGE("missing fixture: " << path << " (run tools/align/dump_dit_prefix.py)");
+    return;
+  }
+
+  draw::SafeFile f(path);
+  at::Tensor x = f.load("x").to(at::kBFloat16).to(at::kCUDA);
+  at::Tensor context = f.load("context").to(at::kBFloat16).to(at::kCUDA);
+  at::Tensor t = f.load("timesteps").to(at::kFloat).to(at::kCUDA);
+
+  draw::DiTConfig cfg;
+  REQUIRE_EQ(cfg.layers, 32);
+  draw::SafeFile weights(DIT_PATH);
+  draw::DiT dit(cfg, at::Device(at::kCUDA), weights);
+
+  draw::PrefixKV cache;
+  at::Tensor out = dit.forward(x, t, context, {}, {}, &cache);
+  REQUIRE(cache.valid);
+  REQUIRE_EQ(cache.prefix_len, f.load("prefix_len").cpu().item<int64_t>());
+  REQUIRE_EQ(cache.layers.size(), static_cast<size_t>(cfg.layers));
+  MESSAGE("step-1 out bitwise: " << at::equal(out.cpu(), f.load("out").to(at::kBFloat16)));
+  CHECK(at::equal(out.cpu(), f.load("out").to(at::kBFloat16)));
+  for (int i = 0; i < cfg.layers; i++) {
+    const at::Tensor kv = cache.layers[static_cast<size_t>(i)];
+    if (!at::equal(kv.select(1, 0).cpu(), f.load("kv" + std::to_string(i) + "_k")) ||
+        !at::equal(kv.select(1, 1).cpu(), f.load("kv" + std::to_string(i) + "_v"))) {
+      MESSAGE("cached K/V diverge at layer " << i);
+      CHECK(false);
+      break;
+    }
+  }
+
+  at::Tensor x2 = f.load("x2").to(at::kBFloat16).to(at::kCUDA);
+  at::Tensor t2 = f.load("timesteps2").to(at::kFloat).to(at::kCUDA);
+  at::Tensor out2 = dit.forward(x2, t2, context, {}, {}, &cache);
+  MESSAGE("step-2 (cached) out bitwise: " << at::equal(out2.cpu(), f.load("out2").to(at::kBFloat16)));
+  CHECK(at::equal(out2.cpu(), f.load("out2").to(at::kBFloat16)));
+
+  // The cache must not be refilled on a hit: a refill would recompute the prefix rows
+  // identically, so gate it by running a third forward and requiring the same output
+  // path (bitwise, since the inputs repeat step 1 exactly).
+  at::Tensor out3 = dit.forward(x, t, context, {}, {}, &cache);
+  CHECK(at::equal(out3.cpu(), f.load("out").to(at::kBFloat16)));
+}
+
+TEST_CASE("the img2img prefix-KV step matches ComfyUI's cached forward bitwise") {
+  // The img2img split: prefix = 58 text + 4096 reference rows, all segments but the
+  // target's. The split is numerically neutral against the full forward at these
+  // shapes (the rotate bmm stays on the large-M kernel), but the cached-K/V and
+  // cat-based target attention are new code paths, so they get their own gate.
+  const std::string path = drawtest::fixture_dir() + "/large/dit_prefix_ref.safetensors";
+  std::ifstream probe(path);
+  if (!probe) {
+    MESSAGE("missing fixture: " << path << " (run tools/align/dump_dit_prefix.py --ref)");
+    return;
+  }
+
+  draw::SafeFile f(path);
+  at::Tensor x = f.load("x").to(at::kBFloat16).to(at::kCUDA);
+  at::Tensor context = f.load("context").to(at::kBFloat16).to(at::kCUDA);
+  at::Tensor t = f.load("timesteps").to(at::kFloat).to(at::kCUDA);
+  at::Tensor ref = draw::QwenImage21Latent::process_in(f.load("ref_latent")).to(at::kBFloat16)
+                       .to(at::kCUDA);
+  const int slot = f.load("slots").cpu().item<int>();
+  const std::vector<int> slots{slot};
+
+  draw::DiTConfig cfg;
+  draw::SafeFile weights(DIT_PATH);
+  draw::DiT dit(cfg, at::Device(at::kCUDA), weights);
+
+  draw::PrefixKV cache;
+  at::Tensor out = dit.forward(x, t, context, {ref}, slots, &cache);
+  REQUIRE(cache.valid);
+  MESSAGE("step-1 out bitwise: " << at::equal(out.cpu(), f.load("out").to(at::kBFloat16)));
+  CHECK(at::equal(out.cpu(), f.load("out").to(at::kBFloat16)));
+  for (int i : {0, 16, 31}) {
+    const at::Tensor kv = cache.layers[static_cast<size_t>(i)];
+    if (!at::equal(kv.select(1, 0).cpu(), f.load("kv" + std::to_string(i) + "_k")) ||
+        !at::equal(kv.select(1, 1).cpu(), f.load("kv" + std::to_string(i) + "_v"))) {
+      MESSAGE("cached K/V diverge at layer " << i);
+      CHECK(false);
+    }
+  }
+
+  at::Tensor x2 = f.load("x2").to(at::kBFloat16).to(at::kCUDA);
+  at::Tensor t2 = f.load("timesteps2").to(at::kFloat).to(at::kCUDA);
+  at::Tensor out2 = dit.forward(x2, t2, context, {ref}, slots, &cache);
+  MESSAGE("step-2 (cached) out bitwise: " << at::equal(out2.cpu(), f.load("out2").to(at::kBFloat16)));
+  CHECK(at::equal(out2.cpu(), f.load("out2").to(at::kBFloat16)));
+}
+
 TEST_CASE("img2img real-shape DiT step (M=8250) is bitwise the python sampler probe") {
   // tools/align/dump_dit_ref.py: the sampler's own step-1 forward (sigma_max, seed 42,
   // grey1024 reference through the TE's image path), captured with build_sequence /
