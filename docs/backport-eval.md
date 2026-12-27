@@ -90,13 +90,62 @@ TextGenerate v2、w4a8/w6a8/w3/w5 量化格式、comfy-kitchen 0.2.45 的 ascend
 `int8_linear_modulated`、taesd 预览（taeqi2_1_decoder）。**均不建议移植**：离我们"qwen21 txt2img/
 img2img 位级对齐"的目标面太远，且会拉入对应权重加载面。
 
-## 反向移植动作（本轮）
+## 反向移植动作（第二十三轮：prefix-KV 直接实现）
+
+用户裁决（2026-12-27）：**跟随新栈语义，直接实现 prefix-KV，不做开关**；位级锚迁移到新栈
+（语义拆解见下节）。本轮交付：DiT `PrefixKV` + 拆分前向、VAE conv2d 折叠、全部 fixture 重锚、
+`dump_dit_prefix.py`（拆分路径 fixture）与 `probe_prefix_split.py`（分岔定位工具）。
+
+## 1d61dcc3 语义拆解（第二十三轮实测，供 prefix-KV 实现与后续维护）
+
+**缓存范围**：prefix = 整个非 target 序列（文本 + 全部参考图），不是只有共享模板前缀。
+`prefix_len = hidden.shape[1] - H*W`（model.py:465）；txt2img 验收参数 = 52（pos）/26（neg）
+token，img2img = 52+4096（ref）= 4148+ 文本。**每个 conditioning 一个槽**（`prefix_cache_key`
+= 长度头 + 完整 context + ref latents，cond/uncond 各自一槽，互不复用），**跨步**有效：前缀的
+调制走 t=0 行（`_split_rows` 的 `p[-1:]`），与采样步无关，所以一次填充服务整个 run（25 步 ×
+CFG 两分支各一槽）。cache dtype 默认 = 原样 bf16（put/take 都是纯拷贝，存储位置 GPU/CPU 不影响
+数值）。
+
+**拆分的执行形状**（`_forward`，非命中首步）：序列切两半，每块跑两遍——
+1. prefix pass：`block(prefix_states, mod, prefix_pe, block_causal_attention(segments[:-1], …,
+   cache, i, L), prefix_len=L)`。`segments[:-1]` 丢掉 target 自己的段；文本段照常 causal mask，
+   参考图段 full attention——**与全序列前向里这些段的 SDPA 形状完全一致**。
+   `cache.put(i, stack([k[:, :L], v[:, :L]], 1))`，k 是 rms_rope 之后的。
+2. target pass：`prefix_cached_attention(prefix_k, prefix_v)`——q 只算 target 行（M=H*W），
+   K/V = `cat([prefix_k, k], 1)` 后一次**无 mask 的全 SDPA**（kv 长度 = 全序列长度）。
+命中步（步 2+）：只有 target pass，前缀行完全不再进 hidden 流。
+
+**数值影响来源（txt2img 实测首分歧 = block5 的 MLP 侧，恰好 1 个 bf16 ulp）**：不在 attention
+也不在 GEMM——DiT 块内全部 int8 GEMM 整数累加精确、M 无关；rms_rope/adaln 逐行。唯一 M 敏感 op
+= convrot 激活旋转 `torch.matmul((M, n_groups, 256), h)`：ATen 把 3D@2D 折叠成 2D GEMM
+`(M*n_groups, 256)@(256,256)`，cuBLAS 在小 M' 换 kernel（实测 down-proj 旋转 n_groups=48：
+M=52→M'=2496 与大 M 的归约序不同，M≥64 逐位一致；qkv 旋转 n_groups=16 任意 M 逐位一致）。
+数据依赖的 ulp 舍入在 block0-4 恰好同值、block5 起分岔，32 块放大后 = 43 dB。**img2img 的拆分
+在本机逐位中性**（M=4154 的两组旋转都落在大 kernel 族）——img2img 41 dB 的主体其实是 VAE 侧
+（见下），与 1dcc 无关。
+
+**VAE 侧变更（3c786618，#18594）**：`ops.py` 的 `_conv_forward` 给 causal_zero 分支加了
+t=1 折叠——`F.conv2d(input.squeeze(2), weight[:, :, -1], …)` 取代 F.conv3d。数学等价，cudnn
+换 algo → bf16 归约序变。**encode + decode 都受影响**（encoder 全部 CausalConv3d、decoder
+backbone 的 causal conv 都是 t=1）：ref_latent 相对老锚差 0.0625（max abs），同一 latent 上
+decode 的 PNG 有 ~6% 像素 ±1-6 级差异。老树 + 新 ck 逐位复现冻结值 → 变更在 comfy 树不在
+comfy_kitchen。
+
+**对 draw.cpp 的实现映射**：DiT `PrefixKV`（每层 [B,2,L,H,D]，pipeline 每 generate 持 cond/uncond
+两槽）；prefix pass 复用既有 attention（segments 去掉最后一段）+ `at::stack({k,v},1)` 落缓存；
+target pass `attention_cached` = cat 后单次 SDPA。down-proj 融合 swiglu 核的 guard 增加
+`M*(K/group) >= 4096`（小于则走 ATen 镜像链，保证小 M 旋转走 python 同款 cuBLAS kernel）。
+VAE `causal_conv`：squeeze(2) + `w.select(2, kt-1)` + conv2d。无缓存路径（`dump_dit.py` 直接
+调用 / `dump_dit_ref.py` 显式 gate off）保持 0.36.0 全序列语义，fixture 不变——两种语义都被
+测试钉死。
+
+## 反向移植动作（第十七轮，当时未实施）
 
 1. 修正档逐项查证同病：**无一成立**（RGBA 崩溃形态被 stb req_comp=3 消解；其余依赖未移植功能）。
-   **本轮零反向移植提交。**
+   **当轮零反向移植提交。**
 2. **1d61dcc3 前缀拆分**：停下报告，等待裁决（跟随 vs 保持 0.36.0 锚），不擅断。
 3. 其余：不动。
 
 ## 裁定记录
 
-- （待用户裁决项见上 2；本轮未擅动任何语义。）
+- 2026-12-27 用户裁决（第二十三轮）：跟随新栈语义，prefix-KV 直接实现，不做开关。

@@ -33,9 +33,9 @@ adaln 全行 3250 + prefix 3200 次；分母 = e2e 锚点的 DiT 每样本预算
 ComfyUI 运行时禁用 cuda/triton 的现役状态对 eager(dispatch) 行生效（bench 进程不 import
 comfy 就不受限；可达性勘误见 AGENTS.md）。换卡/换 torch 版本需重跑 `make bench`。
 
-## 2026-12-27 基线（第二十二轮，`make bench` 全量实测）
+## 2026-12-27 基线（第二十三轮，prefix-KV + 新栈重锚）
 
-环境：RTX 4060 Ti 16GB / driver 580.178.04 / libtorch 2.14.0+cu126（venv214 torch 同版同核）/ zlib 1.2.11（系统与 venv 同版）。测量方法见「方法论」。第十八轮落地 rms_rope / adaln / swiglu 三个位级融合核（native≠eager 实证与归约序契约见 AGENTS.md「ATen 语义」）；第二十二轮修复 rms_rope 融合核在 packed-qkv 分块视图上的 guard 失配（e2e 从未走过融合路径，回落全 eager 链，1.96 s/it 的根因），`rms_rope_qkv` 行按 e2e 真实布局（token stride 12288 的 chunk 视图）计时以防复发。
+环境：RTX 4060 Ti 16GB / driver 580.178.04 / libtorch 2.14.0+cu126（venv214 torch 同版同核）/ zlib 1.2.11（系统与 venv 同版）。测量方法见「方法论」。第十八轮落地 rms_rope / adaln / swiglu 三个位级融合核；第二十二轮修复 rms_rope 融合核在 packed-qkv 分块视图上的 guard 失配；**第二十三轮实现 prefix-KV（1d61dcc3 语义：前缀单独前向 + 每 conditioning 一槽的跨步 K/V 缓存）并把位级锚整体迁移到新栈 ComfyUI（42fcf290）**——VAE 同步跟随 3c786618 的 t=1 conv2d 折叠与 encode 分条。小 op（融合核）与 int8 GEMM 表不变（本轮未触碰这些核；bench 形状不变）。
 
 ### 小 op（融合核，µs 中位）
 
@@ -59,9 +59,9 @@ comfy 就不受限；可达性勘误见 AGENTS.md）。换卡/换 torch 版本�
   swiglu 尚差 7.06 vs 3.12 s/样本。
 - vs 现役 eager（今天真实服务路径）：rms_rope 8.8×、adaln 3.0×、swiglu 3.2×；
   eager 三 op 合计 ≈ 112% DiT，ours 28%。
-- 每样本节省（op 表推算，第二十二轮已在整机兑现）：txt2img 1.96→**1.65 s/it**（49.1→41.3 s
-  采样，826 ms/forward）；img2img 4.44→**3.82 s/it**（111→95.3 s）。e2e 锚逐字节不变，
-  故节省纯来自 op 表。
+- 每样本节省历史：第二十二轮 op 融合 txt2img 1.96→1.65 s/it（826 ms/forward）、img2img
+  4.44→3.82 s/it；第二十三轮 prefix-KV img2img 3.82→**2.18 s/it**（95.3→54.6 s 采样），
+  txt2img 维持 **1.62–1.63**。第二十三轮节省来自结构（49/50 次 forward 不再算前缀），非 op 表。
 
 ### int8 GEMM（K=4096 三类投影，µs 中位）
 
@@ -75,12 +75,13 @@ TOPS（有效值）：ours 纯 GEMM 六个形状 158-159；native 全链折算 1
 （±2% 噪声内），GEMM 段无变化。全链对比：ours 比 native 快 7-10%（N=12288/24576），
 N=4096 慢 24%（小 GEMM 时非融合 rotate/quant 占比变大）。
 
-### e2e 锚点（位级对齐 ComfyUI，2026-12-27 复验）
+### e2e 锚点（位级对齐新栈 ComfyUI 42fcf290，2026-12-27 复验）
 
-- txt2img：PNG 与 ComfyUI 逐字节相同（md5 16e195ec…原样），e2e 3/3 绿。
-- img2img：PNG 逐字节相同（md5 e6efcfa6…原样）。
-- DiT 预算参考：txt2img 每样本 ≈41.3 s / 50 forward ≈ 826 ms/forward（第二十二轮实测，
-  32 blocks attn 397 + mlp 374 = 771 ms + 尾段/采样器开销）；img2img ≈95.3 s。
+- txt2img：PNG 与新栈 ComfyUI 逐字节相同（md5 `cb513759…`），e2e 3/3 绿。
+- img2img：PNG 逐字节相同（md5 `4d6b3504…`）。
+- DiT 预算参考：txt2img 每样本 ≈40.6 s / 50 forward ≈ 813 ms/forward（第二十三轮实测，
+  8188 停机独占）；img2img ≈54.6 s（2.18 s/it）——prefix-KV 后 img2img 的 49/50 次
+  forward 只跑 target 行（M=4096），前缀（文本+参考 4148 行）每 run 只算一次。
 
 ## ComfyUI 全景对照（第二十一轮，2026-12-27 全 native 实验）
 
@@ -96,7 +97,7 @@ native 抛错单次回退 eager 并计数）+ `tools/bench/bench_comfy_native.py
 | ComfyUI 官方 eager（无补丁，int8 链全 eager） | 6.3 | 7.05–7.17 |
 | ComfyUI patch 后（int8 native，rms_rope/adaln 仍 eager = 8188 生产现状） | 1.78 / 1.70 | 2.48 / 2.41 |
 | ComfyUI 全 native（62 func 全路由 `_C.so`） | 1.44 / 1.36 | 2.12 / 2.04 |
-| ours（draw.cpp，第二十二轮 rms_rope 修复后） | 1.65–1.66 | 3.81–3.82 |
+| ours（draw.cpp，第二十三轮 prefix-KV 后） | 1.62–1.63 | 2.18–2.19 |
 
 - 官方 eager 行：txt2img 6.3 与 img2img 7.05/7.17 出自 fixture 冻结 meta 与第十七轮测量
   （159.3 s/176.3 s 每样本）；"patch 后 ≈2.0" 是此前轮 txt2img 口径，本轮受控复测 1.78/1.70。
@@ -108,9 +109,12 @@ native 抛错单次回退 eager 并计数）+ `tools/bench/bench_comfy_native.py
 - 全 native 路由计数（25 步样本）：int8_linear 19968、adaln 7012、rms_rope 3328、TE 侧
   dequantize_int8_convrot_weight_dtype 504（load 期）；apply_rope_split_half 72/126 次 native
   拒收 fp32 回退 eager（与 constraint 判定一致，TE 两臂同路，不污染对照归因）。
-- 注意：comfy 全 native img2img（2.04 s/it）仍低于 ours（3.82）——上游 prefix-KV 拆分
-  （1d61dcc3，用户裁决维持 0.36.0 语义不跟随）在 int8/native 补齐后开始兑现速度差；
-  是否跟进属用户裁决点（docs/backport-eval.md）。
+- 注意：comfy 全 native img2img（2.04 s/it）与 ours（2.18–2.19）已基本持平——第二十三轮
+  prefix-KV 落地（1d61dcc3 语义，用户裁决跟随新栈）兑现了 img2img 的主要差距；txt2img 侧
+  ours（1.62–1.63）快于 patch 后 ComfyUI、仍慢全 native ~0.2 s/it（swiglu 融合核与 native
+  的差距见「每样本占比」）。全 native 行的位级口径与本轮新锚不同（同数学不同归约序，
+  46.1/41.5 dB 级），不构成对照锚。
 - ours 行说明：1.96–1.97 / 4.44 是第二十二轮修复前的数字（rms_rope 融合核 guard 在
-  packed-qkv 分块视图上失配、全 forward 回落 eager 链）；修复后 1.65–1.66 / 3.81–3.82，
-  锚点 PNG 双 md5 不变。
+  packed-qkv 分块视图上失配、全 forward 回落 eager 链）；修复后 1.65–1.66 / 3.81–3.82。
+  第二十三轮 prefix-KV 后 1.62–1.63 / 2.18–2.19，锚点 PNG 迁到新栈双 md5
+  （cb513759 / 4d6b3504）。

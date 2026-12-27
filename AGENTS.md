@@ -77,6 +77,11 @@ dtype 提升、查表计算设备、标量语义、张量布局。位级锚定�
   kernel 用相同 HMMA 指令序列（k 升序、fp32 累加、无 split-K）即逐位复刻 ATen bmm——swiglu
   融合核走的就是这条路线。A 片寄存器序 {a0=(g,cc), a1=(g+8,cc), a2=(g,cc+8), a3=(g+8,cc+8)}；
   B 片每线程持同一 n 列的 (k,k+1) 与 (k+8,k+9) 两对（ht [n][k] 布局下一次 4B load 一对）。
+- **ATen 把 3D@2D matmul 折叠成 2D GEMM，且小 M' 会换 kernel**（第二十三轮实证）：convrot
+  激活旋转 `torch.matmul((M, n_groups, 256), h)` 实际跑 `(M*n_groups, 256)@(256,256)`；
+  down-proj 旋转（48 组）在 M'≈2496-2784 区间切到不同归约序的 algo（数据依赖地差 1 ulp），
+  M≥64 逐位一致。融合 swiglu 核的 mma 旋转只钉死大 M 行为——guard 要求 `M*(K/group) >= 4096`，
+  更小的 M 走 ATen 镜像链。prefix-KV 的前缀 pass（52 行）是真实命中者。
 - **process_in 类查表先升 fp32**：comfy 的 mu 在 sd.py:1418 先升 fp32 才进 process_latent_in；
   C++ 若按 VAE 输出的 bf16 scalar_type 建 mean/std 表，减/除每步 bf16 舍入。
 - **TE embedding 保留 checkpoint 的 bf16 颗粒**：weight 为 bf16 时禁用 fp32 out_dtype（ops.py:771），
@@ -119,9 +124,13 @@ dtype 提升、查表计算设备、标量语义、张量布局。位级锚定�
 
 ### VAE 编码
 
-- 编码链位级可对齐，唯一分岔源是 SDPA 输入连续性（见 ATen 语义首条）；输入 memory format 不是
-  分岔源（channels_last 视图与 contiguous 重跑逐 stage 位级相同）——修 attention 时不需要模仿
-  CL 布局。
+- 编码链位级可对齐，分岔源是 SDPA 输入连续性（见 ATen 语义首条）与**因果卷积的执行形态**：
+  3c786618 起 `ops.py` 的 causal_zero 分支在 t=1 时折叠成 `F.conv2d(x.squeeze(2), w[:,:,‑1])`
+  ——cudnn 换 algo，bf16 归约序变，encode 与 decode 都受影响（C++ `causal_conv` 同构）。
+  输入 memory format 本身不是分岔源（channels_last 视图与 contiguous 重跑逐 stage 位级相同）。
+- **encode 侧 ResidualBlock 走 strip_apply 分条**（vae2_2.py:174-176，halo=2）：conv3d 形态下
+  分条恰好逐位中性（旧 C++ 不分条也过闸），conv2d 形态下不再中性——encode 的分条是
+  load-bearing，`enc_res_block` 必须照抄；Resample/AvgDown3D 不分条。
 - 编码器跑 5D（AvgDown3D 需要时间轴做零填充）；权重保持 5D（load_conv drop_t=false）。
 - encoder.conv1 in_channels=4：RGB 输入由 sd.py pad_channel_value=1.0 补不透明 alpha
   （在 process_input 的 *2-1 之前）。
@@ -165,10 +174,14 @@ dtype 提升、查表计算设备、标量语义、张量布局。位级锚定�
   假差异。
 - fixture 的 latent_raw 是 process_out + 再归一化的往返值（dump_sample.py:173）：C++ 侧做同样
   往返再比，直接比 sampler 裸 x 会差 7e-7。
-- 锚点与对拍工具：`tools/align/dump_dit_ref.py`（真采样器首步 M=8250 逐阶段张量；prefix K/V
-  cache 在 dump 路径关闭；python 侧跨进程逐位稳定——ComfyUI 默认不开 cudnn.benchmark）、
-  `dump_vae_decode_stages.py`（decode 链逐模块采集，`DRAW_VAE_STAGE_REF` + `ctest -R test_vae`
-  流式对拍，`DRAW_VAE_TRACE` 打点）、`DRAW_DUMP_STEPS`（forward 级逐比对账）。
+- 锚点与对拍工具：`tools/align/dump_dit_ref.py`（真采样器首步 M=8250 逐阶段张量；显式 gate
+  can_cache_prefix 关掉 prefix cache，钉住无缓存全序列语义；python 侧跨进程逐位稳定——ComfyUI
+  默认不开 cudnn.benchmark）、`dump_dit_prefix.py`（**新栈拆分语义**的 fixture：步 1 拆分 +
+  步 2 命中 + 各层缓存 K/V，txt2img 与 img2img 两份）、`probe_prefix_split.py`（同进程
+  cache-on/off 分岔定位，双臂各自捕获逐块张量）、`dump_vae_decode_stages.py`（decode 链逐模块
+  采集，`DRAW_VAE_STAGE_REF` + `ctest -R test_vae` 流式对拍，`DRAW_VAE_TRACE` 打点；encode 侧
+  同款 stage 对拍在 test_vae_encode，同样吃 `DRAW_VAE_STAGE_REF`）、`DRAW_DUMP_STEPS`
+  （forward 级逐比对账）。
 
 ## 关键架构决策
 
@@ -254,12 +267,13 @@ TE 相逐层流式（int8 权重 CPU→GPU→fp32 反量化→算→释放，峰
   此 GPU（eager rms_rope / ATen SDPA / cuBLAS、cudnn kernel 选择）+ zlib 1.2.11（python 与
   系统同版）。换卡、换 torch/libtorch 版本、换 zlib、ComfyUI 更新（comfy_kitchen 版本变化
   可能启用 native/triton 路径）都会破坏逐位性——重跑 dump + 锚点测试 + `make bench` 重验。
-- **锚现状（第十七轮，2026-12-27）**：ComfyUI 受控升级 643 commits（3dd559d8→42fcf290，ck
-  0.2.45/aimdo 0.6.2）后，C++ 仍逐字节复现冻结基线（`draw dump sample` PNG == 16e195ec 已验）。
-  上游 `1d61dcc3` 起启用 qwen21 prefix-KV 拆分路径，python 参照数值变为 43/41 dB 级——draw.cpp
-  维持 0.36.0 语义（用户裁决见 docs/backport-eval.md）。注意：venv214 里的 python 参照重跑对
-  环境残留敏感（老栈 25 步重跑曾现 59 dB 未解漂移），锚测试一律以 C++ 输出对照冻结 PNG 字节
-  为准；`make fixtures` 重生成必须整集重跑并重验锚点。
+- **锚现状（第二十三轮，2026-12-27）**：位级锚已随 ComfyUI 升级（42fcf290，ck 0.2.45 / aimdo
+  0.6.2）整体迁移——**语义 = 新栈**：DiT 走 1d61dcc3 的 prefix-KV 拆分（首步前缀单独前向 + 跨步
+  K/V 缓存），VAE 的 causal_zero 卷积走 3c786618 的 t=1 conv2d 折叠（encode + decode 都变）。
+  新 PNG 锚 = 新栈 in-process 产出（txt2img `cb513759…`、img2img `4d6b3504…`，两连跑逐位确定）；
+  全部 fixture 已按新栈重 dump。venv214 的 python 参照对环境残留仍敏感（老栈曾现 59 dB 漂移），
+  锚测试一律以 C++ 输出对照冻结 fixture 字节为准；`make fixtures` 重生成必须整集重跑并重验锚点。
+  详见 docs/backport-eval.md「1d61dcc3 语义拆解」。
 - **comfy_kitchen 后端可达性**：DiT 路径的 rms_rope 实际走 **eager 实现**（F.rms_norm +
   apply_rope1，即 C++ 复刻的链，M 无关逐位稳定）——cuda 后端被 registry 策略禁用
   （quant_ops.py: cu126 < cu130），triton 需 `--enable-triton-backend` opt-in。这只是 ComfyUI
