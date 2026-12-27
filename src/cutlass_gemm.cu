@@ -35,7 +35,11 @@ using ElementD = cutlass::bfloat16_t;
 using ArchTag = cutlass::arch::Sm89;
 using InstructionShape = cutlass::gemm::GemmShape<16, 8, 32>;
 
-template <typename TileShape, typename WarpShape, int MainLoopStages>
+// The swizzle is a template knob like the tile: stream-K balances the tail but pays
+// scheduler bookkeeping; the identity swizzle is what a plain data-parallel tiling runs
+// (comfy's winning kernel at (4096, 4096, 24576) is identity-class, round 28 nsys).
+template <typename TileShape, typename WarpShape, int MainLoopStages,
+          typename Swizzle = cutlass::gemm::threadblock::ThreadblockSwizzleStreamK>
 struct FusedGemm {
   using OutputTileThreadMap =
       cutlass::epilogue::threadblock::OutputTileThreadLayout<TileShape, WarpShape, float, 4,
@@ -63,8 +67,7 @@ struct FusedGemm {
       int8_t, cutlass::layout::RowMajor, cutlass::ComplexTransform::kNone, 16, int8_t,
       cutlass::layout::ColumnMajor, cutlass::ComplexTransform::kNone, 16, float,
       cutlass::layout::RowMajor, 4, int32_t, float, cutlass::arch::OpClassTensorOp, ArchTag,
-      TileShape, WarpShape, InstructionShape, EVTD,
-      cutlass::gemm::threadblock::ThreadblockSwizzleStreamK, MainLoopStages,
+      TileShape, WarpShape, InstructionShape, EVTD, Swizzle, MainLoopStages,
       cutlass::arch::OpMultiplyAddSaturate, 1 /* epilogue stages */>::GemmKernel;
   using Op = cutlass::gemm::device::GemmUniversalAdapter<KernelType>;
 };
@@ -136,9 +139,20 @@ int run_scaled_mm(void *out, const void *a, const void *w, const void *xs, const
 // (4148 at 1024x1024). All from vLLM's sm89_int8_config_default (M > 256):
 // N <= 4096 and N <= 16384 share the 128x128 tile; N in (4096, 8192] and
 // N > 16384 take the 256x128 tile (SGLang PR 10714's large-M correction).
+// T3..T5 are round-29 additions: the same tile shapes under the identity swizzle,
+// which the probe showed winning at the large-N / M=4096 target shapes and losing
+// everywhere else (at mlp_out K=12288 the identity swizzle is 2.5x slower than T0's
+// stream-K on the identical tile - the scheduler choice is per-shape, not global).
+// The autotune races only T0..T2 (draw_scaled_mm_num_base_configs); wider tiles are
+// reachable exclusively through draw_scaled_mm_shape_override pins so unmeasured
+// shapes keep the exact selection they had before the fleet existed.
 using T0 = FusedGemm<cutlass::gemm::GemmShape<128, 128, 64>, cutlass::gemm::GemmShape<64, 64, 64>, 5>;
 using T1 = FusedGemm<cutlass::gemm::GemmShape<256, 128, 64>, cutlass::gemm::GemmShape<64, 64, 64>, 3>;
 using T2 = FusedGemm<cutlass::gemm::GemmShape<256, 128, 64>, cutlass::gemm::GemmShape<64, 64, 64>, 4>;
+using Identity = cutlass::gemm::threadblock::GemmIdentityThreadblockSwizzle<>;
+using T3 = FusedGemm<cutlass::gemm::GemmShape<128, 256, 64>, cutlass::gemm::GemmShape<64, 64, 64>, 3, Identity>;
+using T4 = FusedGemm<cutlass::gemm::GemmShape<128, 256, 64>, cutlass::gemm::GemmShape<64, 64, 64>, 4, Identity>;
+using T5 = FusedGemm<cutlass::gemm::GemmShape<128, 128, 64>, cutlass::gemm::GemmShape<64, 64, 64>, 4, Identity>;
 
 }  // namespace
 
@@ -152,11 +166,31 @@ extern "C" int draw_scaled_mm(void *out, const void *a, const void *w, const voi
       return run_scaled_mm<T1>(out, a, w, xs, ws, m, k, n, 1, stream);
     case 2:
       return run_scaled_mm<T2>(out, a, w, xs, ws, m, k, n, 2, stream);
+    case 3:
+      return run_scaled_mm<T3>(out, a, w, xs, ws, m, k, n, 3, stream);
+    case 4:
+      return run_scaled_mm<T4>(out, a, w, xs, ws, m, k, n, 4, stream);
+    case 5:
+      return run_scaled_mm<T5>(out, a, w, xs, ws, m, k, n, 5, stream);
     default:
       return 3;
   }
 }
 
-extern "C" int draw_scaled_mm_num_configs(void) { return 3; }
+extern "C" int draw_scaled_mm_num_configs(void) { return 6; }
+
+extern "C" int draw_scaled_mm_num_base_configs(void) { return 3; }
+
+extern "C" int draw_scaled_mm_shape_override(int64_t m, int64_t k, int64_t n) {
+  // -2 = no pin: quant.cpp's one-shot autotune over T0..T2 decides, exactly as before
+  // the fleet existed (M=8250 keeps its stream-K T0 pick that way). The pins below are
+  // probe-measured winners (tools/bench/probe_scaled.cpp, docs/bench.md per-shape
+  // table) for the txt2img target shapes; the autotune's first-call race has no notion
+  // of production shape - the tile that wins at M=8250 loses at M=4096 by 7-11%.
+  if (n == 24576 && k == 4096 && (m == 4096 || m == 4148)) return 4;  // 128x256 st4 identity
+  if (n == 12288 && k == 4096 && m == 4096) return 3;                 // 128x256 st3 identity
+  if (n == 4096 && k == 4096 && m == 4096) return 5;                  // 128x128 st4 identity
+  return -2;
+}
 
 }  // namespace draw

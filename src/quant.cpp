@@ -421,16 +421,27 @@ at::Tensor scaled_mm_bf16(const at::Tensor &a, const at::Tensor &w, const at::Te
     const auto key = std::make_tuple(m, k, n);
     auto it = scaled_plans().find(key);
     if (it == scaled_plans().end()) {
-      int best = -1;
-      double best_ms = -1;
-      for (int c = -1; c < draw_scaled_mm_num_configs(); c++) {
-        const double ms = time_scaled(c, a, w, xs, ws, out);
-        if (ms >= 0 && (best_ms < 0 || ms < best_ms)) {
-          best_ms = ms;
-          best = c;
+      // Shapes with a probe-backed pin in cutlass_gemm.cu skip the race entirely; the
+      // race measures first-call wall time only and can lock a shape onto a tile that
+      // the steady-state production shape loses with (round 29: M=4096 vs M=8250).
+      const int pinned = draw_scaled_mm_shape_override(m, k, n);
+      if (pinned != -2) {
+        it = scaled_plans().emplace(key, pinned).first;
+      } else {
+        // The race covers the proven base fleet only (configs past that bound are
+        // pin-exclusive): adding tiles to the race would silently re-decide every
+        // unmeasured shape, img2img's M=8250 included.
+        int best = -1;
+        double best_ms = -1;
+        for (int c = -1; c < draw_scaled_mm_num_base_configs(); c++) {
+          const double ms = time_scaled(c, a, w, xs, ws, out);
+          if (ms >= 0 && (best_ms < 0 || ms < best_ms)) {
+            best_ms = ms;
+            best = c;
+          }
         }
+        it = scaled_plans().emplace(key, best).first;
       }
-      it = scaled_plans().emplace(key, best).first;
     }
     config = it->second;
   }

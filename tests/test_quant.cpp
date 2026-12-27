@@ -452,11 +452,13 @@ TEST_CASE("pack_qkv's forward is bitwise the three separate q/k/v GEMMs") {
 TEST_CASE("scaled_mm_bf16's fused epilogue is bitwise the two-kernel lt path") {
   if (!at::cuda::is_available()) return;
   auto iopts = at::TensorOptions().dtype(at::kChar);
-  // The sampler's real shapes: packed qkv N=12288, gate_up N=24576, mlp out
-  // K=12288, plus one small shape off the tile boundaries.
+  // The sampler's real shapes: packed qkv N=12288, gate_up N=24576 (both the M=4148
+  // bench shape and the M=4096 txt2img target shape), mlp out K=12288, plus one small
+  // shape off the tile boundaries.
   for (const auto &shape : {std::make_tuple(int64_t(4148), int64_t(4096), int64_t(4096)),
                             std::make_tuple(int64_t(4148), int64_t(4096), int64_t(12288)),
                             std::make_tuple(int64_t(4148), int64_t(4096), int64_t(24576)),
+                            std::make_tuple(int64_t(4096), int64_t(4096), int64_t(24576)),
                             std::make_tuple(int64_t(4148), int64_t(12288), int64_t(4096)),
                             std::make_tuple(int64_t(128), int64_t(512), int64_t(256))}) {
     const auto [m, k, n] = shape;
@@ -482,4 +484,19 @@ TEST_CASE("scaled_mm_bf16's fused epilogue is bitwise the two-kernel lt path") {
     at::Tensor got = draw::scaled_mm_bf16(q, w, xs, ws);
     CHECK(at::equal(got, want));
   }
+}
+TEST_CASE("the per-shape algo pin hits exactly the pinned shapes") {
+  // Round-29 pins: the txt2img target shapes (probe winners in cutlass_gemm.cu). Every
+  // other shape - img2img's M=8250 included - keeps the T0..T2 autotune race.
+  if (!at::cuda::is_available()) return;
+  CHECK(draw_scaled_mm_shape_override(4096, 4096, 24576) == 4);
+  CHECK(draw_scaled_mm_shape_override(4148, 4096, 24576) == 4);
+  CHECK(draw_scaled_mm_shape_override(4096, 4096, 12288) == 3);
+  CHECK(draw_scaled_mm_shape_override(4096, 4096, 4096) == 5);
+  CHECK(draw_scaled_mm_shape_override(4096, 12288, 4096) == -2);
+  CHECK(draw_scaled_mm_shape_override(8250, 4096, 24576) == -2);
+  CHECK(draw_scaled_mm_shape_override(4095, 4096, 24576) == -2);
+  CHECK(draw_scaled_mm_shape_override(4096, 4095, 24576) == -2);
+  CHECK(draw_scaled_mm_shape_override(4096, 4096, 24575) == -2);
+  CHECK(draw_scaled_mm_num_configs() > draw_scaled_mm_num_base_configs());
 }

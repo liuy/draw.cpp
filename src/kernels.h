@@ -64,9 +64,17 @@ void draw_rotate_quant_fused(const void *x_bf16, const void *h_bf16, void *q_int
 
 /** Number of compiled CUTLASS tile configs for the fused-scale int8 GEMM. */
 int draw_scaled_mm_num_configs(void);
+/** Configs the first-call autotune race may choose from (the vLLM-table fleet). Wider
+ *  tiles beyond this bound exist for the per-shape pins only, so unmeasured shapes
+ *  never get steered onto them by a noisy race. */
+int draw_scaled_mm_num_base_configs(void);
 /** bf16 out [M,N] = (int8 a [M,K] @ int8 w [N,K]^T) * xs[m] * ws[n], the scales fp32
  *  [M] and [N] applied inside the epilogue in the ATen order acc * (xs * ws). config
  *  indexes the compiled tile set. Returns a nonzero CUTLASS status on failure. */
 int draw_scaled_mm(void *out, const void *a, const void *w, const void *xs, const void *ws,
                    int64_t m, int64_t k, int64_t n, int config, cudaStream_t stream);
+/** Pinned tile config for a production shape, or -2 to let the one-shot autotune race.
+ *  Pins come from probe measurements (docs/bench.md per-shape table), not from the
+ *  first-call race: benchmark shapes and production shapes favor different tiles. */
+int draw_scaled_mm_shape_override(int64_t m, int64_t k, int64_t n);
 }
