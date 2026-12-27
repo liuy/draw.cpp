@@ -59,6 +59,13 @@ TEST_CASE("gen flags parse into their fields") {
   CHECK_EQ(a.models, "/m");
   CHECK_EQ(a.device, "cpu");
   CHECK_EQ(a.out_dir, "");
+  CHECK_FALSE(a.cuda_graph);
+}
+
+TEST_CASE("--cuda-graph defaults off and parses as a valueless flag") {
+  char **argv = argv_of({"draw", "gen", "-p", "cat", "--cuda-graph"});
+  const draw::GenArgs a = draw::parse_gen(3, argv + 2);
+  CHECK(a.cuda_graph);
 }
 
 TEST_CASE("dump mode routes -o/--out and --out-dir into out_dir") {

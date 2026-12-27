@@ -72,10 +72,10 @@ void usage() {
       "usage:\n"
       "  draw gen -p PROMPT [-n NEG] [-o out.png] [--width N] [--height N]\n"
       "             [--steps N] [--cfg F] [--seed N] [--ref-image PATH]\n"
-      "             [--models-dir DIR] [--device D]\n"
+      "             [--models-dir DIR] [--device D] [--cuda-graph]\n"
       "  draw info [--models-dir DIR]\n"
       "  draw dump {tokens,te,dit,vae,sample} --out-dir DIR [same gen options]\n"
-      "  draw serve [--host H --port N] [--models-dir DIR]\n",
+      "  draw serve [--host H --port N] [--models-dir DIR] [--cuda-graph]\n",
       draw::kVersion);
 }
 
@@ -103,6 +103,7 @@ void cmd_info(const std::string &models) {
 }
 
 void cmd_gen(GenArgs a) {
+  draw::set_cuda_graph_enabled(a.cuda_graph);
   draw::SampleParams p;
   p.prompt = a.prompt;
   p.negative = a.negative;
@@ -249,6 +250,7 @@ void cmd_serve(int argc, char **argv) {
     if (s == "--host") host = next();
     else if (s == "--port") port = std::stoi(next());
     else if (s == "--models-dir") models_flag = next();
+    else if (s == "--cuda-graph") draw::set_cuda_graph_enabled(true);
     else throw std::runtime_error("unknown option " + s);
   }
   const std::string m = models_dir(models_flag);

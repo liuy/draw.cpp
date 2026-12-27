@@ -29,10 +29,18 @@ namespace {
 // shared private pool (capture order cond -> uncond equals the replay order, the
 // allocator's cross-graph reuse condition), which keeps the pool at one forward's
 // high-water mark instead of two.
+// CUDA graphs trade 1.2-1.4 GB of pool memory for a measured-zero speedup (round 28
+// nsys: our launch queue is already tighter than comfy's), so the default is off and
+// `--cuda-graph` (gen/serve) or the env legacy knob opts in.
+std::atomic<bool> &cli_graph_enabled() {
+  static std::atomic<bool> on{false};
+  return on;
+}
+
 bool graph_wanted() {
   static const bool wanted = [] {
     const char *e = std::getenv("DRAW_CUDA_GRAPH");
-    return e == nullptr || e[0] != '0';
+    return (e != nullptr && e[0] != '0') || cli_graph_enabled().load();
   }();
   return wanted;
 }
@@ -112,6 +120,8 @@ QuantLinear load_quant(const SafeFile &file, const std::string &layer, at::Devic
 }
 
 }  // namespace
+
+void set_cuda_graph_enabled(bool on) { cli_graph_enabled().store(on); }
 
 // One conditioning branch's captured target forward (PrefixKV::graph).
 struct DiTGraph {

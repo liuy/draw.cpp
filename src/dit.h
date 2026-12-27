@@ -67,10 +67,14 @@ struct PrefixKV {
   bool valid = false;
   /** Captured target forward for this branch. Armed after the branch's first cached
    *  forward (which doubles as the capture warmup), live after the second; the tensors it
-   *  holds keep the sampler's whole run. Null when DRAW_CUDA_GRAPH=0 or after a failed
-   *  capture. */
+   *  holds keep the sampler's whole run. Null when graphs are off (the default) or after
+   *  a failed capture. */
   std::shared_ptr<DiTGraph> graph;
 };
+
+/** Opts the sampler into per-branch CUDA graph capture/replay (1.2-1.4 GB pool, zero
+ *  measured speedup - round 28). Default off; wired to `--cuda-graph` in main. */
+void set_cuda_graph_enabled(bool on);
 
 /**
  * The causal mask for a text segment: True means "this query may attend this key". Keys run

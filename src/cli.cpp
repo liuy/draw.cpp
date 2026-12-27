@@ -28,6 +28,7 @@ GenArgs parse_gen(int argc, char **argv, bool dump_mode) {
     else if (s == "--models-dir") a.models = next();
     else if (s == "--ref-image") a.ref_image = next();
     else if (s == "--device") a.device = next();
+    else if (s == "--cuda-graph") a.cuda_graph = true;
     else throw std::runtime_error("unknown option " + s);
   }
   return a;
