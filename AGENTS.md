@@ -13,6 +13,12 @@ cmake --build build -j$(nproc)
 
 - `make check` — 单测 + 集成测试（CPU+GPU，ctest）。输出重定向到 `/tmp/draw_check.log`。
 - `make check-e2e` — e2e（`DRAW_E2E=1`，`ctest -L e2e`）。
+- `make check-mem` — 内存安全门（~3 分钟）：`PYTORCH_NO_CUDA_MEMORY_CACHING=1
+  compute-sanitizer --tool memcheck build/test_quant`，exit 0 + 0 error 才过。**必须带该环境
+  变量**：caching allocator 从大 cudaMalloc 块里子分配，越界写落进块内 slack 时位级测试照样全绿
+  （比较只覆盖界内字节，"值对但写错地址"正是位级闸门的盲区），sanitizer 也只在每张量独立
+  cudaMalloc 时才看见（第二十五轮实证：17/17 全绿与 498 invalid write 并存）。动过 fused 核的
+  提交在 `make check` 之后补跑此门。
 - `make fixtures` — 从真实权重重新生成全部数值 fixture（`tools/align/dump_*.py`）。
 - `make align` — 逐层对拍 `draw dump` 与 python 参照。
 - `make bench` — 融合核 / int8 GEMM / e2e 统一基准表（方法与基线见 docs/bench.md）。

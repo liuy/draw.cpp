@@ -36,8 +36,14 @@ void check_hadamard_size(int size) {
 }
 
 std::map<std::tuple<int, int8_t, int8_t, int8_t>, at::Tensor> &hadamard_cache() {
-  static std::map<std::tuple<int, int8_t, int8_t, int8_t>, at::Tensor> cache;
-  return cache;
+  // Intentionally never destroyed: the static map's dtor runs during exit-handler
+  // teardown, after the CUDA driver starts unloading, and the cached CUDA tensors'
+  // cudaFree then aborts with "driver shutting down" (biting under
+  // PYTORCH_NO_CUDA_MEMORY_CACHING=1, the check-mem gate's required env - the caching
+  // allocator normally absorbs this by pooling instead of freeing). The handful of
+  // small matrices is reclaimed by process exit.
+  static auto *const cache = new std::map<std::tuple<int, int8_t, int8_t, int8_t>, at::Tensor>;
+  return *cache;
 }
 
 // quantization.py:816-819 replaces a zero scale with the dtype's smallest normal so the
@@ -127,11 +133,13 @@ at::Tensor hadamard_t(int n, at::Device device, at::ScalarType dtype) {
   // consecutive k values of one output column), so it wants [n][k]; cached like hadamard().
   const auto key = std::make_tuple(n, static_cast<int8_t>(device.type()),
                                    static_cast<int8_t>(device.index()), static_cast<int8_t>(dtype));
-  static std::map<std::tuple<int, int8_t, int8_t, int8_t>, at::Tensor> cache;
-  const auto it = cache.find(key);
-  if (it != cache.end()) return it->second;
+  // Same never-destroyed static as hadamard_cache(): its CUDA tensors must not be
+  // cudaFreed during exit teardown ("driver shutting down").
+  static auto *const cache = new std::map<std::tuple<int, int8_t, int8_t, int8_t>, at::Tensor>;
+  const auto it = cache->find(key);
+  if (it != cache->end()) return it->second;
   at::Tensor ht = hadamard(n, device, dtype).t().contiguous();
-  cache[key] = ht;
+  (*cache)[key] = ht;
   return ht;
 }
 

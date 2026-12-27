@@ -505,7 +505,7 @@ __global__ void __launch_bounds__(kSwWarps * 32) swiglu_quant_fused_kernel(
     float amax = 0.0f;
     const int mat = lane >> 3, r7 = lane & 7;
     const int a_base = (mat & 1) ? (r7 + 8) : r7;  // lane's m row within an m16 tile
-    const bool prev = r >= 1;  // row r-1's quantize rides this k-loop
+    const bool prev = r >= 1 && row - 1 < rows;  // row r-1's quantize rides this k-loop
     int8_t *const qprev = q + (int64_t)(row - 1) * 12288;
 #pragma unroll
     for (int t = 0; t < kSwGroups / 16; t++) {
@@ -712,7 +712,7 @@ __global__ void __launch_bounds__(kRqWarps * 32) rotate_quant_fused_kernel(
     float amax = 0.0f;
     const int mat = lane >> 3, r7 = lane & 7;
     const int a_base = (mat & 1) ? (r7 + 8) : r7;
-    const bool prev = r >= 1;
+    const bool prev = r >= 1 && row - 1 < rows;
     int8_t *const qprev = q + (int64_t)(row - 1) * 4096;
     float acc[2][4] = {};
 #pragma unroll

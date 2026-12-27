@@ -1,7 +1,7 @@
 BUILD ?= build
 JOBS  ?= $(shell nproc)
 
-.PHONY: all configure build clean check check-e2e align fixtures bench mutate
+.PHONY: all configure build clean check check-e2e check-mem align fixtures bench mutate
 
 all: build
 
@@ -25,6 +25,18 @@ check-e2e: build
 	DRAW_E2E=1 ctest --test-dir $(BUILD) -L e2e --output-on-failure > /tmp/draw_e2e.log 2>&1 || \
 		{ cat /tmp/draw_e2e.log; exit 1; }
 	@tail -30 /tmp/draw_e2e.log
+
+# Memory-safety gate for the fused kernels: compute-sanitizer memcheck over the quant
+# suite. PYTORCH_NO_CUDA_MEMORY_CACHING=1 is load-bearing - the caching allocator
+# suballocates from big cudaMalloc blocks, so an out-of-bounds write landing in the
+# block's slack is invisible to the sanitizer AND to the bit-level tests (they only
+# compare the in-bounds bytes; "right value, wrong address" is exactly what they miss).
+# ~3 min.
+check-mem: build
+	DRAW_FIXTURE_DIR=tests/fixtures PYTORCH_NO_CUDA_MEMORY_CACHING=1 \
+		compute-sanitizer --tool memcheck $(BUILD)/test_quant > /tmp/draw_memcheck.log 2>&1 || \
+		{ cat /tmp/draw_memcheck.log; exit 1; }
+	@tail -3 /tmp/draw_memcheck.log
 
 # Regenerate every numeric fixture from the real ComfyUI weights (cold start).
 fixtures:
