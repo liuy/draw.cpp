@@ -554,15 +554,26 @@ at::Tensor QuantLinear::forward(const at::Tensor &x) const {
   at::Tensor x2d = x.reshape({-1, k});
   if (x2d.size(0) == 0) return x2d.reshape({-1, n}).to(x.dtype());
 
-  at::Tensor x_rot = rotate_act(x2d, hadamard(group, x.device(), x.scalar_type()));
   const int64_t m = x2d.size(0);
   at::Tensor q = at::empty({m, k}, x.options().dtype(at::kChar));
   at::Tensor x_scale = at::empty({m, 1}, x.options().dtype(at::kFloat));
-  // The fused kernel computes the identical value sequence in one pass where the ATen
-  // chain would spend several; test_quant.cpp pins it bitwise to that chain. The
+  // The fused kernels compute the identical value sequence in one pass where the ATen
+  // chain would spend several; test_quant.cpp pins them bitwise to that chain. The
   // rescale rides in the GEMM epilogue when the autotuned backend wins that way.
-  draw_quant_rowwise(x_rot.const_data_ptr(), q.data_ptr(), x_scale.data_ptr(), m, k,
-                     at::cuda::getCurrentCUDAStream());
+  // Same mma-order guard as forward_swiglu: below m*groups ~ 4096 cuBLAS switches the
+  // rotate bmm to a different reduction order and the fused kernel stops matching.
+  const bool fused_rotate_safe = m * (k / group) >= 4096;
+  if (fused_rotate_safe && k == 4096 && group == 256 && x.is_contiguous() && w.is_contiguous() &&
+      cuda_has_bf16_mma(x.device().index())) {
+    draw_rotate_quant_fused(x2d.const_data_ptr(),
+                            hadamard_t(group, x.device(), x.scalar_type()).const_data_ptr(),
+                            q.data_ptr(), x_scale.data_ptr(), m,
+                            at::cuda::getCurrentCUDAStream());
+  } else {
+    at::Tensor x_rot = rotate_act(x2d, hadamard(group, x.device(), x.scalar_type()));
+    draw_quant_rowwise(x_rot.const_data_ptr(), q.data_ptr(), x_scale.data_ptr(), m, k,
+                       at::cuda::getCurrentCUDAStream());
+  }
   at::Tensor out = scaled_mm_bf16(q, w, x_scale, w_scale);
 
   std::vector<int64_t> out_shape = x.sizes().vec();

@@ -641,6 +641,180 @@ extern "C" void draw_swiglu_quant_fused(const void *x_bf16, const void *h_bf16, 
 
 namespace {
 
+// The plain convrot chain (no activation): rotate -> rowwise int8 quantize for
+// x [rows, 4096] -> q [rows, 4096] + scale [rows]. Same mma-sync rotate and the
+// same round-24 pipeline shape as the swiglu kernel above, minus the silu: with
+// no compute on the producer side, the A stage rides cp.async directly (16
+// bytes per lane per row - one unit, g = warp, c = lane). The two-stage depth
+// is deliberate: a three-stage variant showed a rare one-row corruption on
+// real hardware.
+constexpr int kRqWarps = 16;
+constexpr int kRqRows = 16;
+constexpr int kRqNCols = 16;
+constexpr int kRqGroups = 16;
+constexpr int kRqRowElems = kRqGroups * 256;
+constexpr int kRqShared = 4 * kRqRowElems * 2;
+
+__device__ __forceinline__ void cp_async16(unsigned dst, const void *srcc) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+  asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"(dst), "l"(srcc));
+#else
+  __trap();
+#endif
+}
+
+__global__ void __launch_bounds__(kRqWarps * 32) rotate_quant_fused_kernel(
+    const __nv_bfloat16 *__restrict__ x, const __nv_bfloat16 *__restrict__ ht,
+    int8_t *__restrict__ q, float *__restrict__ scale_out, int rows) {
+  extern __shared__ __nv_bfloat16 smem[];
+  __shared__ float warp_amax[2][kRqWarps];
+  const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+  const int u = lane & 3, gid = lane >> 2;
+  const int row0 = blockIdx.x * kRqRows;
+
+  unsigned b[2][16][2];
+  const int n0 = kRqNCols * warp;
+#pragma unroll
+  for (int j = 0; j < 2; j++) {
+#pragma unroll
+    for (int s = 0; s < 16; s++) {
+      const __nv_bfloat16 *b0 = ht + (int64_t)(n0 + 8 * j + gid) * 256 + 16 * s + 2 * u;
+      b[j][s][0] = *reinterpret_cast<const unsigned *>(b0);
+      b[j][s][1] = *reinterpret_cast<const unsigned *>(b0 + 8);
+    }
+  }
+
+  if (row0 < rows) {
+    const __nv_bfloat16 *xr = x + (int64_t)row0 * 4096 + warp * 256 + 8 * lane;
+    *reinterpret_cast<uint4 *>(smem + warp * 256 + 8 * (lane ^ (warp & 7))) =
+        *reinterpret_cast<const uint4 *>(xr);
+  }
+  __syncthreads();
+
+  float div_prev = 1.0f;
+  for (int r = 0; r < kRqRows; r++) {
+    const int row = row0 + r;
+    const bool active = row < rows;
+    const bool next = r + 1 < kRqRows && row + 1 < rows;
+    __nv_bfloat16 *const Abuf = smem + (r & 1) * kRqRowElems;
+    __nv_bfloat16 *const Anext = smem + ((r + 1) & 1) * kRqRowElems;
+    __nv_bfloat16 *const Rbuf = smem + (2 + (r & 1)) * kRqRowElems;
+    __nv_bfloat16 *const Rprev = smem + (2 + ((r + 1) & 1)) * kRqRowElems;
+
+    if (next) {
+      const __nv_bfloat16 *xr = x + (int64_t)(row + 1) * 4096 + warp * 256 + 8 * lane;
+      cp_async16(sh_b32(Anext + warp * 256 + 8 * (lane ^ (warp & 7))), xr);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+      asm volatile("cp.async.commit_group;\n");
+#endif
+    }
+
+    float amax = 0.0f;
+    const int mat = lane >> 3, r7 = lane & 7;
+    const int a_base = (mat & 1) ? (r7 + 8) : r7;
+    const bool prev = r >= 1;
+    int8_t *const qprev = q + (int64_t)(row - 1) * 4096;
+    float acc[2][4] = {};
+#pragma unroll
+    for (int s = 0; s < 16; s++) {
+      unsigned a[4];
+      {
+        const int g = a_base;
+        const int unit = 2 * s + (mat >> 1);
+        ldmatrix_x4(a, sh_b32(Abuf + g * 256 + 8 * (unit ^ (g & 7))));
+      }
+      mma_bf16(acc[0], a, b[0][s]);
+      mma_bf16(acc[1], a, b[1][s]);
+      if (prev && s == 8) {
+        uint4 rvu = *reinterpret_cast<const uint4 *>(Rprev + warp * 256 + 8 * (lane ^ (warp & 7)));
+        const __nv_bfloat16 *rv = reinterpret_cast<const __nv_bfloat16 *>(&rvu);
+        uint2 outv;
+        int8_t *o = reinterpret_cast<int8_t *>(&outv);
+#pragma unroll
+        for (int j = 0; j < 8; j++) {
+          const float tb = __bfloat162float(__float2bfloat16(__bfloat162float(rv[j]) / div_prev));
+          o[j] = static_cast<int8_t>(fminf(fmaxf(rintf(tb), -128.0f), 127.0f));
+        }
+        *reinterpret_cast<uint2 *>(qprev + warp * 256 + 8 * lane) = outv;
+      }
+    }
+    if (active) {
+#pragma unroll
+      for (int j = 0; j < 2; j++) {
+        const int nj = (n0 + 8 * j) >> 1;
+        *reinterpret_cast<unsigned *>(Rbuf + gid * 256 + 2 * ((nj + u) ^ (4 * (gid & 7)))) =
+            pack2(__float2bfloat16(acc[j][0]), __float2bfloat16(acc[j][1]));
+        *reinterpret_cast<unsigned *>(Rbuf + (gid + 8) * 256 + 2 * ((nj + u) ^ (4 * (gid & 7)))) =
+            pack2(__float2bfloat16(acc[j][2]), __float2bfloat16(acc[j][3]));
+        amax = fmaxf(amax, fabsf(acc[j][0]));
+        amax = fmaxf(amax, fabsf(acc[j][1]));
+        amax = fmaxf(amax, fabsf(acc[j][2]));
+        amax = fmaxf(amax, fabsf(acc[j][3]));
+      }
+    }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+      amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
+    }
+    if (lane == 0) warp_amax[r & 1][warp] = amax;
+    if (next) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+      asm volatile("cp.async.wait_group 0;\n");
+#endif
+    }
+    __syncthreads();
+
+    {
+      float v = (lane < kRqWarps) ? warp_amax[r & 1][lane] : 0.0f;
+#pragma unroll
+      for (int off = 16; off > 0; off >>= 1) {
+        v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, off));
+      }
+      const float absmax = __bfloat162float(__float2bfloat16(v));
+      const float scale = fmaxf(absmax * (1.0f / 127.0f), 1e-30f);
+      if (warp == 0 && lane == 0 && active) scale_out[row] = scale;
+      const __nv_bfloat16 s_math = __float2bfloat16(scale);
+      div_prev = (s_math == __nv_bfloat16(0.0f)) ? FLT_MIN : __bfloat162float(s_math);
+    }
+  }
+  {
+    const int r = kRqRows - 1;
+    const int row = row0 + r;
+    if (row < rows) {
+      __nv_bfloat16 *const Rbuf = smem + (2 + (r & 1)) * kRqRowElems;
+      int8_t *qr = q + (int64_t)row * 4096;
+      uint4 rvu = *reinterpret_cast<const uint4 *>(Rbuf + warp * 256 + 8 * (lane ^ (warp & 7)));
+      const __nv_bfloat16 *rv = reinterpret_cast<const __nv_bfloat16 *>(&rvu);
+      uint2 outv;
+      int8_t *o = reinterpret_cast<int8_t *>(&outv);
+#pragma unroll
+      for (int j = 0; j < 8; j++) {
+        const float tb = __bfloat162float(__float2bfloat16(__bfloat162float(rv[j]) / div_prev));
+        o[j] = static_cast<int8_t>(fminf(fmaxf(rintf(tb), -128.0f), 127.0f));
+      }
+      *reinterpret_cast<uint2 *>(qr + warp * 256 + 8 * lane) = outv;
+    }
+  }
+}
+
+}  // namespace
+
+extern "C" void draw_rotate_quant_fused(const void *x_bf16, const void *h_bf16, void *q_int8,
+                                        void *scale_f32, int64_t rows, cudaStream_t stream) {
+  static const bool attr_set = [] {
+    const cudaError_t err = cudaFuncSetAttribute(
+        rotate_quant_fused_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, kRqShared);
+    TORCH_CHECK(err == cudaSuccess, "cudaFuncSetAttribute failed: ", cudaGetErrorString(err));
+    return true;
+  }();
+  (void)attr_set;
+  const int blocks = static_cast<int>((rows + kRqRows - 1) / kRqRows);
+  rotate_quant_fused_kernel<<<blocks, kRqWarps * 32, kRqShared, stream>>>(
+      static_cast<const __nv_bfloat16 *>(x_bf16), static_cast<const __nv_bfloat16 *>(h_bf16),
+      static_cast<int8_t *>(q_int8), static_cast<float *>(scale_f32), static_cast<int>(rows));
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
 /** out = bf16( bf16(x * s[c]) + sh[c] ): the mul and the add of adaln's second half as
  *  two separately rounded ATen ops, one pass. */
 __global__ void affine_add_kernel(const __nv_bfloat16 *__restrict__ x, const __nv_bfloat16 *__restrict__ s,
@@ -673,4 +847,3 @@ extern "C" void draw_affine_add(const void *x_bf16, const void *s_bf16, const vo
       total, d);
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
-}  // namespace
