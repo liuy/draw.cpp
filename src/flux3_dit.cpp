@@ -296,10 +296,51 @@ at::Tensor Flux3DiT::txt_stream(const at::Tensor &context, const at::Tensor &vec
   return txt;
 }
 
+std::pair<at::Tensor, at::Tensor> Flux3DiT::ref_stream(
+    const std::vector<at::Tensor> &ref_latents, const at::Tensor &vec0) const {
+  // model.py:190-193: emb_in.image_cond GEMM then the 5 image_cond blocks under the
+  // stream's modulation; reference i takes l = -1 - i on the rope's 4th axis. The ids
+  // ride along because the joint sequence needs them again for the image_cond span.
+  std::vector<at::Tensor> flat;
+  for (const at::Tensor &ref : ref_latents) {
+    flat.push_back(ref.flatten(2).transpose(1, 2));
+  }
+  at::Tensor refs = at::linear(at::cat(flat, 1), emb_in_cond_);
+  std::vector<at::Tensor> rids;
+  for (size_t i = 0; i < ref_latents.size(); i++) {
+    rids.push_back(image_ids(ref_latents[i].size(-2), ref_latents[i].size(-1),
+                             -1 - static_cast<int64_t>(i)));
+  }
+  at::Tensor ids = at::cat(rids, 0);
+  dbg("dbg_ref_ids", ids);
+  const auto [c_shift, c_scale, c_gate] = mod3(early_cond_, vec0);
+  at::Tensor pe = rope(ids);
+  const std::vector<std::tuple<int64_t, int64_t, at::Tensor, at::Tensor, at::Tensor>> spans{
+      {0, refs.size(1), c_shift, c_scale, c_gate}};
+  for (size_t bi = 0; bi < cond_blocks_.size(); bi++) {
+    refs = block_forward(cond_blocks_[bi], refs, pe, spans,
+                         "dbg_image_cond_b" + std::to_string(bi));
+  }
+  return {refs, ids};
+}
+
+at::Tensor Flux3DiT::preprocess_ref(const std::vector<at::Tensor> &ref_latents) const {
+  // model_base.py:1158 preprocess_conds' reference half: the image_cond stream at t=0,
+  // cached beside txt_states by the base variant's extra_conds. The stream is a pure
+  // function of the ref latents, so the once-computed states stand in for the per-cond
+  // recomputation comfy does - bitwise, because the kernels see identical inputs.
+  const at::TensorOptions bf16 =
+      at::TensorOptions().dtype(at::kBFloat16).device(ref_latents[0].device());
+  at::Tensor te0 = timestep_embedding(at::zeros({1}, bf16), 256);
+  at::Tensor vec0 = mlp_embed(time_in_1_, time_in_2_, te0);
+  return ref_stream(ref_latents, vec0).first;
+}
+
 at::Tensor Flux3DiT::forward(const at::Tensor &x, const at::Tensor &t,
                              const at::Tensor &context, const std::vector<double> &sigmas,
                              const std::vector<at::Tensor> &ref_latents,
-                             const at::Tensor &txt_states) const {
+                             const at::Tensor &txt_states, const at::Tensor &ref_states,
+                             const std::vector<std::array<int64_t, 2>> &ref_shapes) const {
   const int64_t B = x.size(0), H = x.size(-2), W = x.size(-1);
   const at::TensorOptions bf16 =
       at::TensorOptions().dtype(at::kBFloat16).device(x.device());
@@ -322,8 +363,8 @@ at::Tensor Flux3DiT::forward(const at::Tensor &x, const at::Tensor &t,
 
   // model.py:126-151 via the flow_map path of extra_conds: the distilled early blocks
   // re-run every step, with the whole vec (time 0 + vec_target) instead of just
-  // vec_target. The base variant rides the precomputed txt_states through the conds
-  // (model_base.py:1160), batched over the branches by cond_cat.
+  // vec_target. The base variant rides the precomputed txt_states/ref_states through
+  // the conds (model_base.py:1160), batched over the branches by cond_cat.
   at::Tensor txt;
   at::Tensor te0 = timestep_embedding(at::zeros({1}, bf16), 256);
   dbg("dbg_te0", te0);
@@ -341,27 +382,21 @@ at::Tensor Flux3DiT::forward(const at::Tensor &x, const at::Tensor &t,
 
   at::Tensor refs;
   at::Tensor ref_pe_ids;
-  if (!ref_latents.empty()) {
-    std::vector<at::Tensor> flat;
-    for (const at::Tensor &ref : ref_latents) {
-      flat.push_back(ref.flatten(2).transpose(1, 2));
-    }
-    refs = at::linear(at::cat(flat, 1), emb_in_cond_);
-    // model.py:115-116: reference i gets l = -1 - i.
+  if (ref_states.defined()) {
+    // Precomputed by preprocess_ref (the base i2i chain): only the rope ids are still
+    // needed, from the ref_shapes constant that rides the conds beside the states.
+    TORCH_CHECK(!ref_shapes.empty(), "ref_states without ref_shapes");
+    refs = ref_states;
     std::vector<at::Tensor> rids;
-    for (size_t i = 0; i < ref_latents.size(); i++) {
-      rids.push_back(image_ids(ref_latents[i].size(-2), ref_latents[i].size(-1),
+    for (size_t i = 0; i < ref_shapes.size(); i++) {
+      rids.push_back(image_ids(ref_shapes[i][0], ref_shapes[i][1],
                                -1 - static_cast<int64_t>(i)));
     }
     ref_pe_ids = at::cat(rids, 0);
-    const auto [c_shift, c_scale, c_gate] = mod3(early_cond_, vec0);
-    at::Tensor pe = rope(ref_pe_ids);
-    const std::vector<std::tuple<int64_t, int64_t, at::Tensor, at::Tensor, at::Tensor>> spans{
-        {0, refs.size(1), c_shift, c_scale, c_gate}};
-    for (size_t bi = 0; bi < cond_blocks_.size(); bi++) {
-      refs = block_forward(cond_blocks_[bi], refs, pe, spans,
-                           "dbg_image_cond_b" + std::to_string(bi));
-    }
+  } else if (!ref_latents.empty()) {
+    auto [refs_out, ids] = ref_stream(ref_latents, vec0);
+    refs = refs_out;
+    ref_pe_ids = ids;
   }
 
   // model.py:177-182: the image stream embeds t in the compute dtype; text and

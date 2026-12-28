@@ -5,6 +5,7 @@
 // flow map (ref_time_in embeds the sigma each step jumps to).
 #pragma once
 
+#include <array>
 #include <vector>
 
 #include <torch/torch.h>
@@ -44,14 +45,18 @@ class Flux3DiT {
    *  from the next entry, model.py:164-169). ref_latents: [B, 128, h, w] processed
    *  latents riding the image_cond stream.
    *
-   *  txt_states (flow_map=false checkpoints only): the precomputed early-text-stream
-   *  outputs from preprocess_txt, cat'd over the batch exactly like comfy's cond_cat -
-   *  model_base.py:1153-1164 hands them to _forward instead of the raw context, and
-   *  the base anchor chain forwards them this way at the calc_cond_batch batch size. */
+   *  txt_states/ref_states (flow_map=false checkpoints only): the precomputed early-
+   *  stream outputs from preprocess_txt/preprocess_ref, cat'd over the batch exactly
+   *  like comfy's cond_cat - model_base.py:1153-1164 hands them to _forward instead of
+   *  the raw context and reference latents, and the base anchor chains forward them
+   *  this way at the calc_cond_batch batch size. ref_shapes carries one (h, w) per
+   *  ref_states entry (comfy's CONDConstant ref_shapes) for the image_cond rope ids. */
   at::Tensor forward(const at::Tensor &x, const at::Tensor &t, const at::Tensor &context,
                      const std::vector<double> &sigmas,
                      const std::vector<at::Tensor> &ref_latents = {},
-                     const at::Tensor &txt_states = {}) const;
+                     const at::Tensor &txt_states = {},
+                     const at::Tensor &ref_states = {},
+                     const std::vector<std::array<int64_t, 2>> &ref_shapes = {}) const;
 
   /** The step-distilled variant embeds the next sigma per step (ref_time_in weights
    *  present, model_detection.py:273); the base variant lacks them and runs the early
@@ -65,9 +70,22 @@ class Flux3DiT {
    *  calls it once per generate() in the DIT phase. */
   at::Tensor preprocess_txt(const at::Tensor &context) const;
 
+  /** The reference half of the same preprocess_conds call: emb_in.image_cond + the 5
+   *  image_cond blocks at batch 1, t=0 modulation. The stream never sees the text, so
+   *  every conditioning carrying the same ref latent gets bitwise-identical states -
+   *  comfy recomputes them per cond, the pipeline runs this once and repeats the row
+   *  over the batch like cond_cat does. ref latents bf16 [B, 128, h, w] -> states
+   *  bf16 [1, sum(h*w*4), 3072]. */
+  at::Tensor preprocess_ref(const std::vector<at::Tensor> &ref_latents) const;
+
   /** The txt stream body shared by preprocess_txt and the distilled forward (which
    *  re-runs it every step with time 0 + the flow-map target in vec0). */
   at::Tensor txt_stream(const at::Tensor &context, const at::Tensor &vec0) const;
+
+  /** The image_cond stream body shared by preprocess_ref and the distilled forward;
+   *  the rope ids ride along for the joint sequence's image_cond span. */
+  std::pair<at::Tensor, at::Tensor> ref_stream(const std::vector<at::Tensor> &ref_latents,
+                                               const at::Tensor &vec0) const;
 
  private:
   struct Block {
