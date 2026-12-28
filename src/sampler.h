@@ -55,6 +55,19 @@ at::Tensor sample(const DenoiseFn &denoise, const at::Tensor &context_pos,
                   const at::Tensor &context_neg, const at::Tensor &noise,
                   const std::vector<double> &sigmas, double cfg);
 
+/** Both branch predictions from ONE model call: (cond, uncond) in the pair, regardless of
+ *  the rows' order inside the caller's batch (comfy's calc_cond_batch runs row 0 as the
+ *  uncond - see the flux3 pipeline closure). */
+using PairDenoiseFn = std::function<std::pair<at::Tensor, at::Tensor>(
+    const at::Tensor &x, double sigma)>;
+
+/** The same euler + cfg_function chain, with each step's two conditionings evaluated in
+ *  one batched forward. Not a bitwise-neutral transform of sample(): the doubled GEMM/SDPA
+ *  shapes change kernel reductions, so this is only for chains anchored against the
+ *  reference's batched path (the flow_map=false flux3 base). */
+at::Tensor sample_batched(const PairDenoiseFn &denoise, const at::Tensor &noise,
+                          const std::vector<double> &sigmas, double cfg);
+
 /** normal_scheduler (samplers.py:682-704) over ModelSamplingDiscreteFlow: everything
  *  runs on CPU (the BasicScheduler object is fresh and never device-moved, so its sigma
  *  buffer and the linspace stay there), every value passes through python's float(), and

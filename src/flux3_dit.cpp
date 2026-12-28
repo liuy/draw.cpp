@@ -74,13 +74,18 @@ QuantLinear load_quant(const SafeFile &file, const std::string &layer, at::Devic
 
 Flux3DiT::Flux3DiT(const Flux3Config &config, at::Device device, const SafeFile &weights)
     : config_(config), device_(device) {
+  // model_detection.py:273: flow_map is keyed off the ref_time_in weights - the distilled
+  // klein has them, the base variant doesn't (and must not touch them).
+  flow_map_ = weights.has("ref_time_in.in_layer.weight");
   emb_in_image_ = load_bf16(weights, "emb_in.image.weight", device);
   emb_in_cond_ = load_bf16(weights, "emb_in.image_cond.weight", device);
   txt_in_w_ = load_bf16(weights, "txt_in.weight", device);
   time_in_1_ = load_bf16(weights, "time_in.in_layer.weight", device);
   time_in_2_ = load_bf16(weights, "time_in.out_layer.weight", device);
-  ref_time_in_1_ = load_bf16(weights, "ref_time_in.in_layer.weight", device);
-  ref_time_in_2_ = load_bf16(weights, "ref_time_in.out_layer.weight", device);
+  if (flow_map_) {
+    ref_time_in_1_ = load_bf16(weights, "ref_time_in.in_layer.weight", device);
+    ref_time_in_2_ = load_bf16(weights, "ref_time_in.out_layer.weight", device);
+  }
   early_image_ = load_bf16(weights, "early_stream_modulations.image.lin.weight", device);
   early_cond_ = load_bf16(weights, "early_stream_modulations.image_cond.lin.weight", device);
   early_txt_ = load_bf16(weights, "early_stream_modulations.txt.lin.weight", device);
@@ -263,18 +268,48 @@ at::Tensor Flux3DiT::block_forward(
   return x;
 }
 
+at::Tensor Flux3DiT::preprocess_txt(const at::Tensor &context) const {
+  // model_base.py:1158 preprocess_conds for the text stream only (t2i): the t=0
+  // modulation without a flow-map target - the base checkpoint has no ref_time_in, so
+  // comfy's extra_conds runs this once per conditioning and deletes c_crossattn.
+  const at::TensorOptions bf16 =
+      at::TensorOptions().dtype(at::kBFloat16).device(context.device());
+  at::Tensor te0 = timestep_embedding(at::zeros({1}, bf16), 256);
+  at::Tensor vec0 = mlp_embed(time_in_1_, time_in_2_, te0);
+  return txt_stream(context, vec0);
+}
+
+at::Tensor Flux3DiT::txt_stream(const at::Tensor &context, const at::Tensor &vec0) const {
+  // model.py:187-202: txt_in GEMM then the 5 txt blocks under the stream's modulation.
+  at::Tensor txt = at::linear(context, txt_in_w_);
+  dbg("dbg_txt_in", txt);
+  const auto [t_shift, t_scale, t_gate] = mod3(early_txt_, vec0);
+  at::Tensor ids = text_ids(txt.size(1));
+  dbg("dbg_txt_ids", ids);
+  at::Tensor pe = rope(ids);
+  const std::vector<std::tuple<int64_t, int64_t, at::Tensor, at::Tensor, at::Tensor>> spans{
+      {0, txt.size(1), t_shift, t_scale, t_gate}};
+  for (size_t bi = 0; bi < txt_blocks_.size(); bi++) {
+    txt = block_forward(txt_blocks_[bi], txt, pe, spans,
+                        "dbg_txt_b" + std::to_string(bi));
+  }
+  return txt;
+}
+
 at::Tensor Flux3DiT::forward(const at::Tensor &x, const at::Tensor &t,
                              const at::Tensor &context, const std::vector<double> &sigmas,
-                             const std::vector<at::Tensor> &ref_latents) const {
+                             const std::vector<at::Tensor> &ref_latents,
+                             const at::Tensor &txt_states) const {
   const int64_t B = x.size(0), H = x.size(-2), W = x.size(-1);
   const at::TensorOptions bf16 =
       at::TensorOptions().dtype(at::kBFloat16).device(x.device());
   dbg("dbg_forward_start", at::zeros({1}, bf16));
 
   // model.py:164-169: the flow map embeds the sigma this step jumps to; the schedule
-  // indexes are read off the sampler's own sigmas tensor.
+  // indexes are read off the sampler's own sigmas tensor. The base variant has no
+  // flow map (and no ref_time_in weights): its modulation carries the t=0 term only.
   at::Tensor vec_target;
-  if (!sigmas.empty()) {
+  if (flow_map_ && !sigmas.empty()) {
     std::vector<float> f(sigmas.begin(), sigmas.end());
     at::Tensor sample_sigmas = at::tensor(f, at::TensorOptions().dtype(at::kFloat).device(x.device()));
     const int64_t i = (sample_sigmas - t[0]).abs().argmin().item<int64_t>();
@@ -285,27 +320,23 @@ at::Tensor Flux3DiT::forward(const at::Tensor &x, const at::Tensor &t,
     dbg("dbg_ref_t", vec_target);
   }
 
-  // model.py:126-151 via the flow_map path of extra_conds: the early blocks re-run every
-  // step, with the whole vec (time 0 + vec_target) instead of just vec_target.
+  // model.py:126-151 via the flow_map path of extra_conds: the distilled early blocks
+  // re-run every step, with the whole vec (time 0 + vec_target) instead of just
+  // vec_target. The base variant rides the precomputed txt_states through the conds
+  // (model_base.py:1160), batched over the branches by cond_cat.
+  at::Tensor txt;
   at::Tensor te0 = timestep_embedding(at::zeros({1}, bf16), 256);
   dbg("dbg_te0", te0);
   at::Tensor vec0 = mlp_embed(time_in_1_, time_in_2_, te0);
   dbg("dbg_time0", vec0);
   if (vec_target.defined()) vec0 = vec0 + vec_target;
   dbg("dbg_vec0", vec0);
-  at::Tensor txt = at::linear(context, txt_in_w_);
-  dbg("dbg_txt_in", txt);
-  const auto [t_shift, t_scale, t_gate] = mod3(early_txt_, vec0);
-  {
-    at::Tensor ids = text_ids(txt.size(1));
-    dbg("dbg_txt_ids", ids);
-    at::Tensor pe = rope(ids);
-    const std::vector<std::tuple<int64_t, int64_t, at::Tensor, at::Tensor, at::Tensor>> spans{
-        {0, txt.size(1), t_shift, t_scale, t_gate}};
-    for (size_t bi = 0; bi < txt_blocks_.size(); bi++) {
-      txt = block_forward(txt_blocks_[bi], txt, pe, spans,
-                          "dbg_txt_b" + std::to_string(bi));
-    }
+  TORCH_CHECK(txt_states.defined() || context.defined(),
+              "forward needs the raw context or precomputed txt_states");
+  if (txt_states.defined()) {
+    txt = txt_states;
+  } else {
+    txt = txt_stream(context, vec0);
   }
 
   at::Tensor refs;
@@ -334,13 +365,14 @@ at::Tensor Flux3DiT::forward(const at::Tensor &x, const at::Tensor &t,
   }
 
   // model.py:177-182: the image stream embeds t in the compute dtype; text and
-  // references sit at t = 0.
+  // references sit at t = 0. The cat is [timestep(B,), 0]: vec_img is one row per
+  // sample, vec_zero the single t=0 row (model.py:237).
   at::Tensor vec = mlp_embed(time_in_1_, time_in_2_,
                              timestep_embedding(at::cat({t, at::zeros({1}, t.options())})
                                                     .to(at::kBFloat16),
                                                 256));
   if (vec_target.defined()) vec = vec + vec_target;
-  at::Tensor vec_img = vec.slice(0, 0, 1), vec_zero = vec.slice(0, 1, 2);
+  at::Tensor vec_img = vec.slice(0, 0, B), vec_zero = vec.slice(0, B, B + 1);
   dbg("dbg_vec", vec);
   const auto [i_shift, i_scale, i_gate] = mod3(early_image_, vec_img);
   dbg("dbg_early_shift", i_shift);
@@ -400,8 +432,10 @@ at::Tensor Flux3DiT::forward(const at::Tensor &x, const at::Tensor &t,
   }
 
   // LastLayer (flux/layers.py:446-460): adaLN_modulation is Sequential(SiLU, Linear);
-  // shift is the first chunk, scale the second.
-  auto target = at::linear(at::silu(vec_img), final_ada_).chunk(2, -1);
+  // shift is the first chunk, scale the second. The head dim comes back here (B,1,C) -
+  // a (B,C) target right-aligns against (B,N,C) and would collide with N at B>1.
+  at::Tensor vec_final = vec_img.dim() == 2 ? vec_img.unsqueeze(1) : vec_img;
+  auto target = at::linear(at::silu(vec_final), final_ada_).chunk(2, -1);
   at::Tensor out = adaln(joint.slice(1, 0, H * W), target[1], target[0], config_.eps);
   out = at::linear(out, final_lin_);
   return out.transpose(1, 2).reshape({B, config_.in_channels, H, W});

@@ -42,10 +42,32 @@ class Flux3DiT {
   /** x [B, 128, H, W] bf16, t [B] fp32 (the sigma itself), context [B, S, 20480] bf16,
    *  sigmas the sampler schedule including the trailing 0 (the flow map target comes
    *  from the next entry, model.py:164-169). ref_latents: [B, 128, h, w] processed
-   *  latents riding the image_cond stream. */
+   *  latents riding the image_cond stream.
+   *
+   *  txt_states (flow_map=false checkpoints only): the precomputed early-text-stream
+   *  outputs from preprocess_txt, cat'd over the batch exactly like comfy's cond_cat -
+   *  model_base.py:1153-1164 hands them to _forward instead of the raw context, and
+   *  the base anchor chain forwards them this way at the calc_cond_batch batch size. */
   at::Tensor forward(const at::Tensor &x, const at::Tensor &t, const at::Tensor &context,
                      const std::vector<double> &sigmas,
-                     const std::vector<at::Tensor> &ref_latents = {}) const;
+                     const std::vector<at::Tensor> &ref_latents = {},
+                     const at::Tensor &txt_states = {}) const;
+
+  /** The step-distilled variant embeds the next sigma per step (ref_time_in weights
+   *  present, model_detection.py:273); the base variant lacks them and runs the early
+   *  text stream once per conditioning instead (see preprocess_txt). */
+  bool flow_map() const { return flow_map_; }
+
+  /** model_base.py:1158 preprocess_conds for the text stream: txt_in + the 5 txt blocks
+   *  at batch 1 with the t=0 modulation only (no per-step target time - the base
+   *  variant has no flow map). context bf16 [1, S, 20480] -> states bf16 [1, S, 3072].
+   *  comfy runs this once per conditioning under torch.inference_mode; the C++ pipeline
+   *  calls it once per generate() in the DIT phase. */
+  at::Tensor preprocess_txt(const at::Tensor &context) const;
+
+  /** The txt stream body shared by preprocess_txt and the distilled forward (which
+   *  re-runs it every step with time 0 + the flow-map target in vec0). */
+  at::Tensor txt_stream(const at::Tensor &context, const at::Tensor &vec0) const;
 
  private:
   struct Block {
@@ -64,7 +86,8 @@ class Flux3DiT {
                                                        at::Tensor>> &spans,
                            const std::string &label) const;
   /** Modulation (flux/layers.py:140-155): silu(vec) through the [9216, 3072] lin, chunked
-   *  shift | scale | gate, each (1, 1, hidden). */
+   *  shift | scale | gate, each (rows, 1, hidden) - one row per sample, or one total at
+   *  batch 1. */
   std::tuple<at::Tensor, at::Tensor, at::Tensor> mod3(const at::Tensor &lin,
                                                       const at::Tensor &vec) const;
   /** MLPEmbedder (flux/layers.py:63-71): out_layer(silu(in_layer(x))). */
@@ -77,6 +100,7 @@ class Flux3DiT {
 
   Flux3Config config_;
   at::Device device_;
+  bool flow_map_ = true;
 
   at::Tensor emb_in_image_, emb_in_cond_, txt_in_w_;
   at::Tensor time_in_1_, time_in_2_, ref_time_in_1_, ref_time_in_2_;

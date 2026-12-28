@@ -76,6 +76,24 @@ at::Tensor sample(const DenoiseFn &denoise, const at::Tensor &context_pos,
   return x;
 }
 
+at::Tensor sample_batched(const PairDenoiseFn &denoise, const at::Tensor &noise,
+                          const std::vector<double> &sigmas, double cfg) {
+  at::Tensor x = noise.to(at::kFloat);
+  for (size_t i = 0; i + 1 < sigmas.size(); i++) {
+    const double sigma_hat = sigmas[i];
+    const auto [cond_pred, uncond_pred] = denoise(x, sigma_hat);
+    // cfg_function (samplers.py:609), on the denoised predictions - apply_model already
+    // folded CONST.calculate_denoised before the chunk split (model_base.py:271,335).
+    const at::Tensor denoised = uncond_pred + (cond_pred - uncond_pred) * cfg;
+    // to_d's divisor is a broadcast CUDA tensor, not a C++ double scalar: the fold into a
+    // reciprocal multiply rounds 1 ulp off from step 4 onward (see sample()).
+    const at::Tensor d = (x - denoised) /
+                         at::tensor({sigma_hat}, x.options()).view({1, 1, 1, 1});
+    x = x + d * (sigmas[i + 1] - sigma_hat);
+  }
+  return x;
+}
+
 // ModelSamplingDiscreteFlow.sigma (model_sampling.py:339-340): time_snr_shift(shift,
 // timestep / multiplier). The scalar fold matches the reference operand kinds: div by
 // the python int multiplier rides ATen's scalar path, the final division is
