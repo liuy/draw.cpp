@@ -70,3 +70,65 @@ TEST_CASE("flux3-klein i2i end to end reproduces the anchor PNG bytes") {
   MESSAGE("png bytes " << r.png.size() << ", first divergence at " << first_bad);
   CHECK(first_bad == want.size());
 }
+
+TEST_CASE("flux3-klein-base i2i end to end reproduces the anchor PNG bytes") {
+  // The base variant runs the same ref chain through the batch-2 CFG path: the target
+  // stays at the request size (the base t2i graph + ref nodes), the reference rides both
+  // cond rows, and the anchor is the comfy server's render of exactly that graph.
+  if (std::getenv("DRAW_E2E") == nullptr) {
+    MESSAGE("DRAW_E2E not set; skipping");
+    return;
+  }
+  const char *ANCHOR = "/home/yliu/repos/ComfyUI-ref/anchors/klein_base_i2i_s7.png";
+  std::ifstream ref(ANCHOR, std::ios::binary);
+  REQUIRE_MESSAGE(ref, "anchor PNG missing: " << ANCHOR);
+  std::vector<char> want((std::istreambuf_iterator<char>(ref)), std::istreambuf_iterator<char>());
+
+  draw::SafeFile fx(drawtest::fixture_path("flux3_base_i2i/dit_steps.safetensors"));
+  const nlohmann::json meta = drawtest::load_json("flux3_base_i2i/tokens.json");
+  std::ifstream pf(drawtest::fixture_path("flux3_base_i2i/png_prompt.txt"), std::ios::binary);
+  REQUIRE_MESSAGE(pf, "png_prompt.txt fixture missing");
+  const std::string prompt_text((std::istreambuf_iterator<char>(pf)),
+                                std::istreambuf_iterator<char>());
+
+  draw::SampleParams p;
+  p.prompt = meta["pos_text"].get<std::string>();
+  p.negative = meta["neg_text"].get<std::string>();
+  p.width = meta["width"].get<int>();
+  p.height = meta["height"].get<int>();
+  p.steps = meta["steps"].get<int>();
+  p.cfg = meta["cfg"].get<double>();
+  p.seed = meta["seed"].get<int64_t>();
+  p.png_text = {{"prompt", prompt_text}};
+  // LoadImage's output (PIL RGB /255) is frozen in the fixture so the gate never
+  // depends on a PNG decoder.
+  draw::SafeFile ref_fx(drawtest::fixture_path("flux3_base_i2i/ref_chain.safetensors"));
+  p.ref_image = ref_fx.load("loadimage");
+  REQUIRE(p.ref_image.sizes() == std::vector<int64_t>({1, 1024, 1024, 3}));
+
+  draw::Pipeline pipeline(MODELS_DIR, TOK_DIR, at::kCUDA, "flux3-klein-base");
+  const auto t0 = std::chrono::steady_clock::now();
+  const draw::GenResult r = pipeline.generate(p);
+  const double wall_ms = std::chrono::duration<double, std::milli>(
+                             std::chrono::steady_clock::now() - t0)
+                             .count();
+  std::printf("flux3-klein-base i2i e2e: seed %lld te %.0f ms sample %.0f ms (%.2f s/it) "
+              "vae %.0f ms wall %.0f ms\n",
+              static_cast<long long>(r.seed), r.te_ms, r.sample_ms,
+              r.sample_ms / 1000.0 / std::max(1, p.steps), r.vae_ms, wall_ms);
+  REQUIRE(r.latent_raw.sizes() == std::vector<int64_t>({1, 128, 64, 64}));
+  const double le = drawtest::rel_err(r.latent_raw.cpu(), fx.load("latent_raw"));
+  MESSAGE("latent rel err = " << le);
+  CHECK(r.latent_raw.cpu().equal(fx.load("latent_raw")));
+
+  REQUIRE(r.png.size() == want.size());
+  size_t first_bad = want.size();
+  for (size_t i = 0; i < want.size(); i++) {
+    if (r.png[i] != static_cast<uint8_t>(want[i])) {
+      first_bad = i;
+      break;
+    }
+  }
+  MESSAGE("png bytes " << r.png.size() << ", first divergence at " << first_bad);
+  CHECK(first_bad == want.size());
+}
