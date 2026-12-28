@@ -1,9 +1,11 @@
 // The de-libtorch SDPA slice: comfy.ops.scaled_dot_product_attention's backend walk
 // (the >=128K-element priority branch), with the cudnn-attention branch replaced by
-// a direct cudnn-frontend graph API call (see docs/de-libtorch.md section 5 for the
-// segment census that decided which segments land here). Callers must hold the same
-// call form as the reference model code - the per-segment q/k/v views and the
-// bool/float attn_mask exactly as comfy passes them.
+// a direct cudnn-frontend graph API call (see docs/de-libtorch.md sections 8-10 for
+// the segment census that decided which segments land here). The comfy branch is
+// owned by this call: below 128K query elements the plain global backend order runs,
+// at or above it the comfy priority {flash, cudnn, efficient, math} wraps the whole
+// call - callers pass their per-segment q/k/v views and bool/float attn_mask exactly
+// as the reference model code does, with no surrounding SdpPriority of their own.
 
 #pragma once
 
