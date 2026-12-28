@@ -53,7 +53,7 @@ comfy 就不受限；可达性勘误见 AGENTS.md）。换卡/换 torch 版本�
 | swiglu 量化链 | 13940 (7037) | 同左 | 6737 (3406) | 1949 (1012) | **1946 (1011)** |
 
 括号值 M=4148。五项（rms_rope、qkv 视图、adaln 全行/prefix、swiglu）**全部低于 native**。
-swiglu 的管线结构（B 寄存器化 + ldmatrix + k-loop 交织）见 AGENTS.md 第二十四轮记录。
+swiglu 的管线结构（B 寄存器化 + ldmatrix + k-loop 交织）见文末「融合核管线」节。
 
 ### 每样本占比（25 步样本折算，计数见「方法论」；分母 = 41.3 s txt2img DiT 预算）
 
@@ -327,3 +327,42 @@ native 抛错单次回退 eager 并计数）+ `tools/bench/bench_comfy_native.py
   packed-qkv 分块视图上失配、全 forward 回落 eager 链）；修复后 1.65–1.66 / 3.81–3.82。
   第二十三轮 prefix-KV 后 1.62–1.63 / 2.18–2.19，锚点 PNG 迁到新栈双 md5
   （cb513759 / 4d6b3504）。
+
+## 融合核管线（2026-12-28 自 AGENTS.md 迁入）
+
+数值契约留在 AGENTS.md「数值对齐铁律」（cuBLAS bf16 GEMM 归约序 = mma.sync m16n8k16
+递增 k，k 升序、fp32 累加、无 split-K 即逐位复刻 ATen bmm）。本节是 swiglu / rotate+quant
+核的实现叙事（寄存器分配 / 双缓冲 / 混洗 / cp.async 深度）：
+
+- 管线结构（swiglu 1946µs / rotate+quant 638µs@M=8250 的形态）：16 个同构 warp
+  各持 16 个固定 n 列的**全量 B 片寄存器**（64×4B，每块一次 8 KiB 读）；swiglu 后的
+  A 片走双缓冲共享 [group][k]、16B 单元 XOR(g&7) 混洗 + ldmatrix.x4；rot 值停第二组
+  双缓冲 [group][n]（字级 XOR 4×(g&7)）等行 absmax；**swiglu 代数与上一行的 quantize
+  交织进 TC bound 的 k-loop**（mma 段 12.1k cy/行 vs issue 仅 ~4k，代数链 ~680µs 由此
+  吸收），r+2 行 x 预取 L2，每行单屏障 + 各 warp 自归约 absmax（lane 跨步 LDS +
+  butterfly，除数落寄存器）。纯拷贝侧（K=4096 无激活）producer 用 cp.async 两级。
+  产出单元的地址数学坍缩为 g = warp+16p、c = lane——pg/pc 数组是纯浪费。
+- mma 片寄存器序：A 片 {a0=(g,cc), a1=(g+8,cc), a2=(g,cc+8), a3=(g+8,cc+8)}；B 片每
+  线程持同一 n 列的 (k,k+1) 与 (k+8,k+9) 两对（ht [n][k] 布局下一次 4B load 一对）。
+- **cp.async 流水深度上不去**：A 暂存用 3 级 cp.async（发出 r+2 行、wait_group 1）在
+  真机上出现 ~1/250 万行的单行 2 组损坏（相邻 group 全错、scale 不变——A 片陈旧）；
+  逻辑上 hazard/屏障完备，疑为 sm_89 cp.async→ldmatrix 可见性边角。2 级（发出 r+1、
+  wait 0）+ 前导行普通拷贝稳定全绿——深度收益只有 ~10µs，不值得追。
+
+## 性能可行动项（2026-12-28 自 AGENTS.md 迁入）
+
+1. ~~gate_up int8 GEMM (M=4096, K=4096, N=24576)~~ **已收**：identity swizzle
+   128x256x64 st4 pin 后 5.10→4.75 ms（174 TOPS），同法收掉 qkv (4096,4096,12288)
+   2.46→2.31 ms 与 to_out (4096,4096,4096) 0.85→0.82 ms；整机 txt2img 1.51→1.44、
+   img2img 2.06→1.99（graph 默认关，锚逐字节；见「第二十九轮」节）。**剩余**：comfy
+   该 shape 的 4.61 ms（179 TOPS）仍快 3%——其 tile 不在 CUTLASS sm89 IMMA 常规几何
+   （128/256 系）也不在 cuBLASLt 表内，追平需试 128x192 等 6-warp 几何（另立一轮）。
+2. int8 GEMM 的 N=4096 族（to_q/k/v 拆分侧）：当前 ours 全链 2298µs vs native
+   2172µs（高 6%）。rotate→quant 核已两轮打磨：融合 + 第二十七轮 L2 行预取
+   （0-4 行前导、r+2/r+3 滚动）+ 32 行/块（653→517µs@M=8250）。**≤2100 实测不可达**：
+   去掉 mma 的同几何变体 398µs = DRAM 地板，满核 517µs 的差值是 B-寄存器设计
+   （117 寄存器 → 1 CTA/SM）的每行延迟链，2 行交织需 +32 acc 寄存器必溢出；GEMM+epi
+   1760-1870µs = 86% int8 TC 峰值（追加 3 个 vLLM 表外 tile 全无增益）；双流 M 分块
+   重叠实测加性（quant CTA 与 CUTLASS CTA 无法共驻）。打平需把 rotate→quant 融进
+   GEMM 的 CUTLASS mainloop（native 同款路线，工程量另立一轮）。
+3. DiT 采样器其余融合核已接近访存下限。

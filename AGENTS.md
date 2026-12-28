@@ -17,16 +17,16 @@ cmake --build build -j$(nproc)
 - `make check-e2e` — e2e 闸门（`DRAW_E2E=1` + `ctest -L e2e`）：7 个 2 步锚（每族 t2i/i2i）
   与 comfy 同输入逐字节，生产分辨率不减（klein dev 1024² t2i / 4MP i2i、klein base 1024²×2、
   O1 t2i 1024² + i2i 2048²（ISTTP 4MP 恒等约束）、qwen 1024²×2）。
-- 官方全参 e2e **无专用目标**（用户裁决 12-28）：2 步锚证明的是同一份代码，生产 sigma
-  序列由单测逐位钉死，全参跑一遍只剩仪式价值。需要全参深检时，用 dump 工具的默认锚重 dump
-  到独立目录，再 `DRAW_FIXTURE_DIR=<dir> DRAW_E2E=1 ctest -L e2e`。
+- 官方全参 e2e 无专用目标：2 步锚证明的是同一份代码，生产 sigma 序列由单测逐位钉死。
+  需要全参深检时，用 dump 工具的默认锚重 dump 到独立目录，再
+  `DRAW_FIXTURE_DIR=<dir> DRAW_E2E=1 ctest -L e2e`。
 - `make check-mem` — 内存安全门（~80s）：`PYTORCH_NO_CUDA_MEMORY_CACHING=1
   compute-sanitizer --tool memcheck build/test_quant --test-case=<内核白名单>`，exit 0 + 0
   error 才过（跑法收窄：sanitizer 只过 test_quant 里触 CUDA 内核的断言——doctest `--test-case`
   白名单；CPU-only 用例在 sanitizer 下无价值，OOB 覆盖不减）。**必须带该环境
   变量**：caching allocator 从大 cudaMalloc 块里子分配，越界写落进块内 slack 时位级测试照样全绿
   （比较只覆盖界内字节，"值对但写错地址"正是位级闸门的盲区），sanitizer 也只在每张量独立
-  cudaMalloc 时才看见（第二十五轮实证：17/17 全绿与 498 invalid write 并存）。动过 fused 核的
+  cudaMalloc 时才看见（实证：17/17 全绿与 498 invalid write 并存）。动过 fused 核的
   提交在 `make check` 之后补跑此门。
 - `make lint` — clang-tidy（curated 集，`.clang-tidy` 入库），src/*.cpp 全量，0 告警为绿。
   二进制不在 apt（无 root）：`pip install clang-tools && clang-tools install clang-tidy`。
@@ -36,30 +36,22 @@ cmake --build build -j$(nproc)
   anchors_o1/ 的 `*_2step.*`；API 图 commit 在 tools/align/anchor_api/）→
   `tools/align/dump_anchor_fixtures.sh`（逐个 dump，进程内先验终态 latent 与锚位级一致才落盘；
   dump 工具缺省直写 tests/fixtures）。
-### 2 步锚（2026-12-28 测试体系 10x 提速轮；同日坍缩为单树单名）
-2 步锚 = 锚的可选输入（步数）降档后从 comfy 重新渲染的位级锚：同 seed/分辨率/图只改步数，
-循环体不变；每个 dump 工具进程内先验与锚逐位才写 fixture，验证效力与全参锚同级（锚对齐方法
-论的"输入是锚的可选参数"判例的直接应用）。步数取 2（用户裁决 12-28）：定性覆盖 = σ=1.0 全噪
-声态 + 一个中间 σ 部分去噪态各一次前向 + 一次非终态 euler 步，单中间态已接受；4→2 每锚省 2 次
-前向。速度是参数（steps=2）不是身份：无 fast 命名、无第二棵 fixture 树（tests/fixtures-fast
-已删——双树为已删除的 check-full nightly 而设计，用户裁决"原地优化"）。
-官方全参锚不删（无专用闸门）：无后缀文件是 i2i 锚图的 LoadImage 输入与 dump 工具的默认
---anchor。
-生产形状覆盖：每族至少一个生产分辨率锚；O1 t2i 锚 1024²，i2i 锚 2048²（ISTTP 4MP 恒等是
+### 2 步锚
+
+锚的输入（步数）是可选参数：2 步锚 = 同 seed/分辨率/图、只改步数，从 comfy 重渲的位级锚，
+验证效力与全参锚同级。步数取 2 的依据：定性覆盖 = σ=1.0 全噪声态 + 一个中间 σ 部分去噪态
+各一次前向 + 一次非终态 euler 步。速度是参数（steps=2）不是身份——无第二棵 fixture 树、
+无 fast 命名。官方全参锚文件（无后缀）保留：它是 i2i 锚图的 LoadImage 输入与 dump 工具的
+默认 --anchor。
+生产形状覆盖：每族至少一个生产分辨率锚（清单见 `make check-e2e`；ISTTP 4MP 恒等是
 C++ 唯一支持的 ref 形态）。
-去 fast 命名对照（2026-12-28）：
-- ComfyUI-ref `anchors/`、`anchors_o1/`：`*_fast2.*` → `*_2step.*`；过时的 `*_fast4.*`
-  中间产物已删（无消费者）。
-- `tools/align/anchor_api/`：`*_fast2_api.json` → `*_api.json`（官方图为 `*_api_s7.json`）。
-  **json 内容未动**：SaveImage filename_prefix 仍是 `*_fast2`——锚 PNG 的 tEXt chunk 与图
-  逐字节绑定，改 prefix = 换全部锚字节；render_anchors.sh 的 mv_out 搜索前缀因此跟图内容走、
-  落盘名带 `_2step`。
-- `tools/align/`：render_fast_anchors.sh → render_anchors.sh；dump_fast_fixtures.sh →
-  dump_anchor_fixtures.sh。
-- fixture meta（`flux3*/tokens.json`、`hidream_o1*/tokens.json`、`large/full*_meta.json`）的
-  anchor 路径同步为 `_2step` / `tests/fixtures`。
+命名约定：ComfyUI-ref 锚文件带 `_2step` 后缀（无后缀 = 官方全参）；API 图
+`tools/align/anchor_api/*_api.json`；各族锚 PNG/latent 的 md5 不在本文罗列——见对应
+测试断言与 anchors/、tests/fixtures/ 的文件名。**API 图 json 内容与锚 PNG 逐字节绑定**（SaveImage
+filename_prefix 冻结在 tEXt chunk 里，改 prefix = 换全部锚字节）；render_anchors.sh 的
+mv_out 搜索前缀跟图内容走、落盘名带 `_2step`。
 锚 PNG 的 tEXt chunk = 渲染图 json.dumps 的字节，png_prompt.txt 一律从锚 PNG 本身提取
-（dump 工具 `--anchor-png`），不能用 /tmp 的 api json 代（官方锚曾因此差 8 字节）。
+（dump 工具 `--anchor-png`），不能用 /tmp 的 api json 代（曾因此差 8 字节）。
 - `make align` — 逐层对拍 `draw dump` 与 python 参照。
 - `make bench` — 融合核 / int8 GEMM / e2e 统一基准表（方法与基线见 docs/bench.md）。
 
@@ -119,37 +111,24 @@ dtype 提升、查表计算设备、标量语义、张量布局。位级锚定�
   树，其余 warp 贡献精确零；LN(4096 宽) 每线程 8 个 vec4 = 32 元素全 Welford（FMA 链）+ warp 树
   + 4 warp 共享组合；rstd = `rsqrtf(sum/N + eps)`；rms 的 apply 是 `gamma * (rstd * x)`，无
   affine 的 LN 是 `rstd * (x - mean)`——乘法顺序与舍入边界在 tests/test_ops.cpp 逐位钉死。
-- **native `_C.so` ≠ eager 位级（第十八轮探针实证）**：rms_rope 差 0.002%、adaln 差 34%、
+- **native `_C.so` ≠ eager 位级（探针实证）**：rms_rope 差 0.002%、adaln 差 34%、
   swiglu 量化链差 8.6% 且 scale 全行不同——comfy_kitchen 的 cuda 后端不是 eager 的逐位复刻，
   不能当 fixture，也不能证明"融合必位级安全"。位级唯一参照是 ATen 链本身。
 - **融合核 guard 必须覆盖 e2e 真实布局**：DiT 的 q/k 是 packed-qkv GEMM 输出的 chunk 视图
   （token stride 12288，非 contiguous）；contiguous-only guard 会静默回落全 eager 链，数值
-  逐位不变（PNG 锚不红，只有 s/it 红——第二十二轮 1.96→1.65 s/it 回归根因，r17 基 1.76）。
+  逐位不变（PNG 锚不红，只有 s/it 红——回归根因，基线见 docs/bench.md）。
   bench_ops 的 `rms_rope_qkv` 行按该布局计时防复发；新融合核验收必须同时喂 contiguous 与
   e2e 视图两种输入。
-- **cuBLAS bf16 GEMM 的归约序 = mma.sync m16n8k16 递增 k**（sm_89 实证，0/101M 差异）：自写
+- **cuBLAS bf16 GEMM 的归约序 = mma.sync m16n8k16 递增 k**（sm_89，0/101M 差异）：自写
   kernel 用相同 HMMA 指令序列（k 升序、fp32 累加、无 split-K）即逐位复刻 ATen bmm——swiglu
-  融合核走的就是这条路线。A 片寄存器序 {a0=(g,cc), a1=(g+8,cc), a2=(g,cc+8), a3=(g+8,cc+8)}；
-  B 片每线程持同一 n 列的 (k,k+1) 与 (k+8,k+9) 两对（ht [n][k] 布局下一次 4B load 一对）。
-  第二十四轮管线结构（swiglu 1946µs / rotate+quant 638µs@M=8250 的形态）：16 个同构 warp
-  各持 16 个固定 n 列的**全量 B 片寄存器**（64×4B，每块一次 8 KiB 读）；swiglu 后的 A 片走
-  双缓冲共享 [group][k]、16B 单元 XOR(g&7) 混洗 + ldmatrix.x4；rot 值停第二组双缓冲
-  [group][n]（字级 XOR 4×(g&7)）等行 absmax；**swiglu 代数与上一行的 quantize 交织进 TC
-  bound 的 k-loop**（mma 段 12.1k cy/行 vs issue 仅 ~4k，代数链 ~680µs 由此吸收），r+2 行
-  x 预取 L2，每行单屏障 + 各 warp 自归约 absmax（lane 跨步 LDS + butterfly，除数落寄存器）。
-  纯拷贝侧（K=4096 无激活）producer 用 cp.async 两级。产出单元的地址数学坍缩为
-  g = warp+16p、c = lane——pg/pc 数组是纯浪费。
-- **ATen 把 3D@2D matmul 折叠成 2D GEMM，且小 M' 会换 kernel**（第二十三轮实证）：convrot
+  融合核走的就是这条路线（核内寄存器分配/双缓冲/XOR 混洗/cp.async 管线结构见
+  docs/bench.md「融合核管线」节）。
+- **ATen 把 3D@2D matmul 折叠成 2D GEMM，且小 M' 会换 kernel**：convrot
   激活旋转 `torch.matmul((M, n_groups, 256), h)` 实际跑 `(M*n_groups, 256)@(256,256)`；
   down-proj 旋转（48 组）在 M'≈2496-2784 区间切到不同归约序的 algo（数据依赖地差 1 ulp），
   M≥64 逐位一致。融合 swiglu 核的 mma 旋转只钉死大 M 行为——guard 要求 `M*(K/group) >= 4096`，
-  更小的 M 走 ATen 镜像链。prefix-KV 的前缀 pass（52 行）是真实命中者。K=4096 侧（16 组）
-  的 mma 序在 M'=65536/66464/132000（m=4096/4154/8250，即 prefix-KV 的 target/prefix/full
-  三形态）都与 fixture 逐位一致（第二十四轮 test_dit 前缀拆分 fixture 全绿）。
-- **cp.async 流水深度上不去**（第二十四轮实证）：swiglu/rotate 核的 A 暂存用 3 级 cp.async
-  （发出 r+2 行、wait_group 1）在真机上出现 ~1/250 万行的单行 2 组损坏（相邻 group 全错、
-  scale 不变——A 片陈旧）；逻辑上 hazard/屏障完备，疑为 sm_89 cp.async→ldmatrix 可见性
-  边角。2 级（发出 r+1、wait 0）+ 前导行普通拷贝稳定全绿——深度收益只有 ~10µs，不值得追。
+  更小的 M 走 ATen 镜像链（prefix-KV 的前缀 pass 52 行是真实命中者；K=4096 侧 mma 序
+  与 fixture 逐位一致，test_dit 前缀拆分 fixture 验证）。
 - **process_in 类查表先升 fp32**：comfy 的 mu 在 sd.py:1418 先升 fp32 才进 process_latent_in；
   C++ 若按 VAE 输出的 bf16 scalar_type 建 mean/std 表，减/除每步 bf16 舍入。
 - **TE embedding 保留 checkpoint 的 bf16 颗粒**：weight 为 bf16 时禁用 fp32 out_dtype（ops.py:771），
@@ -199,7 +178,7 @@ dtype 提升、查表计算设备、标量语义、张量布局。位级锚定�
   qwen_image21.py:76）：丢了它 build_sequence 的分段布局静默改变——前几行逐位相同、其余全错，
   伪装成"逐行数值噪声"。
 
-### FLUX.3 Klein（flux3_dit.cpp / kitchen_attn.cpp，Round A 2026-12-28）
+### FLUX.3 Klein（flux3_dit.cpp / kitchen_attn.cpp）
 
 - **注意力分派是逐块的，不是逐模型的**：checkpoint 每块带 `comfy_attention.config`
   U8 blob。klein 里 `content_mode_blocks.image.*` 与 `single_blocks.*` 带
@@ -230,23 +209,21 @@ dtype 提升、查表计算设备、标量语义、张量布局。位级锚定�
   tap [4,8,12,16,20,24,28,32] 取**层输入**（= prelayers 已有语义），context =
   movedim(1,2).flatten(2) → (1,S,20480)，无 system 切片。encode_pair 的 o_proj 缓冲
   形状曾是 (hidden,hidden)——8B 的 hidden==4096 掩盖了它，4B 会当场爆。
-- 对拍工具：`tools/align/dump_flux3.py`（flux3 侧 fixtures：tokens/TE context/逐步 DiT
-  x,t,out/终态 latent，在 ComfyUI-ref 里 in-process 跑 comfy.sample.sample，脚本内即验
-  锚点位级一致；DiT 逐阶段 bisect 靠两边探针——comfy-ref 的 `DRAW_FLUX3_DEBUG=<dir>`
-  环境变量钩子已写进 `~/repos/ComfyUI-ref/comfy/ldm/flux3/model.py`（env-gated，首次
-  forward 落盘），C++ 侧对应 `DRAW_FLUX3_BISECT=<dir>`（flux3_dit.cpp dbg()，同样首次
-  forward 落盘，probe 文件名逐一对齐）。两探针常驻，属对拍设施不是调试残留。
+- 对拍工具：`tools/align/dump_flux3.py`（生成 flux3 侧 fixtures 并在 ComfyUI-ref 里
+  in-process 跑 comfy.sample.sample，脚本内即验锚点位级一致）。DiT 逐阶段 bisect 双侧
+  常驻探针（对拍设施，非调试残留）：comfy-ref `DRAW_FLUX3_DEBUG=<dir>`（钩子在
+  comfy/ldm/flux3/model.py）↔ C++ `DRAW_FLUX3_BISECT=<dir>`（flux3_dit.cpp dbg()），
+  均首次 forward 落盘、文件名逐一对齐。
 
 - 采样：ModelSamplingFlux 节点 max=base=ln16 → shift 恰等于 base；euler/simple 16 步
-  cfg=1.0 复用既有 sample()/simple_sigmas()。锚点 seed=7：
-  tests/fixtures/flux3/（tools/align/dump_flux3.py 生成，latent 与 anchors/klein_ref_s7
-  位级同）。
-- Round A 闸门（tests/test_flux3_dit.cpp）：单步 forward（fixture 第 0/15 步）与 16 步
+  cfg=1.0 复用既有 sample()/simple_sigmas()。锚点 seed=7，fixtures 由 dump_flux3.py 生成
+  （latent 与 anchors/klein_ref_s7 位级同）。
+- 闸门（tests/test_flux3_dit.cpp）：单步 forward（fixture 第 0/15 步）与 16 步
   euler 终态 latent 全部与 comfy dump 位级一致（dump 脚本内已验 = PHASE0 锚）。测试的
   denoise 闭包必须自己折算 CONST calculate_denoised（`x - out.float()*sigma`），直接把
   模型输出喂给 sample() 会让循环从第 1 步起跑飞——sampler 契约是"denoised 预测"。
 
-### FLUX.2 VAE（flux2_vae.cpp / kitchen_gn.cpp，Round B 2026-12-28）
+### FLUX.2 VAE（flux2_vae.cpp / kitchen_gn.cpp）
 
 - **家族判别**：checkpoint 带 `bn.running_mean`（sd.py:731-737）→ SD 系 AutoencoderKL +
   `batch_norm_latent` + `fused_norm`，latent 32ch、patchify 2x2（条件里的 128ch = 32x4），
@@ -280,7 +257,7 @@ dtype 提升、查表计算设备、标量语义、张量布局。位级锚定�
   带 tEXt "prompt" chunk（内容 = API graph 的 json.dumps）。encode_png 的扩展参数
   （level/truncate/text）两族各用各的；md5 闸门依赖全部四处。
 
-### FLUX.3 Klein 管线（pipeline.cpp generate_flux3，Round B 2026-12-28）
+### FLUX.3 Klein 管线（pipeline.cpp generate_flux3）
 
 - `--model flux3-klein` 显式选择（不用 header 自动识别：选型是意图而非探测，显式 flag 让
   gen 命令可预期，也省一次大文件的 header 探测）。模型目录沿用 --models-dir：
@@ -293,13 +270,13 @@ dtype 提升、查表计算设备、标量语义、张量布局。位级锚定�
   例外：目标尺寸来自请求，见 base 变体节）→
   ReferenceMultiLatent("resize", 1MP)：lanczos（torch 2.12+ 的 `interpolate(mode="lanczos")`
   = aten `_upsample_lanczos2d_aa`，CPU fp32，clamp [0,1]）→ flux2 encode → reference_latents
-  （bf16 随 forward cast）。i2i PNG md5 = 锚 `77deb480…`
-  （tests/fixtures/flux3/i2i_anchor.png，工具 tools/align/dump_flux3_i2i.py）。
+  （bf16 随 forward cast）。i2i 锚 = tests/fixtures/flux3/i2i_anchor.png
+  （工具 tools/align/dump_flux3_i2i.py，md5 见测试）。
 - CLI：`--png-prompt-file` 把文件字节作为 tEXt "prompt" 嵌入（锚的 metadata chunk）；
   不传则无 metadata——像素仍逐位，文件 md5 自然不同。复现锚 md5 时该文件必须是锚里
   那段 `json.dumps(API graph)` 的字节（1616 B），不是原始 API json 文件本身。
 
-### FLUX.3 Klein base 变体（CFG 双分支，2026-12-28）
+### FLUX.3 Klein base 变体（CFG 双分支）
 
 - **flow_map 判别按 checkpoint 键**（model_detection.py:273）：`ref_time_in.in_layer.weight`
   在 = 蒸馏 dev（每步 vec += ref_time_in(te(next_sigma))）；**不在 = base**（50 步 cfg 4.0，
@@ -309,7 +286,7 @@ dtype 提升、查表计算设备、标量语义、张量布局。位级锚定�
   **每个条件各跑一次** preprocess_conds（batch 1，vec = time0，无每步 target），产物
   txt_states 塞进 cond dict 并删掉 c_crossattn；`_forward` 收到 txt_states 就跳过文本流。
   服务器把整个 prompt 执行包在 torch.inference_mode 里（execution.py:822）——**脱离
-  inference_mode 的脚本/探针不走这条分支**（本轮 0.674 位差的根源之一）。C++ 侧
+  inference_mode 的脚本/探针不走这条分支**（base 0.674 位差的根源之一）。C++ 侧
   `Flux3DiT::preprocess_txt` 在 DIT 相跑两次（pos/neg 各一次，与条件同生命周期）。
 - **image/joint 块跑 batch-2 单次前向，且 batch-2 ≠ 2×batch-1 位级**：calc_cond_batch
   在内存检查允许时把 cond+uncond 拼成一个前向（本机 16GB 允许；Flux3 未覆写
@@ -324,7 +301,7 @@ dtype 提升、查表计算设备、标量语义、张量布局。位级锚定�
 - cfg≈1.0 的 base 请求走 sample() 单分支 batch-1（sampling_function 的 cfg1 优化
   samplers.py:621）——不是 batch-2 路径。CLI 族缺省：parse_gen 尾部 flux3-klein-base
   → steps=50/cfg=4.0（显式 flag 恒胜）。
-- **base i2i 的 ref 路由（batch-2 CFG 下，2026-12-28 实测）**：官方 base i2i 子图把
+- **base i2i 的 ref 路由（batch-2 CFG 下实测）**：官方 base i2i 子图把
   ReferenceMultiLatent 接在 positive + **negative** 两路 conditioning 上（输出也是两路
   各自带着 reference_latents 进 KSampler）——uncond 行 = 空词 + 同一 ref。base 的
   extra_conds（inference_mode 且无 flow_map）对每条 cond 各跑一次 preprocess_conds：
@@ -344,21 +321,13 @@ dtype 提升、查表计算设备、标量语义、张量布局。位级锚定�
   字节，C++ staged VRAM 下 untiled 能跑过（会得到不同字节）→ dev 显式钉死 tiled；
   base i2i 锚在服务器 staged VRAM 下无 fallback 日志 → untiled → base 走忠实
   try/catch（c10::OutOfMemoryError → emptyCache → decode_tiled）。
-- base i2i 位级锚：klein_base_i2i_s7.png `3290c41a9bb9d5119f3e1e4ffe788be8` /
-  latent `70f2d6c3d1d4df813d327a4658b0b660`（comfy 服务器两连渲逐位定；API 图 =
-  /tmp 构图的 base t2i 图 + ISTTP/ReferenceMultiLatent，tEXt prompt chunk 2196 B）。
-  fixtures 在 tests/fixtures/flux3_base_i2i/（`dump_flux3.py --base --i2i`，含首
-  forward 的 txt_states0/ref_states0 与 ref_chain 全链）；forwards=50 实证 batch-2
-  （每步一次双行前向）；dump 脚本 in-process 重渲与服务器锚逐位同（max_abs 0.0）。
-  性能：draw 2.58 s/it / 采样相 129 s vs comfy 原生 7.39 s/it / 369.5 s。
-- base 位级锚：klein_base_ref_s7.png `ceab4e320e7b514f08b98e4cf84ff773` /
-  latent `9f8d57bb425506964ad275e60fe4eb0e`（comfy 服务器两连渲逐位定）；fixtures 在
-  tests/fixtures/flux3_base/（`dump_flux3.py --base`，脚本内含 inference_mode 语义，
-  in-process 即验锚逐位）。性能：1.39 s/it（batch-2）/ 墙钟 71.8 s vs comfy 3.90 s/it
-  / 204.8 s；dev 0.68 s/it / 14.1 s（蒸馏税 ≈ 5 倍墙钟）。见 docs/bench.md base 节。
+- base 位级锚：klein_base_ref_s7.png（t2i）与 klein_base_i2i_s7.png（i2i）+ 两侧
+  latent 锚（comfy 服务器两连渲逐位定，md5 见测试/anchors 文件名）；fixtures =
+  `dump_flux3.py --base [--i2i]`（脚本内含 inference_mode 语义，in-process 即验锚
+  逐位）。性能对照与蒸馏税见 docs/bench.md base 节。
 
 
-### HiDream-O1-Image DiT（o1_dit.cpp，Round A 2026-12-28）
+### HiDream-O1-Image DiT（o1_dit.cpp）
 
 - **LM-as-DiT**：checkpoint 只有 `model.*`（Qwen3-VL-8B 本体 36 层 hidden4096 GQA 32/8 +
   x_embedder/t_embedder1/final_layer2；visual.* ViT 权重在文件里但 T2I 不跑）。TE 是
@@ -383,7 +352,7 @@ dtype 提升、查表计算设备、标量语义、张量布局。位级锚定�
   attention（无 causal mask）——快照 K/V fixture 36 层全钉（kv.safetensors）。
   **i2i 下 ar_len=176**（ViT token 计入前缀），AR pass 720K 元素 ≥128K → 走 comfy 优先级
   序（t2i 的 30 行走全局默认序）——C++ 侧按 numel 分派的两分支自动覆盖。
-- **i2i 双路 ref（编辑模式，Round C 2026-12-28）**：`--ref-image` 走官方 Full 模板编辑
+- **i2i 双路 ref（编辑模式）**：`--ref-image` 走官方 Full 模板编辑
   子图——ImageScaleToTotalPixels(lanczos, 4.0MP, steps 1) 只定目标尺寸（GetImageSize →
   floor(a/32)*32；**只做 scale 数学，不产像素**），HiDreamO1ReferenceImages 吃**原始**
   解码图（模板 link 362/318 实测接线）。ref 双路 = prepare_ref_images：
@@ -420,19 +389,18 @@ dtype 提升、查表计算设备、标量语义、张量布局。位级锚定�
   的 `model_sampling.timestep(t)`，CUDA mul.Scalar），不是 euler 家族的裸 sigma；
   calculate_denoised 仍按 sigma 缩放（`x - velocity * sigma_view`）。闭包里两笔分开：
   `ts = tensor({sigma}); t = ts.mul(1000.0)`——写 `tensor({sigma*1000})` 会差 1 ulp
-  （double 先乘再 round ≠ fp32 乘）。Round B 接管线时这是第一个坑。
-- 对拍工具：`tools/align/dump_o1.py`（tokens/cond/步 0,1,2,27 x+t+out/KV 36 层快照/终态
-  latent，脚本内即验锚 o1_int8_s7.latent 位级一致；在 ComfyUI-ref 里 in-process 走
-  SamplerCustom 同链）+ `tools/align/probe_o1_fwd.py`（单 forward 显微镜：monkeypatch
-  layer0 attention 抓 q/k/v/rope/子模块输出，DROP_O1_PROBE_MANUAL=1 开手动复算——**默认关**，
-  前置 SDPA 调用会扰动 forward 内的 attention 后端选择，clean 模式才等于参考语义）。
-  comfy-ref 侧 `DRAW_O1_DEBUG=<dir>`（hidream_o1/model.py，首次 forward 落盘）↔ C++ 侧
-  `DRAW_O1_BISECT=<dir>`（o1_dit.cpp dbg()），探针文件名一一对应，常驻对拍设施。
-- Round A 闸门（tests/test_o1_dit.cpp）：tokenizer ids / position_ids / normal 调度逐位、
+  （double 先乘再 round ≠ fp32 乘）。接管线时这是第一个坑。
+- 对拍工具：`tools/align/dump_o1.py`（在 ComfyUI-ref 里 in-process 走 SamplerCustom
+  同链，脚本内即验锚位级一致）+ `tools/align/probe_o1_fwd.py`（单 forward 显微镜；
+  DROP_O1_PROBE_MANUAL=1 开手动复算，**默认关**——前置 SDPA 调用会扰动 forward 内的
+  attention 后端选择，clean 模式才等于参考语义）。双侧常驻探针：comfy-ref
+  `DRAW_O1_DEBUG=<dir>`（hidream_o1/model.py）↔ C++ `DRAW_O1_BISECT=<dir>`
+  （o1_dit.cpp dbg()），文件名一一对应。
+- 闸门（tests/test_o1_dit.cpp）：tokenizer ids / position_ids / normal 调度逐位、
   冷步 forward + 36 层 KV 快照 + 热步 forward 逐位、28 步 LCM 终态 latent 逐位
   （= anchors_o1 位级锚）。
 
-### HiDream-O1 管线（pipeline.cpp generate_o1，Round B 2026-12-28）
+### HiDream-O1 管线（pipeline.cpp generate_o1）
 
 - `--model hidream-o1` 显式选择；模型目录只有
   diffusion_models/hidream_o1_image_dev_int8_convrot.safetensors（LM-as-DiT 无 TE/VAE
@@ -440,7 +408,7 @@ dtype 提升、查表计算设备、标量语义、张量布局。位级锚定�
   steps)` + `sample_lcm(7.6, 2.5)`，cfg 恒 1.0（dev 模板 SamplerCustom 单分支，非 1.0
   直接拒绝不静默忽略）；宽高 32 对齐（patch）。CLI 打印无 te/vae 项（tokenizer-only +
   像素重映射，无相级耗时）。
-- **gen 的缺省 flag 按模型族解析**（cli.cpp parse_gen 尾部，终审轮落地）：qwen21 用计划值
+- **gen 的缺省 flag 按模型族解析**（cli.cpp parse_gen 尾部）：qwen21 用计划值
   1024/25/2.5，hidream-o1 换官方 dev 图常数 2048/2048/28/1.0（usage 文案写的就是这些
   值）；显式 flag 恒胜——--cfg 2.5 照样到管线被拒，不静默改写。选实现而非把 usage 改成
   "requires"：cfg≠1.0 本就被硬拒，裸 `draw gen --model hidream-o1` 撞默认 2.5 是脚枪，
@@ -456,14 +424,14 @@ dtype 提升、查表计算设备、标量语义、张量布局。位级锚定�
   dump_o1.py 负责从锚提取成 png_prompt.txt。初始噪声 = `make_noise(seed, {1,3,H,W})`
   （prepare_noise CPU generator，与 fixture 逐位同）；x0 = 7.6*noise（CONST.noise_scaling
   在 sigma0=1 上）。
-- Round B 闸门：test_o1_dit 的 28 步 LCM 终态 → `o1_pixels` → PNG 全文件 = 锚
-  `83b38ec70b601c4b2640b5e4b2f43b0e`（单元级，闸住采样态之后的全部字节）；test_o1_pipeline
+- 闸门：test_o1_dit 的 28 步 LCM 终态 → `o1_pixels` → PNG 全文件 = 锚（单元级，
+  闸住采样态之后的全部字节，md5 见测试）；test_o1_pipeline
   （e2e 标签）走完整 Pipeline 同字节。
-- **i2i 已收（Round C 2026-12-28）**：编辑链 = load_png_rgb → o1_prepare_ref（ISTTP 数学 +
+- 编辑链：load_png_rgb → o1_prepare_ref（ISTTP 数学 +
   resize_tensor + 32-patch 流 + 384² lanczos ViT 路，CPU fp32 链 + bf16 落点）→
   o1_tokenize_ref/o1_position_ids_ref → DiT forward 带 ref_patches/image_embeds →
-  同一 sample_lcm/PNG 尾链。锚 `0f62ee6aabe92f4e07f112f5f6f5791d`（tests/fixtures/
-  hidream_o1_i2i/，tools/align/dump_o1_i2i.py）；两连跑逐位同，CLI/单元/e2e 三路全字节。
+  同一 sample_lcm/PNG 尾链。锚在 tests/fixtures/hidream_o1_i2i/（tools/align/
+  dump_o1_i2i.py，md5 见测试）；CLI/单元/e2e 三路全字节。
   drawgen 的 `--ref-image` 对该族即编辑模式；宽高从 ref 推导（4MP floor32），请求宽高
   不再校验 32 对齐（目标构造保证）。i2i CLI 打印加 cond 相（ref 链 + ViT，te_ms>0 时）。
 
@@ -515,21 +483,20 @@ dtype 提升、查表计算设备、标量语义、张量布局。位级锚定�
   让 comfy 自己 process_latent_in——手写 process_in 会被 extra_conds 二次处理。
 - llama 系 block 把输出原地写进输入缓冲（qwen35.py:428 `torch.add(x, h, out=output)`）：hook
   在 forward 返回后再读"层输入"拿到的是输出——捕获前必须 `.clone()`。
-- **python 参照进程里前置 SDPA 调用会扰动后续 attention 的后端选择**（O1 Round A 实证）：
+- **python 参照进程里前置 SDPA 调用会扰动后续 attention 的后端选择**（O1 实证）：
   同一进程里对相同 q/k/v 先跑任意 SDPA（即使输入逐位相同），再进参考 forward，其
   attention 输出与干净进程差到 bf16 高位（probe 的"手动复算"一度把 velocity 从逐位
   True 打到 False）。对拍探针必须在 **clean 进程**里跑参考 forward；事后离线比较张量。- 比较必须显式对齐 dtype：fp32-vs-bf16 的 torch.equal 恒 False；`.to(bf16)` 单向 cast 会制造
   假差异。
 - fixture 的 latent_raw 是 process_out + 再归一化的往返值（dump_sample.py:173）：C++ 侧做同样
   往返再比，直接比 sampler 裸 x 会差 7e-7。
-- 锚点与对拍工具：`tools/align/dump_dit_ref.py`（真采样器首步 M=8250 逐阶段张量；显式 gate
-  can_cache_prefix 关掉 prefix cache，钉住无缓存全序列语义；python 侧跨进程逐位稳定——ComfyUI
-  默认不开 cudnn.benchmark）、`dump_dit_prefix.py`（**新栈拆分语义**的 fixture：步 1 拆分 +
+- 锚点与对拍工具：`dump_dit_ref.py`（真采样器首步逐阶段张量；显式 gate can_cache_prefix
+  关掉 prefix cache，钉住无缓存全序列语义；python 侧跨进程逐位稳定——ComfyUI 默认不开
+  cudnn.benchmark）、`dump_dit_prefix.py`（**新栈拆分语义**的 fixture：步 1 拆分 +
   步 2 命中 + 各层缓存 K/V，txt2img 与 img2img 两份）、`probe_prefix_split.py`（同进程
-  cache-on/off 分岔定位，双臂各自捕获逐块张量）、`dump_vae_decode_stages.py`（decode 链逐模块
-  采集，`DRAW_VAE_STAGE_REF` + `ctest -R test_vae` 流式对拍，`DRAW_VAE_TRACE` 打点；encode 侧
-  同款 stage 对拍在 test_vae_encode，同样吃 `DRAW_VAE_STAGE_REF`）、`DRAW_DUMP_STEPS`
-  （forward 级逐比对账）。
+  cache-on/off 分岔定位）、`dump_vae_decode_stages.py`（decode 链逐模块采集，
+  `DRAW_VAE_STAGE_REF` 流式对拍 + `DRAW_VAE_TRACE` 打点；encode 侧同款在
+  test_vae_encode）、`DRAW_DUMP_STEPS`（forward 级逐比对账）。
 
 ## 关键架构决策
 
@@ -547,17 +514,14 @@ safetensors 里每量化层三件套：`weight` I8 `[N,K]`、`weight_scale` F32 
   `y.float() * (s ⊗ w_scale)` → bf16。
 - padding：M→32（CUDA）、K→8、N→8（sm89 非 Turing），补零后裁回。
 - 分块重标度 `chunk_rows = max(1, min(M, 256*1024*1024/(N*4)))` —— **单位是字节**（fp32 中间张量 ≤256MiB）。
-- **int8 GEMM 的 tile/swizzle 选择是逐形状属性，不是全局最优**（第二十九轮判例：基准形状
-  不等于生产形状）：int32 累加器精确 ⇒ 任意 tile/splitK/swizzle 位级全等（探针 16-40 候选
-  ×4 形状零位差），选择是纯性能竞赛。实例：identity swizzle 128x256 在 M=4096 的
-  gate_up/qkv/to_out 胜出（173-178 TOPS），同一个 swizzle 在 mlp_out（K=12288）比
-  stream-K 慢 2.5 倍；M=8250 的胜者（T0 stream-K）在 M=4096 反而慢 7-11%。因此
-  cutlass_gemm.cu 分两层：**首调 autotune race 只跑 vLLM 表 base fleet（T0..T2）**——
-  新 tile 进 race 会按首调噪声静默重排所有未测形状的选择；**probe 背书的生产形状用
-  `draw_scaled_mm_shape_override` pin**（证据与完整候选表见 docs/bench.md 第二十九轮节，
-  探针 tools/bench/probe_scaled.cpp 可复测任意形状）。cuBLASLt 路线（config -1）在大 N
-  形状判死：GEMM 本体再快也要背 int32 落盘回读的 rescale（402MiB 级），fused epilogue
-  是 load-bearing。
+- **int8 GEMM 的 tile/swizzle 选择是逐形状属性，不是全局最优**（判例：基准形状
+  不等于生产形状）：int32 累加器精确 ⇒ 任意 tile/splitK/swizzle 位级全等，选择是纯
+  性能竞赛。因此 cutlass_gemm.cu 分两层：**首调 autotune race 只跑 vLLM 表 base
+  fleet（T0..T2）**——新 tile 进 race 会按首调噪声静默重排所有未测形状的选择；
+  **probe 背书的生产形状用 `draw_scaled_mm_shape_override` pin**（判例证据与完整
+  候选表见 docs/bench.md 第二十九轮节，探针 tools/bench/probe_scaled.cpp 可复测
+  任意形状）。cuBLASLt 路线（config -1）在大 N 形状判死：GEMM 本体再快也要背
+  int32 落盘回读的 rescale（402MiB 级），fused epilogue 是 load-bearing。
 
 ### WT 预转置（与 Python 的唯一有意偏离）
 
@@ -591,7 +555,7 @@ GEMM 序列不变故位级安全），峰值 <3GB；DiT 相 int8 6.9GB 常驻；
   Python 是 `F.embedding(indices, weight)`。照抄 Python 的调用会得到
   "Expected tensor for argument #1 'indices' ... but got CPUCharType"。
 - `at::l2_normalize` 不存在 → VAE `RMS_norm` 用 `div(x, clamp_min(norm(x,2,1,true), 1e-12)) * sqrt(dim) * gamma`。
-- **跨流裸 cudaMemcpy 与缓存分配器互不知情**（第二十七轮实证）：TE 权重预取把 int8
+- **跨流裸 cudaMemcpy 与缓存分配器互不知情**：TE 权重预取把 int8
   权重 H2D 到 GPU 缓冲时用裸 `cudaMemcpyAsync(s2)`，分配器看不到这次写。若每层
   `at::empty` 重建缓冲，旧块释放后立刻被同尺寸的激活分配领走，s1 上仍在飞的激活核
   会覆写"已预取"的字节——表现为两个 prompt 同层成批行 NaN；且一切逐层 sync 的调试
@@ -637,10 +601,10 @@ GEMM 序列不变故位级安全），峰值 <3GB；DiT 相 int8 6.9GB 常驻；
   --use_fast_math，一个都不能动，见 CMakeLists.txt KITCHEN_NVCC）。换卡、换 torch/libtorch
   版本、换 zlib、换该 nvcc 或 flags、ComfyUI 更新（comfy_kitchen 版本变化
   可能启用 native/triton 路径）都会破坏逐位性——重跑 dump + 锚点测试 + `make bench` 重验。
-- **锚现状（第二十三轮，2026-12-27）**：位级锚已随 ComfyUI 升级（42fcf290，ck 0.2.45 / aimdo
+- **锚现状（现状）**：位级锚已随 ComfyUI 升级（42fcf290，ck 0.2.45 / aimdo
   0.6.2）整体迁移——**语义 = 新栈**：DiT 走 1d61dcc3 的 prefix-KV 拆分（首步前缀单独前向 + 跨步
   K/V 缓存），VAE 的 causal_zero 卷积走 3c786618 的 t=1 conv2d 折叠（encode + decode 都变）。
-  新 PNG 锚 = 新栈 in-process 产出（txt2img `cb513759…`、img2img `4d6b3504…`，两连跑逐位确定）；
+  新 PNG 锚 = 新栈 in-process 产出（txt2img/img2img 两连跑逐位确定，md5 见测试）；
   全部 fixture 已按新栈重 dump。venv214 的 python 参照对环境残留仍敏感（老栈曾现 59 dB 漂移），
   锚测试一律以 C++ 输出对照冻结 fixture 字节为准；`make fixtures` 重生成必须整集重跑并重验锚点。
   详见 docs/backport-eval.md「1d61dcc3 语义拆解」。
@@ -649,12 +613,11 @@ GEMM 序列不变故位级安全），峰值 <3GB；DiT 相 int8 6.9GB 常驻；
   （quant_ops.py: cu126 < cu130），triton 需 `--enable-triton-backend` opt-in。这只是 ComfyUI
   的运行时策略：native `_C.so` 本体在 cu126 加载成功（`_EXT_AVAILABLE=True`），不 import comfy
   的进程（如 bench）不受限。
-- **CUDA Graph（第二十八轮落地，默认关闭，`--cuda-graph`（gen/serve）或 `DRAW_CUDA_GRAPH=1` 开启）**：split 路径的
-  target forward 按 CFG branch 捕获重放（`PrefixKV::graph`）。早期评估"kernel 启动开销
-  ~0.3% 不值得"已被实证坐实——单 forward kernel 间隙仅 0.9 ms，重放样本级收益在噪声带
-  内（详见 docs/bench.md 第二十八轮节）；保留是因为不慢、锚全绿、测试顺带覆盖捕获路径，
-  而**不是**把它当 5% 差距的药（差距真身是 gate_up N=24576 GEMM，见「性能可行动项」）。
-  默认关的原因：零收益不值得背 1.2-1.4 GB 图池（用户裁决 12-27）。
+- **CUDA Graph（默认关闭，`--cuda-graph`（gen/serve）或 `DRAW_CUDA_GRAPH=1` 开启）**：split 路径的
+  target forward 按 CFG branch 捕获重放（`PrefixKV::graph`）。重放收益在噪声带内
+  （实验与归因见 docs/bench.md 第二十八轮节）；保留是因为不慢、锚全绿、测试顺带覆盖
+  捕获路径，而**不是**把它当 5% 差距的药（差距真身在 gate_up N=24576 GEMM，见
+  docs/bench.md「性能可行动项」节）。默认关的原因：零收益不值得背 1.2-1.4 GB 图池。
   捕获约束/陷阱（缺一即翻车）：
   - **捕获必须在非默认流**：ATen `capture_begin` 拒绝默认流（抛错），用
     `getStreamFromPool` + `CUDAStreamGuard`，replay 回默认流是明确支持的。
@@ -668,7 +631,7 @@ GEMM 序列不变故位级安全），峰值 <3GB；DiT 相 int8 6.9GB 常驻；
     记录而不执行，同调用直接返回 eager 结果，下次起 replay。capture 内禁一切
     device_synchronize（DRAW_PROFILE 的相级计时要绕开）。
   - 捕获失败进程级闩死回退 eager（`DRAW_PROFILE` 可见告警行）；位级：重放与 eager 逐位
-    相同，六轮 e2e 锚（cb513759/4d6b3504）全模式逐字节，test_dit 的 step-2/step-3
+    相同（e2e 锚全模式逐字节，md5 见测试），test_dit 的 step-2/step-3
     闸门覆盖 capture/replay 两路径。
   - 图池增量 0.6-0.72 GB/branch（共享池 1.2-1.4 GB/任务；img2img 捕获后仍余 2.1 GB）。
 - 已知限制：非 1024 参考图需要 lanczos，未实现——pipeline 显式报错拒绝。
@@ -692,37 +655,21 @@ AGPL-3.0。参考代码 ComfyUI（GPL-3.0）与 Draw Things（GPL-3.0）可合�
 
 - e2e 回归底线（同 seed 出图 vs ComfyUI）：SSIM ≥0.95、VAE PSNR ≥40dB。当前基线数字与 PNG
   md5 见 docs/bench.md；现行分层闸门远严于底线（逐位/逐字节，见「数值对齐铁律」开头）。
-- 速度：txt2img ≤2.2 s/it；当前基线 1.51 s/it（txt2img）/ 2.06 s/it（img2img），见 docs/bench.md。
+- 速度：txt2img ≤2.2 s/it（验收线）；当前基线见 docs/bench.md。
 
 ## 指针
 
 - docs/bench.md — bench 方法论（`tools/bench/`、`make bench`）与当前基线 / e2e 锚点。
-  性能历史查 git log：perf 提交 body ≤5 行带关键 before/after 数字（先例违规：6a8a204
-  body 10 行，不 amend，仅记录勿重犯）。
+  性能历史查 git log：perf 提交 body ≤5 行带关键 before/after 数字。
 - docs/vram-v2.md — 显存 v2 研究（Draw Things 层粒度卸载策略读源笔记），未实现。
 - README.md — 安装、权重、用法、HTTP API。
-- 性能可行动项（第二十九轮更新）：
-  1. ~~gate_up int8 GEMM (M=4096, K=4096, N=24576)~~ **第二十九轮已收**：identity swizzle
-     128x256x64 st4 pin 后 5.10→4.75 ms（174 TOPS），同法收掉 qkv (4096,4096,12288)
-      2.46→2.31 ms 与 to_out (4096,4096,4096) 0.85→0.82 ms；整机 txt2img 1.51→1.44、
-      img2img 2.06→1.99（两轮一致，graph 默认关，锚逐字节；见 docs/bench.md 第二十九轮节）。**剩余**：comfy 该 shape 的
-     4.61 ms（179 TOPS）仍快 3%——其 tile 不在 CUTLASS sm89 IMMA 常规几何（128/256 系）
-     也不在 cuBLASLt 表内，追平需试 128x192 等 6-warp 几何（另立一轮）。
-  2. int8 GEMM 的 N=4096 族（to_q/k/v 拆分侧）：第二十七轮后 ours 全链 2298µs vs native
-     2172µs（高 6%）。rotate→quant 核已两轮打磨：0b40934 融合 + 第二十七轮 L2 行预取
-     （0-4 行前导、r+2/r+3 滚动）+ 32 行/块（653→517µs@M=8250）。**≤2100 实测不可达**：
-     去掉 mma 的同几何变体 398µs = DRAM 地板，满核 517µs 的差值是 B-寄存器设计
-     （117 寄存器 → 1 CTA/SM）的每行延迟链，2 行交织需 +32 acc 寄存器必溢出；GEMM+epi
-     1760-1870µs = 86% int8 TC 峰值（追加 3 个 vLLM 表外 tile 全无增益）；双流 M 分块
-     重叠实测加性（quant CTA 与 CUTLASS CTA 无法共驻）。打平需把 rotate→quant 融进
-     GEMM 的 CUTLASS mainloop（native 同款路线，工程量另立一轮）。
-  3. DiT 采样器其余融合核已接近访存下限。
+- 性能可行动项（gate_up/形状 tile pin 已收，N=4096 族与融合核剩余）：见
+  docs/bench.md「性能可行动项」节。
 
-## 锚对齐方法论（2026-12-28 判例）
+## 锚对齐方法论
 
-锚对齐对象 = comfy 的**确定性代码语义**；凡对齐对象是环境偶然（OOM 触发的 tiled 兜底、当时的
-widget 值、缓存状态），必须显式 pin 语义或拒绝支持该形态。判例：①dev i2i 锚曾冻结 comfy 渲染时
-刻的 OOM→tiled 产物并按 family 分派复刻——已重构为 `--vae-decode untiled|tiled|auto` 显式模式
-（锚线 pin 模式，Auto 仅交付线且兜底触发时字节声明为环境相关）；②O1 ISTTP 缩放曾冻结 dev 渲染的
-`area/1` widget 态——非 4MP 恒等形态显式报错（lanczos/16 正语义进 backlog）。ViT 整塔 BF16 是
-comfy 官方政策（整塔保留，非 K 约束），非偶然，合法对齐。
+锚对齐对象 = comfy 的**确定性代码语义**；凡对齐对象是环境偶然（OOM 触发的兜底、当时的
+widget 值、缓存状态），必须显式 pin 语义或拒绝支持该形态。例：VAE 解码模式用
+`--vae-decode untiled|tiled|auto` 显式 pin（Auto 的兜底触发时字节声明为环境相关）；ISTTP
+非 4MP 恒等形态显式报错（lanczos 正语义未实现）。ViT 整塔 BF16 是 comfy 官方政策，非偶然，
+合法对齐。
