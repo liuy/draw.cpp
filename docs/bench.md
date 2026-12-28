@@ -133,10 +133,23 @@ B-寄存器设计的 1 CTA/SM（117 寄存器）下的每行延迟链，2 行交
   200 ms 轮询，2048² 大序列）。comfy 对照（Phase 0 实测同机）：int8 convrot **3.17 s/it**
   （Prompt executed 93.13 s，VRAM staged 8090 MB）——约 **3.2 倍**；comfy fp8 原版
   1.49 s/it 亦被反超 1.5 倍。O1 无 TE/VAE 相：gen 输出只有 seed/sample/s-it 项。
-- 范围记录：t2i 收官；i2i/ViT 双路未移植（checkpoint 里 visual.* ViT 权重 T2I 不跑，
-  编辑模式子图未接），详见 AGENTS.md「HiDream-O1 管线」节。28 步里首步是冷路径
-  （全序列 forward + 36 层 K/V 快照落盘），其余 27 步走热路径（fresh Q 4097 行对
-  cat([prefix, fresh]) 全 attention），与 comfy 的两段式同构。
+- 范围记录：t2i 收官；28 步里首步是冷路径（全序列 forward + 36 层 K/V 快照落盘），
+  其余 27 步走热路径（fresh Q 4097 行对 cat([prefix, fresh]) 全 attention），
+  与 comfy 的两段式同构。
+
+## HiDream-O1 i2i（编辑模式）收官（Round C，2026-12-28）
+
+- **位级锚**：i2i PNG md5 `0f62ee6aabe92f4e07f112f5f6f5791d`（comfy 服务器实渲，ref =
+  t2i 锚 PNG，seed 7 / 28 步 / cfg 1.0 / 官方编辑子图，两连跑逐位同）逐字节复现——
+  CLI、test_o1_dit 单元级、test_o1_pipeline e2e 三路同字节；latent 锚 md5
+  `89d32de0…`（`anchors_o1/o1_i2i_int8_s7.latent`）in-process dump 亦逐位。
+  序列 = 8369 token（txt 177 含 144 ViT token / target 4096 / ref patch 4096），
+  采样噪声与 t2i 同张量（同 seed 同形状）。t2i 锚 `83b38ec7…` 回归不变。
+- **整机基线（同机）**：`draw gen --model hidream-o1 --ref-image <锚 PNG> --seed 7
+  --steps 28 --cfg 1.0` → cond 2.5-2.6 s（ref 链 + ViT 塔一次前向）+
+  sample 62.8-63.0 s = **2.24-2.25 s/it**，e2e 墙钟 67 s。comfy 对照（服务器实渲
+  同图同参）：**6.85 s/it**（Prompt executed 196.7 s）——约 **3.0 倍**，与 t2i 的
+  3.2 倍一致（i2i 序列 2.16 倍 token，两族都吃 prefix-KV 热路径收益）。
 
 ## CUDA Graph 实验 + 5% 机器级差距归因（第二十八轮，2026-12-27）
 

@@ -133,6 +133,15 @@ dtype 提升、查表计算设备、标量语义、张量布局。位级锚定�
   (tokens,18,2) 行内交错，rope 全错。
 - 主 merger 的 LayerNorm 在 2x2 reshape **之前**（over 1152）；deepstack merger 在 reshape
   **之后**（over 4608, postshuffle）。两者不一样。
+- **塔有两种计算 dtype，按输入走**（vision.cpp VisionLoad）：TE 家族喂 fp32 patches，权重
+  fp32 上抛（CastWeightBiasOp 跟输入 dtype）；HiDream-O1 的 ref 路径在 conds cast 后以
+  **bf16** 进塔——整塔 bf16、merger fc1/fc2 走 int8 convrot（checkpoint 原生如此：K=4608
+  整除 256 被量化，108 个块线性 K 不整除留 BF16 plain）。两种模式共用同一条 forward，
+  dtype 由权重张量决定。
+- **塔内 rope 是混合精度契约**：qwen35 的 rope 表恒 fp32（CPU inv_freq + CUDA cos/sin），
+  q/k 是流 dtype；eager `apply_rope_split_half1` 的语义 = 升到表 dtype 计算（ATen 提升即等价，
+  bf16→fp32 精确）+ 末尾 `type_as(x)` 舍回。TE 全 fp32 时 cast 是 no-op；O1 bf16 q/k 必须
+  落回 bf16，漏掉末尾 cast 全塔漂移。
 
 ### TE 图像路径（qwen_vl.py / qwen3vl.py / qwen_image21.py）
 
@@ -272,6 +281,27 @@ dtype 提升、查表计算设备、标量语义、张量布局。位级锚定�
   {flash,cudnn,efficient,math}）；冷路径 out = cat([ar, gen])。首步冷跑全序列并按层快照
   K/V 的 [0, ar_len) 行；2..28 步热路径只算 fresh Q（4097 行）对 cat([prefix, fresh]) 全
   attention（无 causal mask）——快照 K/V fixture 36 层全钉（kv.safetensors）。
+  **i2i 下 ar_len=176**（ViT token 计入前缀），AR pass 720K 元素 ≥128K → 走 comfy 优先级
+  序（t2i 的 30 行走全局默认序）——C++ 侧按 numel 分派的两分支自动覆盖。
+- **i2i 双路 ref（编辑模式，Round C 2026-12-28）**：`--ref-image` 走官方 Full 模板编辑
+  子图——ImageScaleToTotalPixels(lanczos, 4.0MP, steps 1) 只定目标尺寸（GetImageSize →
+  floor(a/32)*32；**只做 scale 数学，不产像素**），HiDreamO1ReferenceImages 吃**原始**
+  解码图（模板 link 362/318 实测接线）。ref 双路 = prepare_ref_images：
+  1. **32-patch 像素流**：clamp/permute → resize_tensor(max(target 最长边), 32)
+     （2048²@4MP 恒等：bicubic same-size 逐位恒等已验）→ (t-0.5)/0.5 → patchify
+     (1, N, 3072)，尾接 target 之后进 x_embedder（vinputs = cat([z, ref_patches])）。
+  2. **ViT 路**：calculate_dimensions(384, w/h) 32 对齐 → common_upscale lanczos →
+     process_qwen2vl_images(min 0/max 1e12) → 视觉塔 → merged (144, 4096)
+     → scatter 进 input_ids 的 image_pad 行。
+  - conds 先 cast 到推理 dtype：ref_patches/pixel_values 落 bf16（fp32 链单次舍入），
+    ViT 整塔 bf16（见视觉塔节）。
+  - tokens = ids[:3] + [vstart, pad×N, vend] + ids[3:]（N=144）；ar_len = txt_len-1
+    不变式保持（tms 仍是首 fresh 行）。position_ids（o1_position_ids_ref）：
+    [0,4) 文本 0..3 → [4,4+N) ViT 网格 +4（skip=0，vstart 留在文本段）→ 剩余文本
+    从 max(ViT 网格)+4 重启 → target 网格 +4096（fix_point 不变式）→ ref patch 网格
+    +4096+max(target 网格)（共享图像平面，不同序列索引）。
+  - KV 快照 = [0, ar_len) 含 ViT 行；`ref_id` 缓存键使 embeds 不重算（C++ 侧
+    vision_embeds 只算一次、常量传入 forward）。
 - **quantized linear 的 bias**：O1 的 t_embedder/x_embedder.proj2/final_layer2 带 bf16
   bias——int8_linear 尾部 `result + bias.reshape(1,-1)` 在 bf16 rescale **之后**加
   （eager/quantization.py:1085-1087）；QuantLinear.bias 即此语义。LM 七线性无 bias。
@@ -329,10 +359,13 @@ dtype 提升、查表计算设备、标量语义、张量布局。位级锚定�
 - Round B 闸门：test_o1_dit 的 28 步 LCM 终态 → `o1_pixels` → PNG 全文件 = 锚
   `83b38ec70b601c4b2640b5e4b2f43b0e`（单元级，闸住采样态之后的全部字节）；test_o1_pipeline
   （e2e 标签）走完整 Pipeline 同字节。
-- **i2i/ViT 双路留待后续**：checkpoint 里的 visual.* ViT 权重（108 层 BF16 plain，
-  K%256!=0）T2I 不跑；编辑模式子图（LoadImage → ImageScaleToTotalPixels(lanczos, 4MP)
-  → HiDreamO1ReferenceImages → build_extra_conds 的 ref 分支）未移植——锚 README 有
-  记录；generate_o1 对非空 ref_image 显式报错拒绝（静默退回 t2i 是陷阱）。
+- **i2i 已收（Round C 2026-12-28）**：编辑链 = load_png_rgb → o1_prepare_ref（ISTTP 数学 +
+  resize_tensor + 32-patch 流 + 384² lanczos ViT 路，CPU fp32 链 + bf16 落点）→
+  o1_tokenize_ref/o1_position_ids_ref → DiT forward 带 ref_patches/image_embeds →
+  同一 sample_lcm/PNG 尾链。锚 `0f62ee6aabe92f4e07f112f5f6f5791d`（tests/fixtures/
+  hidream_o1_i2i/，tools/align/dump_o1_i2i.py）；两连跑逐位同，CLI/单元/e2e 三路全字节。
+  drawgen 的 `--ref-image` 对该族即编辑模式；宽高从 ref 推导（4MP floor32），请求宽高
+  不再校验 32 对齐（目标构造保证）。i2i CLI 打印加 cond 相（ref 链 + ViT，te_ms>0 时）。
 
 ### VAE 编码
 
