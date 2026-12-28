@@ -128,6 +128,8 @@ mv_out 搜索前缀跟图内容走、落盘名带 `_2step`。
 | stb_image | v2.28 | nothings/stb (MIT/PD) | 38e08c1c5ab8869a |
 | comfy-kitchen SAGE attention | v0.2.45 | Comfy-Org/comfy-kitchen (Apache-2.0) | tag v0.2.45（tag 校验，勿混 main）|
 | cudnn-frontend | v1.26.0 | NVIDIA/cudnn-frontend (Apache-2.0) | 35fd7b0（= pytorch 2.14 submodule pin；头库，cudnn_sdpa.cpp 专用） |
+| flash-attention（ATen flash SDPA vendor）| 14c3779 | Dao-AILab/flash-attention (BSD-3) | = pytorch v2.14.0 third_party pin；third_party/flash-attn（见 NOTICE）|
+| cutlass（flash 专用）| v4.6.1 | NVIDIA/cutlass (BSD-3/Apache-2.0) | e05f953a（= pytorch v2.14.0 pin；tools/fetch-cutlass-flash.sh，非 git 入库）|
 
 comfy-kitchen vendor 说明：只拷了 SAGE attention 的 `.cu/.cuh`（`sage_attention/` 全量 +
 `dtype_dispatch.cuh`/`float_utils.cuh`/`turing_mma.cuh`/`utils.cuh`/`cublaslt_runtime.h` +
@@ -135,6 +137,24 @@ comfy-kitchen vendor 说明：只拷了 SAGE attention 的 `.cu/.cuh`（`sage_at
 `dlpack_bindings.cpp` 的 launch_sage_sdpa 复刻参数打包。**编译器是 ~/apps/cuda-12.8 的
 nvcc（out-of-band 自定义命令），不是项目的 12.6**——上游 flag（--use_fast_math 等）一个
 都不能改，改了就不是同一颗 kernel。
+
+flash-attention vendor 说明（de-libtorch flash SDPA 轮）：`third_party/flash-attn/src`
+是 Dao-AILab @ 14c3779（= pytorch v2.14.0 的 third_party pin；venv214 wheel 出自
+08187d9e，仅比 v2.14.0 tag 少一个 test-only 提交，flash_attn 子树逐字节相同）的
+**未改动**文件：3 个例化 .cu（hdim128 bf16 causal/non-causal、hdim96 bf16
+non-causal——普查表命中的三颗 kernel）+ 15 个头文件闭包。宿主侧（ATen
+flash_api.cpp 的 mha_fwd 密集路径）转录进 `src/sdpa_flash.cpp`，例化分派收窄到这三颗
+（ATen 自身的 run_mha_fwd 例化全部 24 个 head-dim×causal×dtype 组合，全量 vendor
+违背 vendor 面最小化）。**编译偶（CMakeLists.txt 的 FLASH_NVCC/FLASH_FLAGS）：系统
+12.6.85 nvcc（= wheel 的编译器 build，CMake configure 时校验版本）+ 从 torch
+2.14.0+cu126 构建复刻的 flags（torch.__config__.show() 的 CUDA_FLAGS + Release 的
+-O3 -DNDEBUG + caffe2/CMakeLists.txt 的 FLASH_NAMESPACE=pytorch_flash /
+FLASHATTENTION_DISABLE_ALIBI / FLASHATTENTION_DISABLE_SOFTCAP / UNFUSE_FMA）+
+-gencode compute_86/sm_86（sm_89 跑 sm_86 cubin，与参考一致）**。位保真证据：
+`cuobjdump -sass` 对比我们编译的三个 .o 与 libtorch_cuda.so 的 sm_86 flash cubin，
+**指令流逐字节相同**（函数清单 md5 + 全部 SASS 行 diff 为零）。头依赖是 pytorch pin 的
+cutlass v4.6.1（`third_party/cutlass-flash`，fetch 脚本获取），**与 cutlass_gemm.cu 用的
+v3.7.0 树隔离**——两棵 cutlass 严禁混用（-I 只挂在各自的编译单元上）。
 
 ## 数值对齐铁律
 
@@ -656,7 +676,9 @@ GEMM 序列不变故位级安全），峰值 <3GB；DiT 相 int8 6.9GB 常驻；
   当前在役：`DRAW_LT_LINEAR`（round-1 linear 形态）与 `DRAW_LT_GEMM`（转置视图
   linear + lt_matmul 的 mm/bmm 形态），均默认直连；`DRAW_CUDNN_SDPA`（SDPA 第三轮
   的 cudnn-attention 直连，qwen DiT 长文本段，规格与普查表见 docs/de-libtorch.md
-  §八-§十），默认直连。
+  §八-§十），默认直连；`DRAW_SDPA_FLASH`（第四轮的 flash-attention vendor，普查表
+  flash 段：qwen DiT 图像/缓存段、flux3 txt/image_cond 块、o1 全段、o1 ViT 塔，
+  见 docs/de-libtorch.md §十一），默认 vendor。
 - **直连 cuDNN SDPA 必须复刻图构造与 plan 缓存**（判例 cudnn_sdpa.cpp）：同一
   cudnn-frontend 版本（third_party vendored v1.26.0 = pytorch 2.14 pin）+ 同 libcudnn
   （libtorch 捆绑 stub + 系统 9.26 子库）+ MHA.cpp build_graph 逐句（io/中间/计算
@@ -681,9 +703,12 @@ GEMM 序列不变故位级安全），峰值 <3GB；DiT 相 int8 6.9GB 常驻；
 - **位级锚声明**：逐位一致锚定 libtorch 2.14.0+cu126（C++ 与 venv214 同版同核）+ 此 venv +
   此 GPU（eager rms_rope / ATen SDPA / cuBLAS、cudnn kernel 选择）+ zlib 1.2.11（python 与
   系统同版）+ kitchen_sage 的编译偶（~/apps/cuda-12.8 的 nvcc + 上游 flags 含
-  --use_fast_math，一个都不能动，见 CMakeLists.txt KITCHEN_NVCC）。换卡、换 torch/libtorch
-  版本、换 zlib、换该 nvcc 或 flags、ComfyUI 更新（comfy_kitchen 版本变化
-  可能启用 native/triton 路径）都会破坏逐位性——重跑 dump + 锚点测试 + `make bench` 重验。
+  --use_fast_math，一个都不能动，见 CMakeLists.txt KITCHEN_NVCC）+ flash_attn 的编译偶
+ （系统 12.6.85 nvcc + ATen flags 复刻 + cutlass v4.6.1 pin + sm_86 gencode，SASS 与
+  libtorch_cuda.so 逐字节同证，见 CMakeLists.txt FLASH_NVCC）。换卡、换 torch/libtorch
+  版本、换 zlib、换该 nvcc 或 flags、换任一 flash-attn/cutlass-flash 源文件、ComfyUI 更新
+  （comfy_kitchen 版本变化可能启用 native/triton 路径）都会破坏逐位性——重跑 dump + 锚点
+  测试 + `make bench` 重验。
 - **锚现状（现状）**：位级锚已随 ComfyUI 升级（42fcf290，ck 0.2.45 / aimdo
   0.6.2）整体迁移——**语义 = 新栈**：DiT 走 1d61dcc3 的 prefix-KV 拆分（首步前缀单独前向 + 跨步
   K/V 缓存），VAE 的 causal_zero 卷积走 3c786618 的 t=1 conv2d 折叠（encode + decode 都变）。
