@@ -177,7 +177,9 @@ bias，Lt EPILOGUE 路径）、quant.cpp DEQUANT 分支。范围外（fp16、非
   直连路径真实被执行（静默回退会让位级断言空转变绿，计数是防呆）。
 - e2e：check-e2e 6 套件全绿（flux3 t2i/i2i、o1、qwen21、ref、serve——TE 8B/4B +
   vision fp32/bf16 全部经 lt_linear），PNG 锚逐字节不变。
-- 性能与基线对照见 docs/bench.md（本轮无回退；Lt heuristic 每调用重查与 ATen 同价）。
+- 性能对照（本机实测 vs docs/bench.md 基线）：txt2img te 2237 ms（基线 2255）/ sample
+  1.43 s/it（基线 1.44）/ vae 1246 ms——噪声带内无回退；op 表 12 行全部在基线 ±1%
+  内。Lt heuristic 每调用重查与 ATen 同价（ATen gemm_and_bias 亦无 plan 缓存）。
 
 后续族迁移沿用本切片的三件套：**位级 A/B 单测 + 路由计数 + e2e 锚**，flag 命名
 沿用 `DRAW_<FAMILY>_*`。
