@@ -15,6 +15,7 @@
 
 #include <nlohmann/json.hpp>
 
+#include "cudnn_sdpa.h"
 #include "lt.h"
 #include "ops.h"
 
@@ -289,9 +290,11 @@ at::Tensor DiT::attention(const Block &block, const at::Tensor &x, const at::Ten
     if (seg.mask.defined()) {
       mask = seg.mask.reshape({1, 1, seg.mask.size(0), seg.mask.size(1)});
     }
-    SdpPriority comfy_order(qs.numel());
-    at::Tensor o = at::scaled_dot_product_attention(qs, ks, vs, mask, 0.0, false,
-                                                    std::nullopt, false);
+    // The census's one cudnn-backend family: the masked (txt) segments at >=128K
+    // elements ride the direct cudnn-frontend call; img segments (no mask) and the
+    // small-text branch stay on at::SDPA where flash/mem-efficient win. The comfy
+    // ops branch (SdpPriority) lives inside the wrapper.
+    at::Tensor o = draw::sdpa_cudnn(qs, ks, vs, mask, 0.0, false, std::nullopt, false);
     outs.push_back(o.permute({0, 2, 1, 3}).reshape({B, seg.end - seg.start, int64_t{heads} * hd}));
   }
   at::Tensor merged = outs.size() == 1 ? outs[0] : at::cat(outs, 1);

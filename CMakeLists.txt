@@ -102,6 +102,29 @@ target_include_directories(draw_base PUBLIC
 target_link_libraries(draw_base PUBLIC ${TORCH_LIBRARIES})
 target_compile_options(draw_base PUBLIC -Wall -Wextra -Wno-unused-parameter)
 
+# The cudnn SDPA direct connection (de-libtorch round 3): cudnn-frontend v1.26.0 is
+# vendored (Apache-2.0, pytorch 2.14's own pin, sha 35fd7b0), but cudnn.h itself is
+# NVIDIA-licensed and only consumed from the local install, never vendored. The
+# reference venv's nvidia-cudnn-cu12 9.10.2 headers are the exact set the torch
+# 2.14.0+cu126 wheel was built against (CUDNN_HOME overrides; system paths as the
+# no-venv fallback). libcudnn links against the same bundled stub ATen loads
+# (third_party/libtorch/lib/libcudnn.so.9 - its sub-libraries resolve from the system,
+# so the reference walk and this direct call share one engine library).
+find_path(CUDNN_INCLUDE_DIR cudnn.h
+  HINTS ENV{CUDNN_HOME}
+  PATHS
+    $ENV{HOME}/apps/ComfyUI/venv214/lib/python3.10/site-packages/nvidia/cudnn/include
+    /usr/include
+    /usr/local/cuda/include)
+if(NOT CUDNN_INCLUDE_DIR)
+  message(FATAL_ERROR
+    "cudnn.h not found: the cudnn SDPA direct connection needs the cuDNN SDK headers "
+    "(the reference venv ships them under nvidia/cudnn/include, or set CUDNN_HOME).")
+endif()
+if(NOT EXISTS "${CMAKE_SOURCE_DIR}/third_party/libtorch/lib/libcudnn.so.9")
+  message(FATAL_ERROR "third_party/libtorch/lib/libcudnn.so.9 missing: run tools/fetch-libtorch.sh")
+endif()
+
 # L1: the compute layer - fused kernels, the quantized linear stack, the kitchen
 # attention/group-norm host sides. Owns the kitchen_sage archive and the CUDA sources.
 add_library(draw_ops STATIC
@@ -110,6 +133,7 @@ add_library(draw_ops STATIC
   src/kitchen_attn.cpp
   src/kitchen_gn.cpp
   src/lt.cpp
+  src/cudnn_sdpa.cpp
   src/kernels.cu
   src/cutlass_gemm.cu)
 add_dependencies(draw_ops kitchen_sage)
@@ -117,11 +141,15 @@ set_target_properties(draw_ops PROPERTIES CUDA_ARCHITECTURES "61;89")
 # cutlass_gemm.cu instantiates only the sm80-path int8 kernels sm89 runs; building
 # them for sm_61 fails (OpClassTensorOp needs sm_75+) and buys nothing.
 set_source_files_properties(src/cutlass_gemm.cu PROPERTIES CUDA_ARCHITECTURES "89")
+# cudnn_sdpa.cpp only: the frontend needs cudnn.h, the other sources must not see it.
+set_source_files_properties(src/cudnn_sdpa.cpp PROPERTIES
+  INCLUDE_DIRECTORIES "${CMAKE_SOURCE_DIR}/third_party/cudnn-frontend/include;${CUDNN_INCLUDE_DIR}")
 target_include_directories(draw_ops PUBLIC
   ${CMAKE_SOURCE_DIR}/third_party/cutlass/include
   ${CMAKE_SOURCE_DIR}/third_party/cutlass_extensions
   ${CUDAToolkit_INCLUDE_DIRS})
-target_link_libraries(draw_ops PUBLIC draw_base ${KITCHEN_ARCHIVE} CUDA::cublas CUDA::cublasLt)
+target_link_libraries(draw_ops PUBLIC draw_base ${KITCHEN_ARCHIVE} CUDA::cublas CUDA::cublasLt
+  ${CMAKE_SOURCE_DIR}/third_party/libtorch/lib/libcudnn.so.9)
 
 # L2: shared model towers - the Qwen3-VL TE (qwen + flux3 families) and the vision
 # tower (qwen i2i + the O1 ref path), plus the prompt-template/tokenization glue both

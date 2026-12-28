@@ -12,7 +12,9 @@
 #include <doctest/doctest.h>
 
 #include "kernels.h"
+#include "cudnn_sdpa.h"
 #include "lt.h"
+#include "ops.h"
 #include "quant.h"
 #include "safetensors.h"
 
@@ -796,4 +798,170 @@ TEST_CASE("lt_matmul and the transpose-view linear are bitwise at the GEMM produ
     CHECK_EQ(draw::lt_route_stats().mm, mm_before + 1);
     CHECK_EQ(draw::lt_route_stats().bmm, bmm_before + 1);
   }
+}
+
+// The SDPA-family round (de-libtorch round 3): sdpa_cudnn claims exactly the calls
+// the comfy priority walk lands on cudnn attention - the masked qwen text segments
+// at >=128K elements. The reference arm is at::scaled_dot_product_attention under
+// the same SdpPriority the DiT holds, which the census (docs/de-libtorch.md
+// section 5) pinned to the cudnn backend for these shapes.
+TEST_CASE("sdpa_cudnn is bitwise at::SDPA's cudnn branch at the qwen text-segment shapes") {
+  if (!at::cuda::is_available()) return;
+  const int64_t seed = 7;
+  const draw::SdpaCudnnRouteStats before = draw::sdpa_cudnn_route_stats();
+  long direct_calls = 0;
+
+  // qwen_dit.cpp attention(): the (B, N, H, D) rope output sliced per segment and
+  // permuted to (B, H, S, D) - a strided view, so the graph key carries the
+  // production strides - against the bool tril segment mask reshaped (1, 1, S, S).
+  const auto segment_view = [&](int64_t s, int64_t heads, int64_t hd, int64_t seed_base) {
+    at::Tensor base = randn_cuda({1, s, heads, hd}, at::kBFloat16, seed_base);
+    return base.permute({0, 2, 1, 3});
+  };
+  const auto tril_mask = [](int64_t s) {
+    return at::ones({s, s}, at::TensorOptions().dtype(at::kBool).device(at::kCUDA))
+        .tril(0)
+        .reshape({1, 1, s, s});
+  };
+  for (const int64_t s : {int64_t(226), int64_t(218), int64_t(1025)}) {
+    at::Tensor q = segment_view(s, 32, 128, seed);
+    at::Tensor k = segment_view(s, 32, 128, seed + 1);
+    at::Tensor v = segment_view(s, 32, 128, seed + 2);
+    at::Tensor mask = tril_mask(s);
+    CAPTURE(s);
+    // The reference arm runs under the comfy priority order exactly like the DiT
+    // call site; the got arm owns its own branch internally.
+    draw::SdpPriority order(q.numel());
+    at::Tensor want =
+        at::scaled_dot_product_attention(q, k, v, mask, 0.0, false, std::nullopt, false);
+    at::Tensor got = draw::sdpa_cudnn(q, k, v, mask, 0.0, false, std::nullopt, false);
+    CHECK(sizes(got) == sizes(want));
+    CHECK(at::equal(got, want));
+    direct_calls++;
+  }
+
+  // A float additive mask (the post-conversion form) takes the passthrough branch.
+  {
+    at::Tensor q = segment_view(226, 32, 128, seed);
+    at::Tensor k = segment_view(226, 32, 128, seed + 1);
+    at::Tensor v = segment_view(226, 32, 128, seed + 2);
+    at::Tensor mask = tril_mask(226).to(at::kBFloat16);
+    draw::SdpPriority order(q.numel());
+    at::Tensor want =
+        at::scaled_dot_product_attention(q, k, v, mask, 0.0, false, std::nullopt, false);
+    at::Tensor got = draw::sdpa_cudnn(q, k, v, mask, 0.0, false, std::nullopt, false);
+    CHECK(at::equal(got, want));
+    direct_calls++;
+  }
+
+  // The graph cache: the same key replays the cached plan (the second call counts
+  // as direct without rebuilding).
+  {
+    at::Tensor q = segment_view(226, 32, 128, seed);
+    at::Tensor k = segment_view(226, 32, 128, seed + 1);
+    at::Tensor v = segment_view(226, 32, 128, seed + 2);
+    at::Tensor mask = tril_mask(226);
+    at::Tensor first = draw::sdpa_cudnn(q, k, v, mask, 0.0, false, std::nullopt, false);
+    at::Tensor second = draw::sdpa_cudnn(q, k, v, mask, 0.0, false, std::nullopt, false);
+    CHECK(at::equal(first, second));
+    direct_calls += 2;
+  }
+
+  const draw::SdpaCudnnRouteStats mid = draw::sdpa_cudnn_route_stats();
+  CHECK_EQ(mid.direct - before.direct, direct_calls);
+  CHECK_EQ(mid.fallback - before.fallback, 0);
+
+  long fallback_calls = 0;
+  // validate_sdpa_input rejects an explicit mask together with is_causal; the
+  // wrapper must throw the same error the ATen op does instead of claiming it.
+  {
+    at::Tensor q = segment_view(226, 32, 128, seed);
+    at::Tensor k = segment_view(226, 32, 128, seed + 1);
+    at::Tensor v = segment_view(226, 32, 128, seed + 2);
+    at::Tensor mask = tril_mask(226);
+    bool threw = false;
+    try {
+      draw::sdpa_cudnn(q, k, v, mask, 0.0, true, std::nullopt, false);
+    } catch (const std::exception &e) {
+      threw = true;
+      CHECK(std::string(e.what()).find(
+                "Explicit attn_mask should not be set when is_causal=True") !=
+            std::string::npos);
+    }
+    CHECK(threw);
+    fallback_calls++;
+  }
+  // Outside the claimed regime the ATen op must come back verbatim: the short text
+  // segment (<128K runs the global order where flash/mem-efficient answer first).
+  {
+    at::Tensor q = segment_view(25, 32, 128, seed);
+    at::Tensor k = segment_view(25, 32, 128, seed + 1);
+    at::Tensor v = segment_view(25, 32, 128, seed + 2);
+    at::Tensor mask = tril_mask(25);
+    at::Tensor want =
+        at::scaled_dot_product_attention(q, k, v, mask, 0.0, false, std::nullopt, false);
+    at::Tensor got = draw::sdpa_cudnn(q, k, v, mask, 0.0, false, std::nullopt, false);
+    CHECK(at::equal(got, want));
+    fallback_calls++;
+  }
+  // The image segment (no mask): flash wins, never cudnn.
+  {
+    at::Tensor q = segment_view(1024, 32, 128, seed);
+    at::Tensor k = segment_view(1024, 32, 128, seed + 1);
+    at::Tensor v = segment_view(1024, 32, 128, seed + 2);
+    at::Tensor want =
+        at::scaled_dot_product_attention(q, k, v, std::nullopt, 0.0, false, std::nullopt, false);
+    at::Tensor got = draw::sdpa_cudnn(q, k, v, std::nullopt, 0.0, false, std::nullopt, false);
+    CHECK(at::equal(got, want));
+    fallback_calls++;
+  }
+  // fp32 with a mask (the TE form): cudnn's dtype gate rejects, mem-efficient runs.
+  {
+    at::Tensor q = segment_view(226, 32, 128, seed).to(at::kFloat);
+    at::Tensor k = segment_view(226, 32, 128, seed + 1).to(at::kFloat);
+    at::Tensor v = segment_view(226, 32, 128, seed + 2).to(at::kFloat);
+    at::Tensor mask = tril_mask(226);
+    at::Tensor want =
+        at::scaled_dot_product_attention(q, k, v, mask, 0.0, false, std::nullopt, false);
+    at::Tensor got = draw::sdpa_cudnn(q, k, v, mask, 0.0, false, std::nullopt, false);
+    CHECK(at::equal(got, want));
+    fallback_calls++;
+  }
+  // head_dim 136: over cudnn's sm89 head-dim limit, so the walk leaves it to
+  // mem-efficient; a direct call that ignored the gate would give different bits.
+  // The reference arm holds the comfy order (the wrapper's own >=128K branch).
+  {
+    at::Tensor q = segment_view(226, 32, 136, seed);
+    at::Tensor k = segment_view(226, 32, 136, seed + 1);
+    at::Tensor v = segment_view(226, 32, 136, seed + 2);
+    at::Tensor mask = tril_mask(226);
+    draw::SdpPriority want_order(q.numel());
+    at::Tensor want =
+        at::scaled_dot_product_attention(q, k, v, mask, 0.0, false, std::nullopt, false);
+    at::Tensor got = draw::sdpa_cudnn(q, k, v, mask, 0.0, false, std::nullopt, false);
+    CHECK(at::equal(got, want));
+    fallback_calls++;
+  }
+
+  // DRAW_CUDNN_SDPA=0 forces the ATen path (production escape, read per call).
+  {
+    at::Tensor q = segment_view(226, 32, 128, seed);
+    at::Tensor k = segment_view(226, 32, 128, seed + 1);
+    at::Tensor v = segment_view(226, 32, 128, seed + 2);
+    at::Tensor mask = tril_mask(226);
+    draw::SdpPriority want_order(q.numel());
+    at::Tensor want =
+        at::scaled_dot_product_attention(q, k, v, mask, 0.0, false, std::nullopt, false);
+    ::setenv("DRAW_CUDNN_SDPA", "0", 1);
+    CHECK(at::equal(draw::sdpa_cudnn(q, k, v, mask, 0.0, false, std::nullopt, false), want));
+    ::setenv("DRAW_CUDNN_SDPA", "1", 1);
+    const long direct_before = draw::sdpa_cudnn_route_stats().direct;
+    CHECK(at::equal(draw::sdpa_cudnn(q, k, v, mask, 0.0, false, std::nullopt, false), want));
+    CHECK_EQ(draw::sdpa_cudnn_route_stats().direct, direct_before + 1);
+    fallback_calls++;
+  }
+
+  const draw::SdpaCudnnRouteStats after = draw::sdpa_cudnn_route_stats();
+  CHECK_EQ(after.direct - before.direct, direct_calls + 1);
+  CHECK_EQ(after.fallback - before.fallback, fallback_calls);
 }
