@@ -17,6 +17,7 @@
 #include "ops.h"
 #include "quant.h"
 #include "safetensors.h"
+#include "sdpa_flash.h"
 
 namespace {
 
@@ -962,6 +963,291 @@ TEST_CASE("sdpa_cudnn is bitwise at::SDPA's cudnn branch at the qwen text-segmen
   }
 
   const draw::SdpaCudnnRouteStats after = draw::sdpa_cudnn_route_stats();
+  CHECK_EQ(after.direct - before.direct, direct_calls + 1);
+  CHECK_EQ(after.fallback - before.fallback, fallback_calls);
+}
+
+// The flash vendor round (de-libtorch round 4): sdpa_flash claims the maskless
+// bf16 segments the census (docs/de-libtorch.md section 9) lands on flash -
+// the qwen image/prefix-cache segments, the flux3 txt and image_cond blocks,
+// all the O1 segments (causal AR, gen, hot KV, the bf16 vision tower). The
+// reference arm pins flash as the only backend, which is where both the comfy
+// priority and the global default order land these shapes; the vendored
+// kernels are SASS-identical to libtorch_cuda.so's sm_86 flash cubins, so the
+// got arm replays the reference bit for bit.
+TEST_CASE("sdpa_flash is bitwise at::SDPA's flash branch at the census shapes") {
+  if (!at::cuda::is_available()) return;
+  const int64_t seed = 7;
+  const draw::SdpaFlashRouteStats before = draw::sdpa_flash_route_stats();
+  long direct_calls = 0;
+
+  // The (B, S, H, D) tensors are built the way the producers build them:
+  // qwen/flux3 permute a contiguous GEMM output, O1 transposes a view and
+  // slices/cat's along the token axis, the ViT tower transposes (T, H, D).
+  const auto bshd = [&](std::initializer_list<int64_t> shape, int64_t s) {
+    return randn_cuda(shape, at::kBFloat16, s);
+  };
+  const auto permuted = [&](const at::Tensor &t) { return t.permute({0, 2, 1, 3}); };
+  const auto flash_ref = [&](const at::Tensor &q, const at::Tensor &k, const at::Tensor &v,
+                             bool causal, bool gqa) {
+    at::globalContext().setSDPPriorityOrder({1});  // flash only
+    at::Tensor o = at::scaled_dot_product_attention(q, k, v, std::nullopt, 0.0, causal,
+                                                    std::nullopt, gqa);
+    at::globalContext().setSDPPriorityOrder({1, 2, 0, 3, 4});
+    return o;
+  };
+
+  // qwen_dit.cpp attention(): the 4096-token image segment (no mask, >=128K,
+  // 32/32 heads) - flash_fwd_kernel<128,128,32,4>.
+  {
+    at::Tensor q = permuted(bshd({1, 4096, 32, 128}, seed));
+    at::Tensor k = permuted(bshd({1, 4096, 32, 128}, seed + 1));
+    at::Tensor v = permuted(bshd({1, 4096, 32, 128}, seed + 2));
+    at::Tensor want = flash_ref(q, k, v, false, false);
+    at::Tensor got = draw::sdpa_flash(q, k, v, 0.0, false, std::nullopt, false);
+    CHECK(sizes(got) == sizes(want));
+    CHECK(at::equal(got, want));
+    direct_calls++;
+  }
+  // qwen_dit.cpp attention_cached(): target-only queries against the cat'd
+  // prefix K/V - non-square, non-causal.
+  {
+    at::Tensor q = permuted(bshd({1, 4096, 32, 128}, seed));
+    at::Tensor k = permuted(at::cat({bshd({1, 52, 32, 128}, seed + 3),
+                                     bshd({1, 4096, 32, 128}, seed + 1)}, 1));
+    at::Tensor v = permuted(at::cat({bshd({1, 52, 32, 128}, seed + 4),
+                                     bshd({1, 4096, 32, 128}, seed + 2)}, 1));
+    at::Tensor want = flash_ref(q, k, v, false, false);
+    at::Tensor got = draw::sdpa_flash(q, k, v, 0.0, false, std::nullopt, false);
+    CHECK(at::equal(got, want));
+    direct_calls++;
+  }
+  // flux3_dit.cpp txt blocks: 80 tokens, 24 heads.
+  {
+    at::Tensor q = permuted(bshd({1, 80, 24, 128}, seed));
+    at::Tensor k = permuted(bshd({1, 80, 24, 128}, seed + 1));
+    at::Tensor v = permuted(bshd({1, 80, 24, 128}, seed + 2));
+    at::Tensor want = flash_ref(q, k, v, false, false);
+    at::Tensor got = draw::sdpa_flash(q, k, v, 0.0, false, std::nullopt, false);
+    CHECK(at::equal(got, want));
+    direct_calls++;
+  }
+  // flux3_dit.cpp image_cond blocks: the 4096-token reference stream.
+  {
+    at::Tensor q = permuted(bshd({1, 4096, 24, 128}, seed));
+    at::Tensor k = permuted(bshd({1, 4096, 24, 128}, seed + 1));
+    at::Tensor v = permuted(bshd({1, 4096, 24, 128}, seed + 2));
+    at::Tensor want = flash_ref(q, k, v, false, false);
+    at::Tensor got = draw::sdpa_flash(q, k, v, 0.0, false, std::nullopt, false);
+    CHECK(at::equal(got, want));
+    direct_calls++;
+  }
+  // The batch-2 row form the base variant's cat'd condition produces (the
+  // census rows are batch-1; this pins the B axis of the same kernel).
+  {
+    at::Tensor q = permuted(bshd({2, 1024, 24, 128}, seed));
+    at::Tensor k = permuted(bshd({2, 1024, 24, 128}, seed + 1));
+    at::Tensor v = permuted(bshd({2, 1024, 24, 128}, seed + 2));
+    at::Tensor want = flash_ref(q, k, v, false, false);
+    at::Tensor got = draw::sdpa_flash(q, k, v, 0.0, false, std::nullopt, false);
+    CHECK(at::equal(got, want));
+    direct_calls++;
+  }
+  // o1_dit.cpp two_pass_attention's AR pass, t2i form: causal square, GQA
+  // 32/8, queries sliced off a transposed view - the <128K branch (the plain
+  // global order) where flash still answers first - flash_fwd_kernel<128,64,64,4>.
+  {
+    at::Tensor q = bshd({1, 1054, 32, 128}, seed).transpose(1, 2).slice(2, 0, 30);
+    at::Tensor k = bshd({1, 1054, 8, 128}, seed + 1).transpose(1, 2).slice(2, 0, 30);
+    at::Tensor v = bshd({1, 1054, 8, 128}, seed + 2).transpose(1, 2).slice(2, 0, 30);
+    at::Tensor want = flash_ref(q, k, v, true, true);
+    at::Tensor got = draw::sdpa_flash(q, k, v, 0.0, true, std::nullopt, true);
+    CHECK(at::equal(got, want));
+    direct_calls++;
+  }
+  // The i2i form: 176-row AR prefix (>=128K, the comfy priority branch).
+  {
+    at::Tensor q = bshd({1, 1200, 32, 128}, seed).transpose(1, 2).slice(2, 0, 176);
+    at::Tensor k = bshd({1, 1200, 8, 128}, seed + 1).transpose(1, 2).slice(2, 0, 176);
+    at::Tensor v = bshd({1, 1200, 8, 128}, seed + 2).transpose(1, 2).slice(2, 0, 176);
+    at::Tensor want = flash_ref(q, k, v, true, true);
+    at::Tensor got = draw::sdpa_flash(q, k, v, 0.0, true, std::nullopt, true);
+    CHECK(at::equal(got, want));
+    direct_calls++;
+  }
+  // o1's gen pass (i2i sizes): fresh 4096-row queries against the full
+  // non-square K/V, non-causal GQA.
+  {
+    at::Tensor q = bshd({1, 4272, 32, 128}, seed).transpose(1, 2).slice(2, 176);
+    at::Tensor k = bshd({1, 4272, 8, 128}, seed + 1).transpose(1, 2);
+    at::Tensor v = bshd({1, 4272, 8, 128}, seed + 2).transpose(1, 2);
+    at::Tensor want = flash_ref(q, k, v, false, true);
+    at::Tensor got = draw::sdpa_flash(q, k, v, 0.0, false, std::nullopt, true);
+    CHECK(at::equal(got, want));
+    direct_calls++;
+  }
+  // o1's hot path: fresh queries against cat(cache, fresh) K/V - the cache
+  // halves are (B, H, ar, D) contiguous (o1_dit.cpp's slice().contiguous()),
+  // the fresh halves are transposed views.
+  {
+    at::Tensor q = bshd({1, 1024, 32, 128}, seed).transpose(1, 2);
+    at::Tensor k = at::cat({bshd({1, 8, 30, 128}, seed + 3),
+                            bshd({1, 1024, 8, 128}, seed + 1).transpose(1, 2)}, 2);
+    at::Tensor v = at::cat({bshd({1, 8, 30, 128}, seed + 4),
+                            bshd({1, 1024, 8, 128}, seed + 2).transpose(1, 2)}, 2);
+    at::Tensor want = flash_ref(q, k, v, false, true);
+    at::Tensor got = draw::sdpa_flash(q, k, v, 0.0, false, std::nullopt, true);
+    CHECK(at::equal(got, want));
+    direct_calls++;
+  }
+  // vision.cpp's ViT attention: (T, H, D) -> (H, T, D) -> (1, H, T, D), bf16,
+  // head_dim 72 - the hdim96 kernel with Is_even_K = false, 1/sqrt(72) scale.
+  {
+    at::Tensor q = bshd({580, 16, 72}, seed).transpose(0, 1).unsqueeze(0);
+    at::Tensor k = bshd({580, 16, 72}, seed + 1).transpose(0, 1).unsqueeze(0);
+    at::Tensor v = bshd({580, 16, 72}, seed + 2).transpose(0, 1).unsqueeze(0);
+    at::Tensor want = flash_ref(q, k, v, false, false);
+    at::Tensor got = draw::sdpa_flash(q, k, v, 0.0, false, std::nullopt, false);
+    CHECK(at::equal(got, want));
+    direct_calls++;
+  }
+
+  const draw::SdpaFlashRouteStats mid = draw::sdpa_flash_route_stats();
+  CHECK_EQ(mid.direct - before.direct, direct_calls);
+  CHECK_EQ(mid.fallback - before.fallback, 0);
+
+  long fallback_calls = 0;
+  // The reference arm for the fallback regime is plain at::SDPA under the
+  // wrapper's own order (SdpPriority >=128K, global default below it).
+  const auto fallback_ref = [&](const at::Tensor &q, const at::Tensor &k, const at::Tensor &v,
+                                bool causal, bool gqa) {
+    draw::SdpPriority order(q.numel());
+    return at::scaled_dot_product_attention(q, k, v, std::nullopt, 0.0, causal, std::nullopt,
+                                            gqa);
+  };
+  // fp32 (the qwen vision tower's dtype): the flash dtype gate rejects, the
+  // walk answers with mem-efficient on both sides.
+  {
+    at::Tensor q = permuted(bshd({1, 1028, 16, 80}, seed).to(at::kFloat));
+    at::Tensor k = permuted(bshd({1, 1028, 16, 80}, seed + 1).to(at::kFloat));
+    at::Tensor v = permuted(bshd({1, 1028, 16, 80}, seed + 2).to(at::kFloat));
+    at::Tensor want = fallback_ref(q, k, v, false, false);
+    at::Tensor got = draw::sdpa_flash(q, k, v, 0.0, false, std::nullopt, false);
+    CHECK(at::equal(got, want));
+    fallback_calls++;
+  }
+  // fp16: dtype gate again (the vendored files are bf16 only).
+  {
+    at::Tensor q = permuted(bshd({1, 80, 24, 128}, seed).to(at::kHalf));
+    at::Tensor k = permuted(bshd({1, 80, 24, 128}, seed + 1).to(at::kHalf));
+    at::Tensor v = permuted(bshd({1, 80, 24, 128}, seed + 2).to(at::kHalf));
+    at::Tensor want = fallback_ref(q, k, v, false, false);
+    at::Tensor got = draw::sdpa_flash(q, k, v, 0.0, false, std::nullopt, false);
+    CHECK(at::equal(got, want));
+    fallback_calls++;
+  }
+  // head_dim 64 and 160: flash accepts both upstream, but only the
+  // hdim96/hdim128 files are vendored - the wrapper must stand down and let
+  // ATen run its own flash for them.
+  for (const int64_t hd : {int64_t(64), int64_t(160)}) {
+    at::Tensor q = permuted(bshd({1, 1024, 24, hd}, seed));
+    at::Tensor k = permuted(bshd({1, 1024, 24, hd}, seed + 1));
+    at::Tensor v = permuted(bshd({1, 1024, 24, hd}, seed + 2));
+    CAPTURE(hd);
+    at::Tensor want = fallback_ref(q, k, v, false, false);
+    at::Tensor got = draw::sdpa_flash(q, k, v, 0.0, false, std::nullopt, false);
+    CHECK(at::equal(got, want));
+    fallback_calls++;
+  }
+  // head_dim 72 causal: the hdim96 causal file is not vendored either.
+  {
+    at::Tensor q = bshd({580, 16, 72}, seed).transpose(0, 1).unsqueeze(0);
+    at::Tensor k = bshd({580, 16, 72}, seed + 1).transpose(0, 1).unsqueeze(0);
+    at::Tensor v = bshd({580, 16, 72}, seed + 2).transpose(0, 1).unsqueeze(0);
+    at::Tensor want = fallback_ref(q, k, v, true, false);
+    at::Tensor got = draw::sdpa_flash(q, k, v, 0.0, true, std::nullopt, false);
+    CHECK(at::equal(got, want));
+    fallback_calls++;
+  }
+  // Non-square causal: flash itself rejects (FAV2's causal is lower-right),
+  // both arms walk to the same fallback backend.
+  {
+    at::Tensor q = permuted(bshd({1, 64, 32, 128}, seed));
+    at::Tensor k = permuted(bshd({1, 128, 32, 128}, seed + 1));
+    at::Tensor v = permuted(bshd({1, 128, 32, 128}, seed + 2));
+    at::Tensor want = fallback_ref(q, k, v, true, false);
+    at::Tensor got = draw::sdpa_flash(q, k, v, 0.0, true, std::nullopt, false);
+    CHECK(at::equal(got, want));
+    fallback_calls++;
+  }
+  // Splitkv: (1, 1, 64, 128) against 8192 keys makes num_splits_heuristic
+  // pick 64 splits - the splitkv kernels are not vendored, so the wrapper
+  // stands down and the ATen path runs them.
+  {
+    at::Tensor q = permuted(bshd({1, 64, 1, 128}, seed));
+    at::Tensor k = permuted(bshd({1, 8192, 1, 128}, seed + 1));
+    at::Tensor v = permuted(bshd({1, 8192, 1, 128}, seed + 2));
+    at::Tensor want = fallback_ref(q, k, v, false, false);
+    at::Tensor got = draw::sdpa_flash(q, k, v, 0.0, false, std::nullopt, false);
+    CHECK(at::equal(got, want));
+    fallback_calls++;
+  }
+  // seqlen_q == 1 with GQA heads: mha_fwd's ngroups swap path is not
+  // transcribed, the wrapper stands down.
+  {
+    at::Tensor q = permuted(bshd({1, 1, 32, 128}, seed));
+    at::Tensor k = permuted(bshd({1, 64, 8, 128}, seed + 1));
+    at::Tensor v = permuted(bshd({1, 64, 8, 128}, seed + 2));
+    at::Tensor want = fallback_ref(q, k, v, false, true);
+    at::Tensor got = draw::sdpa_flash(q, k, v, 0.0, false, std::nullopt, true);
+    CHECK(at::equal(got, want));
+    fallback_calls++;
+  }
+  // GQA heads that do not divide: every backend rejects (ATen's math
+  // precheck throws), so the wrapper must surface the same error rather than
+  // claiming the shape.
+  {
+    at::Tensor q = permuted(bshd({1, 64, 32, 128}, seed));
+    at::Tensor k = permuted(bshd({1, 64, 7, 128}, seed + 1));
+    at::Tensor v = permuted(bshd({1, 64, 7, 128}, seed + 2));
+    bool threw = false;
+    try {
+      draw::sdpa_flash(q, k, v, 0.0, false, std::nullopt, true);
+    } catch (const std::exception &e) {
+      threw = true;
+      CHECK(std::string(e.what()).find("must divide the number of heads in") !=
+            std::string::npos);
+    }
+    CHECK(threw);
+    fallback_calls++;
+  }
+  // Non-multiple-of-8 head dim: attention.cpp pads before flash, the vendored
+  // path does not - it stands down (ATen pads and runs flash itself).
+  {
+    at::Tensor q = permuted(bshd({1, 64, 24, 100}, seed));
+    at::Tensor k = permuted(bshd({1, 64, 24, 100}, seed + 1));
+    at::Tensor v = permuted(bshd({1, 64, 24, 100}, seed + 2));
+    at::Tensor want = fallback_ref(q, k, v, false, false);
+    at::Tensor got = draw::sdpa_flash(q, k, v, 0.0, false, std::nullopt, false);
+    CHECK(at::equal(got, want));
+    fallback_calls++;
+  }
+  // DRAW_SDPA_FLASH=0 forces the ATen path (production escape, read per call).
+  {
+    at::Tensor q = permuted(bshd({1, 4096, 32, 128}, seed));
+    at::Tensor k = permuted(bshd({1, 4096, 32, 128}, seed + 1));
+    at::Tensor v = permuted(bshd({1, 4096, 32, 128}, seed + 2));
+    at::Tensor want = flash_ref(q, k, v, false, false);
+    ::setenv("DRAW_SDPA_FLASH", "0", 1);
+    CHECK(at::equal(draw::sdpa_flash(q, k, v, 0.0, false, std::nullopt, false), want));
+    ::setenv("DRAW_SDPA_FLASH", "1", 1);
+    const long direct_before = draw::sdpa_flash_route_stats().direct;
+    CHECK(at::equal(draw::sdpa_flash(q, k, v, 0.0, false, std::nullopt, false), want));
+    CHECK_EQ(draw::sdpa_flash_route_stats().direct, direct_before + 1);
+    fallback_calls++;
+  }
+
+  const draw::SdpaFlashRouteStats after = draw::sdpa_flash_route_stats();
   CHECK_EQ(after.direct - before.direct, direct_calls + 1);
   CHECK_EQ(after.fallback - before.fallback, fallback_calls);
 }

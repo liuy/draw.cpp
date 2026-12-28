@@ -75,6 +75,107 @@ add_custom_command(OUTPUT ${KITCHEN_ARCHIVE}
   VERBATIM)
 add_custom_target(kitchen_sage ALL DEPENDS ${KITCHEN_ARCHIVE})
 
+# The ATen flash-attention vendor (de-libtorch round 4, BSD-3, see
+# third_party/flash-attn/NOTICE): only the three kernel instantiation files the
+# segment-by-backend census needs (docs/de-libtorch.md section 9) plus their
+# headers, from Dao-AILab/flash-attention at pytorch v2.14.0's own pin
+# (14c3779). The compile must reproduce the wheel's SASS exactly, so the flags
+# are transcribed from the torch 2.14.0+cu126 build (torch.__config__.show()'s
+# CUDA_FLAGS plus CMake's Release defaults -O3 -DNDEBUG, and
+# caffe2/CMakeLists.txt:1130-1137's FLASH_NAMESPACE / UNFUSE_FMA / disable
+# defines); the verification method (cuobjdump -sass against the wheel's sm_86
+# flash cubins, byte-identical instruction streams) is documented in
+# AGENTS.md. sm_89 runs the sm_86 cubin (binary compatibility), which is
+# exactly what the reference does. The cutlass headers are the pytorch pin
+# (v4.6.1, e05f953a) fetched by tools/fetch-cutlass-flash.sh - NOT the v3.7.0
+# tree cutlass_gemm.cu uses; the two must never mix.
+set(FLASH_ATTN_SRC ${CMAKE_SOURCE_DIR}/third_party/flash-attn/src)
+set(FLASH_ATTN_CUTLASS ${CMAKE_SOURCE_DIR}/third_party/cutlass-flash/include)
+if(NOT EXISTS "${FLASH_ATTN_CUTLASS}/cutlass/cutlass.h")
+  message(FATAL_ERROR
+    "third_party/cutlass-flash missing: run tools/fetch-cutlass-flash.sh (the "
+    "pytorch v2.14.0 cutlass pin v4.6.1 the flash_attn vendor compiles against).")
+endif()
+# The exact nvcc build that compiled the reference wheel (CUDA_FLAGS is recorded
+# with CUDA_VERSION=12.6; sm_86 SASS is only bit-identical from the same
+# compiler build, 12.6.85/compiler.35059454_0).
+set(FLASH_NVCC "${CUDAToolkit_NVCC_EXECUTABLE}")
+execute_process(COMMAND ${FLASH_NVCC} --version OUTPUT_VARIABLE FLASH_NVCC_VERSION_OUT)
+string(REGEX MATCH "release [0-9]+\\.[0-9]+, V[0-9.]+" FLASH_NVCC_VERSION
+       "${FLASH_NVCC_VERSION_OUT}")
+if(NOT FLASH_NVCC_VERSION MATCHES "release 12\\.6, V12\\.6\\.85")
+  message(FATAL_ERROR
+    "flash_attn needs nvcc 12.6.85 (the exact build that compiled the reference "
+    "torch 2.14.0+cu126 wheel; found: ${FLASH_NVCC_VERSION}). SASS identity - and "
+    "with it bit-level identity - holds only for this compiler build.")
+endif()
+# TORCH_INCLUDE_DIRS is a bare path list; prefix each entry for the custom
+# command (a single -I${TORCH_INCLUDE_DIRS} would feed the second path to
+# nvcc as an input file).
+set(FLASH_TORCH_INCLUDES ${TORCH_INCLUDE_DIRS})
+list(TRANSFORM FLASH_TORCH_INCLUDES PREPEND "-I")
+set(FLASH_FLAGS
+  -O3 -DNDEBUG
+  -DLIBCUDACXX_ENABLE_SIMPLIFIED_COMPLEX_OPERATIONS
+  -DONNX_NAMESPACE=onnx_torch
+  -gencode arch=compute_86,code=sm_86
+  -Xcudafe --diag_suppress=cc_clobber_ignored,--diag_suppress=field_without_dll_interface,--diag_suppress=base_class_has_different_dll_interface,--diag_suppress=dll_interface_conflict_none_assumed,--diag_suppress=dll_interface_conflict_dllexport_assumed,--diag_suppress=bad_friend_decl
+  --expt-relaxed-constexpr --expt-extended-lambda
+  -Wno-deprecated-gpu-targets
+  -DCUB_WRAPPED_NAMESPACE=at_cuda_detail
+  -DDISABLE_CUSPARSE_DEPRECATED
+  -DCUDA_HAS_FP16=1
+  -D__CUDA_NO_HALF_OPERATORS__
+  -D__CUDA_NO_HALF_CONVERSIONS__
+  -D__CUDA_NO_HALF2_OPERATORS__
+  -D__CUDA_NO_BFLOAT16_CONVERSIONS__
+  -DC10_NODEPRECATED
+  -DFLASH_NAMESPACE=pytorch_flash
+  -DFLASHATTENTION_DISABLE_ALIBI
+  -DFLASHATTENTION_DISABLE_SOFTCAP
+  -DUNFUSE_FMA
+  -DTORCH_ASSERT_NO_OPERATORS
+  -I${FLASH_ATTN_SRC}
+  -I${FLASH_ATTN_CUTLASS}
+  ${FLASH_TORCH_INCLUDES})
+set(FLASH_HEADERS
+  ${FLASH_ATTN_SRC}/block_info.h
+  ${FLASH_ATTN_SRC}/dropout.h
+  ${FLASH_ATTN_SRC}/flash.h
+  ${FLASH_ATTN_SRC}/flash_fwd_kernel.h
+  ${FLASH_ATTN_SRC}/flash_fwd_launch_template.h
+  ${FLASH_ATTN_SRC}/hardware_info.h
+  ${FLASH_ATTN_SRC}/kernel_traits.h
+  ${FLASH_ATTN_SRC}/mask.h
+  ${FLASH_ATTN_SRC}/namespace_config.h
+  ${FLASH_ATTN_SRC}/philox.cuh
+  ${FLASH_ATTN_SRC}/philox_unpack.cuh
+  ${FLASH_ATTN_SRC}/rotary.h
+  ${FLASH_ATTN_SRC}/softmax.h
+  ${FLASH_ATTN_SRC}/static_switch.h
+  ${FLASH_ATTN_SRC}/utils.h)
+set(FLASH_ATTN_CU
+  flash_fwd_hdim128_bf16_causal_sm80.cu
+  flash_fwd_hdim128_bf16_sm80.cu
+  flash_fwd_hdim96_bf16_sm80.cu)
+set(FLASH_OBJS)
+foreach(src ${FLASH_ATTN_CU})
+  get_filename_component(obj ${src} NAME_WE)
+  set(obj ${CMAKE_BINARY_DIR}/flash_attn/${obj}.o)
+  add_custom_command(OUTPUT ${obj}
+    COMMAND ${CMAKE_COMMAND} -E make_directory ${CMAKE_BINARY_DIR}/flash_attn
+    COMMAND ${FLASH_NVCC} ${FLASH_FLAGS} -c ${FLASH_ATTN_SRC}/${src} -o ${obj}
+    DEPENDS ${FLASH_ATTN_SRC}/${src} ${FLASH_HEADERS}
+    VERBATIM)
+  list(APPEND FLASH_OBJS ${obj})
+endforeach()
+set(FLASH_ARCHIVE ${CMAKE_BINARY_DIR}/libflash_attn.a)
+add_custom_command(OUTPUT ${FLASH_ARCHIVE}
+  COMMAND ar rcs ${FLASH_ARCHIVE} ${FLASH_OBJS}
+  DEPENDS ${FLASH_OBJS}
+  VERBATIM)
+add_custom_target(flash_attn ALL DEPENDS ${FLASH_ARCHIVE})
+
 # Layered static libraries, L0..L4 with strictly downward dependencies (each layer links
 # only lower layers; no cycles). The layer split replaces the single draw_core so each
 # test binary links its own closure: a static archive contributes only the objects the
@@ -134,9 +235,10 @@ add_library(draw_ops STATIC
   src/kitchen_gn.cpp
   src/lt.cpp
   src/cudnn_sdpa.cpp
+  src/sdpa_flash.cpp
   src/kernels.cu
   src/cutlass_gemm.cu)
-add_dependencies(draw_ops kitchen_sage)
+add_dependencies(draw_ops kitchen_sage flash_attn)
 set_target_properties(draw_ops PROPERTIES CUDA_ARCHITECTURES "61;89")
 # cutlass_gemm.cu instantiates only the sm80-path int8 kernels sm89 runs; building
 # them for sm_61 fails (OpClassTensorOp needs sm_75+) and buys nothing.
@@ -144,11 +246,20 @@ set_source_files_properties(src/cutlass_gemm.cu PROPERTIES CUDA_ARCHITECTURES "8
 # cudnn_sdpa.cpp only: the frontend needs cudnn.h, the other sources must not see it.
 set_source_files_properties(src/cudnn_sdpa.cpp PROPERTIES
   INCLUDE_DIRECTORIES "${CMAKE_SOURCE_DIR}/third_party/cudnn-frontend/include;${CUDNN_INCLUDE_DIR}")
+# sdpa_flash.cpp only: the flash host layer sees the vendored flash_attn
+# headers (Flash_fwd_params, run_mha_fwd_ declarations) and the pytorch-pinned
+# cutlass 4.6.1 tree behind them - neither may leak into the other draw_ops
+# sources (cutlass_gemm.cu stays on the v3.7.0 tree). FLASH_NAMESPACE matches
+# the .cu objects' (namespace_config.h defaults to `flash` without it, and the
+# mangled run_mha_fwd_ instantiation names would not link).
+set_source_files_properties(src/sdpa_flash.cpp PROPERTIES
+  INCLUDE_DIRECTORIES "${FLASH_ATTN_SRC};${FLASH_ATTN_CUTLASS}"
+  COMPILE_DEFINITIONS "FLASH_NAMESPACE=pytorch_flash")
 target_include_directories(draw_ops PUBLIC
   ${CMAKE_SOURCE_DIR}/third_party/cutlass/include
   ${CMAKE_SOURCE_DIR}/third_party/cutlass_extensions
   ${CUDAToolkit_INCLUDE_DIRS})
-target_link_libraries(draw_ops PUBLIC draw_base ${KITCHEN_ARCHIVE} CUDA::cublas CUDA::cublasLt
+target_link_libraries(draw_ops PUBLIC draw_base ${KITCHEN_ARCHIVE} ${FLASH_ARCHIVE} CUDA::cublas CUDA::cublasLt
   ${CMAKE_SOURCE_DIR}/third_party/libtorch/lib/libcudnn.so.9)
 
 # L2: shared model towers - the Qwen3-VL TE (qwen + flux3 families) and the vision

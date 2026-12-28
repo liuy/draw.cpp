@@ -1,0 +1,30 @@
+flash-attention vendor for the de-libtorch flash SDPA round (docs/de-libtorch.md
+sections 5/9/11).
+
+Upstream: https://github.com/Dao-AILab/flash-attention
+Commit: 14c377950125c70b7a9dabf9c561fca53715ac7d (= pytorch v2.14.0's
+         third_party/flash-attention pin; the wheel under venv214 was built
+         from pytorch 08187d9e, one test-only commit before the v2.14.0 tag
+         2b3ec348 - the flash_attn subtree is identical between them).
+License: BSD 3-Clause (see LICENSE).
+
+Only the dense, dropout-free, non-splitkv bf16 forward instantiations the
+segment-by-backend census (docs/de-libtorch.md section 9) reaches on this GPU
+are vendored - the three .cu files with their explicit run_mha_fwd_
+instantiations, plus the header closure they include (generated variants:
+flash_fwd_hdim128_bf16_{,causal_}sm80.cu and flash_fwd_hdim96_bf16_sm80.cu):
+  flash_fwd_kernel<128,128,32,4,bf16>  hdim128 non-causal on sm8x
+  flash_fwd_kernel<128,64,64,4,bf16>   hdim128 causal on sm8x
+  flash_fwd_kernel<96,128,64,4,bf16>   hdim96 non-causal (the O1 vision tower's
+                                       head_dim 72 rounds up to 96)
+Files are unmodified. The host-side dispatch (ATen's
+aten/src/ATen/native/transformers/cuda/flash_attn/flash_api.cpp mha_fwd) is
+transcribed into src/sdpa_flash.cpp with the dispatch narrowed to these
+instantiations - ATen's own run_mha_fwd dispatches all 24 head-dim x causal x
+dtype combinations, which would drag in the whole per-variant file set.
+
+Compilation happens out-of-band in CMakeLists.txt (FLASH_NVCC/FLASH_FLAGS),
+replicating the torch 2.14.0+cu126 wheel's flags; the required cutlass headers
+are the pytorch pin v4.6.1 (tools/fetch-cutlass-flash.sh,
+third_party/cutlass-flash) - not the v3.7.0 tree this repo's cutlass_gemm.cu
+uses.
