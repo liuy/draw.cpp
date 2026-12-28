@@ -15,11 +15,22 @@ clean:
 # the gpu resource and serialize; the CPU suites fill the gaps in parallel. Output goes
 # to a file: piping make's output through head/tail kills it with SIGPIPE and hides the
 # real exit code.
+# check is THE daily gate: unit lane, then the e2e anchors, then memcheck overlapped
+# with lint (memcheck holds the GPU plus a few cores, lint is CPU-only - the overlap
+# buys the whole lint lane for free).
 check: build
 	DRAW_FIXTURE_DIR=tests/fixtures ctest --test-dir $(BUILD) --parallel $(JOBS) \
 		--resource-spec-file $(CURDIR)/tools/ctest_resources.json --output-on-failure \
 		> /tmp/draw_check.log 2>&1 || { cat /tmp/draw_check.log; exit 1; }
 	@tail -12 /tmp/draw_check.log
+	DRAW_E2E=1 DRAW_FIXTURE_DIR=tests/fixtures ctest --test-dir $(BUILD) -L e2e \
+		--output-on-failure > /tmp/draw_e2e.log 2>&1 || { cat /tmp/draw_e2e.log; exit 1; }
+	@tail -30 /tmp/draw_e2e.log
+	@make lint > /tmp/draw_lint_gate.log 2>&1 & \
+	LINT_PID=$$!; \
+	make check-mem || { kill $$LINT_PID 2>/dev/null; exit 1; }; \
+	wait $$LINT_PID; \
+	grep -q "warnings: 0 " /tmp/draw_lint_gate.log || { echo "lint gate failed - see /tmp/draw_lint_gate.log"; exit 1; }
 # e2e gate: the 2-step anchors through the full Pipeline, byte-equal to comfy's own
 # renders at the same (seed, steps, resolution). The official full-param anchors have
 # NO dedicated gate (2-step anchors prove the same code; a full-param pass would need

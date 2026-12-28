@@ -11,9 +11,11 @@ cmake -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j$(nproc)
 ```
 
-- `make check` — 日常单测+集成闸门：跑 `tests/fixtures/` 的 2 步锚 fixture（qwen 共享单测
-  fixture 同树）；ctest 并行 + GPU 资源组（`tools/ctest_resources.json`，GPU 套件标
-  `RESOURCE_GROUPS gpu:1` 自动串行、CPU 套件并行）。输出重定向到 `/tmp/draw_check.log`。
+- `make check` — 日常总闸门，一条命令四道线：单测（`tests/fixtures/` 的 2 步锚 + qwen 共享
+  单测 fixture 同树；ctest 并行 + GPU 资源组 `tools/ctest_resources.json`，GPU 套件标
+  `RESOURCE_GROUPS gpu:1` 自动串行、CPU 套件并行）→ e2e 锚 → memcheck ∥ lint 重叠
+  （memcheck 占 GPU，lint 纯 CPU，重叠免费吃掉整条 lint 线）。各线输出重定向 /tmp。
+  `make check-e2e` / `check-mem` / `lint` 是可单独强制重跑的线。
 - `make check-e2e` — e2e 闸门（`DRAW_E2E=1` + `ctest -L e2e`）：7 个 2 步锚（每族 t2i/i2i）
   与 comfy 同输入逐字节，生产分辨率不减（klein dev 1024² t2i / 4MP i2i、klein base 1024²×2、
   O1 t2i 1024² + i2i 2048²（ISTTP 4MP 恒等约束）、qwen 1024²×2）。
