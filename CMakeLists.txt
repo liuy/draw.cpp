@@ -126,7 +126,7 @@ endforeach()
 
 # e2e tests gate themselves on DRAW_E2E at runtime (cheap skip in the plain suite);
 # the label exists so `ctest -L e2e` (make check-e2e) can run them standalone.
-foreach(t test_pipeline test_serve test_ref_pipeline test_flux3_pipeline test_flux3_i2i)
+foreach(t test_pipeline test_serve test_ref_pipeline test_flux3_pipeline test_flux3_i2i test_o1_pipeline)
   if(TARGET ${t})
     set_tests_properties(${t} PROPERTIES LABELS e2e TIMEOUT 3600)
   endif()

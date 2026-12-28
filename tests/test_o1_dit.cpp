@@ -11,6 +11,7 @@
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <doctest/doctest.h>
 #include "o1_dit.h"
+#include "pipeline.h"
 #include "sampler.h"
 #include "safetensors.h"
 #include "text_encode.h"
@@ -190,4 +191,36 @@ TEST_CASE("the 28-step LCM loop from the fixture noise lands on the reference la
   CHECK(first_bad == -1);
   MESSAGE("latent rel err = " << drawtest::rel_err(latent.cpu(), fx.load("latent_raw")));
   CHECK(latent.cpu().equal(fx.load("latent_raw")));
+
+  // VAEDecode -> SaveImage on the pixel-space checkpoint, through the pipeline's own
+  // conversion (o1_pixels): the bf16 vae_dtype detour, the identity decode, sd.py:540's
+  // process_output, then SaveImage's truncate at compress_level 4 with the API-graph
+  // tEXt chunk - the klein PNG family. The gate is the anchor file byte for byte
+  // (md5 83b38ec70b601c4b2640b5e4b2f43b0e).
+  at::Tensor img = draw::o1_pixels(latent.cpu());
+  std::ifstream prompt_txt(drawtest::fixture_path("hidream_o1/png_prompt.txt"),
+                           std::ios::binary);
+  REQUIRE_MESSAGE(prompt_txt, "missing fixture hidream_o1/png_prompt.txt");
+  std::string prompt_meta((std::istreambuf_iterator<char>(prompt_txt)),
+                          std::istreambuf_iterator<char>());
+  std::vector<uint8_t> png = draw::encode_png(
+      img, 4, /*truncate=*/true, {{"prompt", prompt_meta}});
+  MESSAGE("png bytes " << png.size());
+  std::ifstream anchor("/home/yliu/repos/ComfyUI-ref/anchors_o1/o1_int8_s7.png",
+                       std::ios::binary);
+  REQUIRE_MESSAGE(anchor, "anchor PNG missing: anchors_o1/o1_int8_s7.png");
+  std::vector<uint8_t> want_png((std::istreambuf_iterator<char>(anchor)),
+                                std::istreambuf_iterator<char>());
+  size_t png_bad = want_png.size();
+  if (png.size() == want_png.size()) {
+    for (size_t i = 0; i < want_png.size(); i++) {
+      if (png[i] != want_png[i]) {
+        png_bad = i;
+        break;
+      }
+    }
+  }
+  MESSAGE("png first divergence at " << png_bad << " of " << want_png.size()
+                                     << " (anchor md5 83b38ec70b601c4b2640b5e4b2f43b0e)");
+  CHECK(png_bad == want_png.size());
 }

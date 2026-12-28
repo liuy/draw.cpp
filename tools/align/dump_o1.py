@@ -145,6 +145,29 @@ def main():
           "max_abs:", float((latent_raw - anchor).abs().max()))
 
     os.makedirs(OUT, exist_ok=True)
+    # SaveImage embeds the API graph as the tEXt "prompt" chunk (nodes.py:1706-1710) and
+    # the PNG md5 gate rides those exact bytes. The anchor PNG, not /tmp's api json, is
+    # the source of truth: the json on disk was normalized after the render (its node 17
+    # says SaveLatent where the rendered graph said VAESave).
+    anchor_png = os.path.join(os.path.expanduser("~"),
+                              "repos/ComfyUI-ref/anchors_o1/o1_int8_s7.png")
+    with open(anchor_png, "rb") as f:
+        blob = f.read()
+    pos, png_prompt = 8, None
+    while pos + 12 <= len(blob):
+        length = int.from_bytes(blob[pos:pos + 4], "big")
+        ctype = blob[pos + 4:pos + 8]
+        body = blob[pos + 8:pos + 8 + length]
+        if ctype == b"tEXt" and body.split(b"\x00", 1)[0] == b"prompt":
+            png_prompt = body.split(b"\x00", 1)[1]
+            break
+        if ctype == b"IEND":
+            break
+        pos += 12 + length
+    if png_prompt is None:
+        raise SystemExit("no tEXt prompt chunk in the anchor PNG")
+    with open(os.path.join(OUT, "png_prompt.txt"), "wb") as f:
+        f.write(png_prompt)
     cond_cap = forwards[0]
     meta = {
         "seed": SEED, "steps": STEPS, "shift": SHIFT, "noise_scale": NOISE_SCALE,
