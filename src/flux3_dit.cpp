@@ -101,6 +101,9 @@ Flux3DiT::Flux3DiT(const Flux3Config &config, at::Device device, const SafeFile 
     b.norm_k = load_bf16(weights, p + ".norm.key_norm.scale", device);
     // attention.py:90-102: a comfy_attention.config blob selects the attention function;
     // comfy_kitchen_int8 lands on the SAGE kernel when it is available on this device.
+    // An unknown value must not silently fall back to SDPA: the int8 kernel and any
+    // SDPA are not bit-compatible, so the render would just be wrong (same philosophy
+    // as hidream-o1's i2i rejection).
     if (weights.has(p + ".comfy_attention.config")) {
       const at::Tensor blob = weights.load(p + ".comfy_attention.config").cpu();
       const std::string conf(static_cast<const char *>(blob.const_data_ptr()),
@@ -110,6 +113,8 @@ Flux3DiT::Flux3DiT(const Flux3Config &config, at::Device device, const SafeFile 
         TORCH_CHECK(kitchen_int8_attention_is_available(),
                     "checkpoint wants comfy_kitchen_int8 attention but it is unavailable");
         b.kitchen_attention = true;
+      } else {
+        throw std::runtime_error(p + ": unsupported attention config '" + conf + "'");
       }
     }
     return b;
