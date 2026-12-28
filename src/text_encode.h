@@ -65,6 +65,22 @@ std::vector<int32_t> o1_tokenize(const Qwen2Tokenizer &tok, const std::string &p
  *  token=[1] shortens the TEXT run, not the grid), fix_point=4096. */
 at::Tensor o1_position_ids(int64_t txt_len, int64_t h_p, int64_t w_p, at::Device device);
 
+/** HiDream-O1 edit mode (conditioning.py:93-108 build_ref_input_ids): the ref's ViT
+ *  tokens splice in as [<|vision_start|>, <|image_pad|>*vit_tokens, <|vision_end|>]
+ *  right after the [im_start, user, \n] prefix - the layout the DiT's image_pad
+ *  scatter keys on. vit_tokens = (ViT grid / 2).prod() for one reference image. */
+std::vector<int32_t> o1_tokenize_ref(const Qwen2Tokenizer &tok, const std::string &prompt,
+                                     int64_t vit_tokens);
+
+/** conditioning.py:148-189 (i2i branch): the spliced sequence's MRoPE ids. The first
+ *  image (the ViT block, skip_vision_start=0) keeps <|vision_start|> in the text run,
+ *  so the text prefix is [0,4), the merged ViT grid rides at +4, the remaining text
+ *  (vision_end + prompt suffix) restarts at max(ViT grid)+4, the target's 32-px grid
+ *  sits at the 4096 fix point, and the ref's 32-patch stream follows at 4096 +
+ *  max(target grid) - a shared image plane despite different sequence indices. */
+at::Tensor o1_position_ids_ref(int64_t txt_len, int64_t vit_gh, int64_t vit_gw, int64_t h_p,
+                               int64_t w_p, int64_t ref_hp, int64_t ref_wp, at::Device device);
+
 /** flux.py:236: the 8 tapped prelayer states movedim(1,2).flatten(2) - token-major rows,
  *  the tap index concatenated along the last dim: (1, S, 8 * hidden). */
 at::Tensor flux3_context(const TEOutput &out);

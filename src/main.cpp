@@ -133,11 +133,17 @@ void cmd_gen(GenArgs a) {
           static_cast<std::streamsize>(r.png.size()));
   if (!f) throw std::runtime_error("short write on " + a.out);
   if (a.model == "hidream-o1") {
-    // No TE/VAE weights in this family: the conditioning is tokenizer-only and the
-    // decode is the pixel remap, so only the sampling phase carries wall time.
-    std::printf("seed %lld  sample %.0f ms (%.2f s/it)  -> %s\n",
-                static_cast<long long>(r.seed), r.sample_ms,
-                r.sample_ms / 1000.0 / std::max(1, a.steps), a.out.c_str());
+    // No TE/VAE weights in this family: t2i's conditioning is tokenizer-only and the
+    // decode is the pixel remap; i2i adds the ref chain + ViT tower as a cond phase.
+    if (r.te_ms > 0.0) {
+      std::printf("seed %lld  cond %.0f ms  sample %.0f ms (%.2f s/it)  -> %s\n",
+                  static_cast<long long>(r.seed), r.te_ms, r.sample_ms,
+                  r.sample_ms / 1000.0 / std::max(1, a.steps), a.out.c_str());
+    } else {
+      std::printf("seed %lld  sample %.0f ms (%.2f s/it)  -> %s\n",
+                  static_cast<long long>(r.seed), r.sample_ms,
+                  r.sample_ms / 1000.0 / std::max(1, a.steps), a.out.c_str());
+    }
     return;
   }
   std::printf("seed %lld  te %.0f ms  sample %.0f ms (%.2f s/it)  vae %.0f ms  -> %s\n",

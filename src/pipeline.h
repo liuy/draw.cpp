@@ -52,6 +52,23 @@ std::vector<uint8_t> encode_png(const at::Tensor &img01, int compress_level, boo
  *  because that bf16 detour is load-bearing for the PNG md5 gate. */
 at::Tensor o1_pixels(const at::Tensor &latent_raw);
 
+/** The HiDream-O1 edit-mode reference chain (conditioning.py prepare_ref_images over the
+ *  official edit subgraph): the raw decoded ref (1, H, W, 3) fp32 0-1 plus the
+ *  ImageScaleToTotalPixels target dims decide everything below. The 32-patch stream and
+ *  the ViT-side tensors land in the dtypes the model boundary sees (the conds' cast to
+ *  the inference dtype rounds both through bf16). One reference image, like the
+ *  subgraph's single LoadImage slot the anchor renders. */
+struct O1Ref {
+  int64_t target_w = 0, target_h = 0;  // floor32 of the scaled ref (EmptyHiDreamO1LatentImage)
+  at::Tensor patches;                  // (1, N, 3*32*32) bf16 CUDA, the ref pixel stream
+  at::Tensor pixel_values;             // (grid_h*grid_w, 1536) bf16 CUDA, the ViT input
+  at::Tensor grid;                     // (1, 3) long CUDA, row = (t, gh, gw) patch grid
+  int64_t vit_gh = 0, vit_gw = 0;      // merged grid = grid / 2
+  int64_t vit_tokens = 0;              // vit_gh * vit_gw image_pad rows per ref
+  int64_t ref_hp = 0, ref_wp = 0;      // the 32-patch grid of the patch stream
+};
+O1Ref o1_prepare_ref(const at::Tensor &ref_image, at::Device device);
+
 struct GenResult {
   std::vector<uint8_t> png;  // RGBA 8-bit PNG, the SaveImage encoding
   int64_t seed = 0;

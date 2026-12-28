@@ -9,8 +9,6 @@
 #include <filesystem>
 #include <stdexcept>
 
-#include <nlohmann/json.hpp>
-
 #include "ops.h"
 #include "te.h"
 
@@ -39,41 +37,8 @@ void dbg(const std::string &name, const at::Tensor &t) {
                    {{name, t.cpu().contiguous()}});
 }
 
-int convrot_group(const SafeFile &file, const std::string &layer) {
-  const std::optional<std::string> blob = file.comfy_quant(layer);
-  if (!blob) throw std::runtime_error(layer + ": expected an int8 convrot layer, found none");
-  const nlohmann::json conf = nlohmann::json::parse(*blob);
-  if (conf.value("format", "") != "int8_tensorwise") {
-    throw std::runtime_error(layer + ": unsupported quant format " + conf.value("format", "?"));
-  }
-  if (!conf.value("convrot", false)) {
-    throw std::runtime_error(layer + ": int8 weights without convrot are not supported");
-  }
-  return conf.value("convrot_groupsize", 256);
-}
-
 at::Tensor load_bf16(const SafeFile &file, const std::string &key, at::Device device) {
   return file.load(key).to(at::kBFloat16).contiguous().to(device);
-}
-
-QuantLinear load_quant(const SafeFile &file, const std::string &layer, at::Device device,
-                       QuantMode mode) {
-  const int group = convrot_group(file, layer);
-  at::Tensor w = file.load(layer + ".weight");
-  at::Tensor s = file.load(layer + ".weight_scale").to(at::kFloat);
-  QuantLinear out;
-  out.group = group;
-  out.mode = mode;
-  if (file.has(layer + ".bias")) {
-    out.bias = load_bf16(file, layer + ".bias", device);
-  }
-  if (mode == QuantMode::INT8_MM) {
-    out.w = w.contiguous().to(device);
-    out.w_scale = s.to(device);
-  } else {
-    out.w_deq = dequant_convrot_weight(w, s, group, at::kBFloat16).to(device);
-  }
-  return out;
 }
 
 // comfy.ldm.modules.diffusionmodules.util.timestep_embedding: the mmdit flavor, no
@@ -93,16 +58,24 @@ at::Tensor mmdit_timestep_embedding(const at::Tensor &t, int dim, double max_per
 }  // namespace
 
 HiDreamO1DiT::HiDreamO1DiT(const O1Config &config, at::Device device, const SafeFile &weights)
-    : config_(config), device_(device) {
+    : config_(config), device_(device),
+      visual_([] {
+        // QWEN3VL_VISION_DEFAULTS (model.py:75-87) with out_hidden 4096 and the
+        // deepstack mergers dropped (their weights are absent from the O1 file).
+        VisionConfig v;
+        v.deepstack_indexes = {};
+        return v;
+      }(),
+              device, weights, VisionLoad::NativeBf16, config.mode) {
   const std::string lm = "model.language_model.";
   embed_q_ = weights.load(lm + "embed_tokens.weight").to(device_);
   embed_scale_ = weights.load(lm + "embed_tokens.weight_scale").to(at::kFloat).to(device_);
   final_norm_ = load_bf16(weights, lm + "norm.weight", device_);
-  t_in1_ = load_quant(weights, "model.t_embedder1.mlp.0", device_, config_.mode);
-  t_in2_ = load_quant(weights, "model.t_embedder1.mlp.2", device_, config_.mode);
-  x_proj1_ = load_quant(weights, "model.x_embedder.proj1", device_, config_.mode);
-  x_proj2_ = load_quant(weights, "model.x_embedder.proj2", device_, config_.mode);
-  final_ = load_quant(weights, "model.final_layer2.linear", device_, config_.mode);
+  t_in1_ = load_quant_linear(weights, "model.t_embedder1.mlp.0", device_, config_.mode);
+  t_in2_ = load_quant_linear(weights, "model.t_embedder1.mlp.2", device_, config_.mode);
+  x_proj1_ = load_quant_linear(weights, "model.x_embedder.proj1", device_, config_.mode);
+  x_proj2_ = load_quant_linear(weights, "model.x_embedder.proj2", device_, config_.mode);
+  final_ = load_quant_linear(weights, "model.final_layer2.linear", device_, config_.mode);
 
   // llama.py's layer weight order: q, k, v, o, then the MLP trio.
   static constexpr const char *kLayerWeights[7] = {
@@ -112,19 +85,26 @@ HiDreamO1DiT::HiDreamO1DiT(const O1Config &config, at::Device device, const Safe
   for (int i = 0; i < config_.layers; i++) {
     const std::string p = lm + "layers." + std::to_string(i) + ".";
     Layer l;
-    l.q = load_quant(weights, p + kLayerWeights[0], device_, config_.mode);
-    l.k = load_quant(weights, p + kLayerWeights[1], device_, config_.mode);
-    l.v = load_quant(weights, p + kLayerWeights[2], device_, config_.mode);
-    l.o = load_quant(weights, p + kLayerWeights[3], device_, config_.mode);
-    l.gate = load_quant(weights, p + kLayerWeights[4], device_, config_.mode);
-    l.up = load_quant(weights, p + kLayerWeights[5], device_, config_.mode);
-    l.down = load_quant(weights, p + kLayerWeights[6], device_, config_.mode);
+    l.q = load_quant_linear(weights, p + kLayerWeights[0], device_, config_.mode);
+    l.k = load_quant_linear(weights, p + kLayerWeights[1], device_, config_.mode);
+    l.v = load_quant_linear(weights, p + kLayerWeights[2], device_, config_.mode);
+    l.o = load_quant_linear(weights, p + kLayerWeights[3], device_, config_.mode);
+    l.gate = load_quant_linear(weights, p + kLayerWeights[4], device_, config_.mode);
+    l.up = load_quant_linear(weights, p + kLayerWeights[5], device_, config_.mode);
+    l.down = load_quant_linear(weights, p + kLayerWeights[6], device_, config_.mode);
     l.ln1 = load_bf16(weights, p + "input_layernorm.weight", device_);
     l.ln2 = load_bf16(weights, p + "post_attention_layernorm.weight", device_);
     l.qn = load_bf16(weights, p + "self_attn.q_norm.weight", device_);
     l.kn = load_bf16(weights, p + "self_attn.k_norm.weight", device_);
     layers_.push_back(std::move(l));
   }
+}
+
+at::Tensor HiDreamO1DiT::vision_embeds(const at::Tensor &pixel_values,
+                                       const at::Tensor &grid) const {
+  // model.py:206: image_embeds = self.visual(ref_pv, ref_grid).to(inputs_embeds.dtype)
+  // - the tower output cast into the bf16 embed stream.
+  return visual_.forward(pixel_values, grid).merged.to(at::kBFloat16);
 }
 
 at::Tensor HiDreamO1DiT::two_pass_attention(const at::Tensor &q, const at::Tensor &k,
@@ -161,8 +141,9 @@ at::Tensor HiDreamO1DiT::two_pass_attention(const at::Tensor &q, const at::Tenso
 
 at::Tensor HiDreamO1DiT::forward(const at::Tensor &x, const at::Tensor &timestep,
                                  const std::vector<int32_t> &tokens,
-                                 const at::Tensor &position_ids, int64_t ar_len,
-                                 O1Cache *cache) const {
+                                 const at::Tensor &position_ids, int64_t ar_len, O1Cache *cache,
+                                 const at::Tensor &ref_patches,
+                                 const at::Tensor &image_embeds) const {
   const int64_t B = x.size(0), H = x.size(-2), W = x.size(-1);
   const int64_t h_p = H / config_.patch, w_p = W / config_.patch;
   const int64_t tgt = h_p * w_p;
@@ -176,10 +157,13 @@ at::Tensor HiDreamO1DiT::forward(const at::Tensor &x, const at::Tensor &timestep
   const bool hot = cache != nullptr && cache->valid;
   const int64_t offset = hot ? ar_len : 0;
 
-  // model.py:157-161: pixel patches -> (B, tgt, 3*32*32); T2I has no ref stream.
+  // model.py:157-161: pixel patches -> (B, tgt, 3*32*32); i2i appends the ref's
+  // 32-patch stream after the noised target (vinputs = cat([z, ref_patches])).
   at::Tensor z = x.view({B, config_.in_channels, h_p, config_.patch, w_p, config_.patch})
                      .permute({0, 2, 4, 1, 3, 5})
                      .reshape({B, tgt, config_.patch_ch()});
+  at::Tensor vinputs =
+      ref_patches.defined() ? at::cat({z, ref_patches.to(z.scalar_type())}, 1) : z;
 
   at::Tensor ids = at::tensor(tokens, at::TensorOptions().dtype(at::kLong)).to(device_);
   // The embedding keeps the checkpoint granularity like every int8 table: dequant in fp32,
@@ -187,6 +171,19 @@ at::Tensor HiDreamO1DiT::forward(const at::Tensor &x, const at::Tensor &timestep
   at::Tensor inputs_embeds =
       dequant_embedding(embed_q_, embed_scale_, ids, 256).to(at::kBFloat16).unsqueeze(0);
   dbg("dbg_embed", inputs_embeds);
+
+  if (image_embeds.defined()) {
+    // model.py:208-215: the ViT rows land on the <|image_pad|> positions of the text
+    // segment (identical across batch for the shared cond).
+    dbg("dbg_image_embeds", image_embeds);
+    at::Tensor image_idx = (ids == 151655).nonzero().flatten();
+    if (image_idx.numel() != image_embeds.size(0)) {
+      throw std::runtime_error("image token count " + std::to_string(image_idx.numel()) +
+                               " != ViT output rows " + std::to_string(image_embeds.size(0)));
+    }
+    inputs_embeds.select(0, 0).index_put_({image_idx}, image_embeds.to(inputs_embeds.scalar_type()));
+    dbg("dbg_embed_scatter", inputs_embeds);
+  }
 
   // model.py:190-194: t = 1 - sigma through the TimestepEmbedder, written over the
   // <|tms|> rows only (torch.where token-level injection).
@@ -204,7 +201,7 @@ at::Tensor HiDreamO1DiT::forward(const at::Tensor &x, const at::Tensor &timestep
   inputs_embeds = at::where(tms_mask, t_emb.unsqueeze(1).expand_as(inputs_embeds), inputs_embeds);
   dbg("dbg_embed_tms", inputs_embeds);
 
-  at::Tensor vinputs_embedded = x_proj2_.forward(x_proj1_.forward(z));
+  at::Tensor vinputs_embedded = x_proj2_.forward(x_proj1_.forward(vinputs));
   dbg("dbg_vemb", vinputs_embedded);
   inputs_embeds = at::cat({inputs_embeds, vinputs_embedded}, 1);
   dbg("dbg_seq", inputs_embeds);

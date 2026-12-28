@@ -136,6 +136,61 @@ at::Tensor o1_position_ids(int64_t txt_len, int64_t h_p, int64_t w_p, at::Device
   return ids;
 }
 
+std::vector<int32_t> o1_tokenize_ref(const Qwen2Tokenizer &tok, const std::string &prompt,
+                                     int64_t vit_tokens) {
+  std::vector<int32_t> ids = o1_tokenize(tok, prompt);
+  // build_ref_input_ids: ids[:3] + [vstart, image_pad*N, vend] + ids[3:].
+  std::vector<int32_t> out(ids.begin(), ids.begin() + 3);
+  out.push_back(kVisionStart);
+  out.insert(out.end(), vit_tokens, kImagePad);
+  out.push_back(kVisionEnd);
+  out.insert(out.end(), ids.begin() + 3, ids.end());
+  return out;
+}
+
+at::Tensor o1_position_ids_ref(int64_t txt_len, int64_t vit_gh, int64_t vit_gw, int64_t h_p,
+                               int64_t w_p, int64_t ref_hp, int64_t ref_wp, at::Device device) {
+  // get_rope_index_fix_point over the spliced sequence (skip_vision_start = [0, 1, 1]):
+  // entries follow tokens in order, one per <|image_pad|>-expanded row.
+  const int64_t n_vit = vit_gh * vit_gw;
+  const int64_t g = std::max(vit_gh, vit_gw);
+  // The remaining text: <|vision_end|> + the ids after the prefix = vend + suffix.
+  const int64_t m = txt_len - 4 - n_vit;
+  const int64_t tgt = h_p * w_p;
+  const int64_t rl = ref_hp * ref_wp;
+  const int64_t total = txt_len + tgt + rl;
+  const auto opts = at::TensorOptions().dtype(at::kLong).device(device);
+  at::Tensor ids = at::empty({3, total}, opts);
+
+  // Text [0, 4): the prefix plus <|vision_start|> (skip=0 keeps it out of the grid).
+  ids.slice(1, 0, 4) = at::arange(4, opts).unsqueeze(0).expand({3, 4});
+  // ViT grid [4, 4 + n_vit): +text_len(4) + st_idx(0), row-major.
+  at::Tensor vh = at::arange(vit_gh, opts).view({-1, 1}).expand({vit_gh, vit_gw}).reshape(-1);
+  at::Tensor vw = at::arange(vit_gw, opts).view({1, -1}).expand({vit_gh, vit_gw}).reshape(-1);
+  ids.slice(1, 4, 4 + n_vit).select(0, 0).fill_(4);
+  ids.slice(1, 4, 4 + n_vit).select(0, 1) = vh + 4;
+  ids.slice(1, 4, 4 + n_vit).select(0, 2) = vw + 4;
+  // Text [4 + n_vit, txt_len): vend + suffix, restarting at max(ViT grid) + 4.
+  ids.slice(1, 4 + n_vit, txt_len) =
+      (at::arange(m, opts) + (g + 4)).unsqueeze(0).expand({3, m});
+  // Target grid [txt_len, txt_len + tgt): the fix point lands the image at +4096
+  // regardless of st_idx (fp = 4096 - st_idx, image = stack + fp + st_idx).
+  at::Tensor th = at::arange(h_p, opts).view({-1, 1}).expand({h_p, w_p}).reshape(-1);
+  at::Tensor tw = at::arange(w_p, opts).view({1, -1}).expand({h_p, w_p}).reshape(-1);
+  ids.slice(1, txt_len, txt_len + tgt).select(0, 0).fill_(4096);
+  ids.slice(1, txt_len, txt_len + tgt).select(0, 1) = th + 4096;
+  ids.slice(1, txt_len, txt_len + tgt).select(0, 2) = tw + 4096;
+  // Ref patch stream [txt_len + tgt, total): st_idx = 4096 + max(target grid) (the
+  // previous segment's max + 1), empty text run in between.
+  const int64_t off = 4096 + std::max(h_p, w_p);
+  at::Tensor rh = at::arange(ref_hp, opts).view({-1, 1}).expand({ref_hp, ref_wp}).reshape(-1);
+  at::Tensor rw = at::arange(ref_wp, opts).view({1, -1}).expand({ref_hp, ref_wp}).reshape(-1);
+  ids.slice(1, txt_len + tgt, total).select(0, 0).fill_(off);
+  ids.slice(1, txt_len + tgt, total).select(0, 1) = rh + off;
+  ids.slice(1, txt_len + tgt, total).select(0, 2) = rw + off;
+  return ids;
+}
+
 at::Tensor flux3_context(const TEOutput &out) {
   return out.prelayers.movedim(1, 2).flatten(2);
 }

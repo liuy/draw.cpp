@@ -12,6 +12,7 @@
 
 #include "quant.h"
 #include "safetensors.h"
+#include "vision.h"
 
 namespace draw {
 
@@ -51,14 +52,24 @@ class HiDreamO1DiT {
  public:
   HiDreamO1DiT(const O1Config &config, at::Device device, const SafeFile &weights);
 
+  /** The ref-image ViT (model.py:192-207): pixel_values [N, 1536] bf16 + grid (1,3)
+   *  long -> merged embeds (N_merged, hidden) bf16, ready to scatter into the
+   *  <|image_pad|> rows. Constant across sampling steps; the caller computes it once. */
+  at::Tensor vision_embeds(const at::Tensor &pixel_values, const at::Tensor &grid) const;
+
   /** x [B,3,H,W] bf16 (pixel latent, RGB in [-1,1]), timestep [B] fp32 (sigma*1000),
-   *  tokens the chat-template ids (txt_len), position_ids (3, T) long, ar_len the
-   *  prefix-causal boundary (txt_len - 1). cache null or invalid: full-sequence cold
-   *  forward; a valid cache with cache_len == ar_len: the hot path (fresh Q rows only)
-   *  - the same split the reference makes between step 1 and steps 2..n. */
+   *  tokens the chat-template ids (txt_len, with the ref's image_pad rows spliced in
+   *  for i2i), position_ids (3, T) long, ar_len the prefix-causal boundary
+   *  (txt_len - 1). cache null or invalid: full-sequence cold forward; a valid cache
+   *  with cache_len == ar_len: the hot path (fresh Q rows only) - the same split the
+   *  reference makes between step 1 and steps 2..n. i2i additionally carries the
+   *  32-patch ref stream (concat'ed after the target patches, model.py:187) and the
+   *  ViT embeds (scattered over the image_pad rows of the text segment). */
   at::Tensor forward(const at::Tensor &x, const at::Tensor &timestep,
                      const std::vector<int32_t> &tokens, const at::Tensor &position_ids,
-                     int64_t ar_len, O1Cache *cache = nullptr) const;
+                     int64_t ar_len, O1Cache *cache = nullptr,
+                     const at::Tensor &ref_patches = {},
+                     const at::Tensor &image_embeds = {}) const;
 
  private:
   struct Layer {
@@ -83,6 +94,9 @@ class HiDreamO1DiT {
   QuantLinear final_;              // final_layer2.linear, int8 + bias
   at::Tensor final_norm_;
   std::vector<Layer> layers_;
+  // model.visual.*: the ref-image tower (QWEN3VL_VISION_DEFAULTS with the deepstack
+  // mergers dropped, model.py:75-87). NativeBf16: bf16 blocks + int8 convrot merger.
+  Qwen3VLVisionModel visual_;
 };
 
 }  // namespace draw
