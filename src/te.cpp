@@ -11,6 +11,7 @@
 #include <array>
 #include <utility>
 
+#include "lt.h"
 #include "ops.h"
 #include "quant.h"
 #include "text_encode.h"
@@ -378,23 +379,23 @@ void Qwen3VL8B::run_layer(TEPromptRun &run, const at::Tensor (&w)[7], int i) con
   const Norms &n = norms_[i];
 
   at::Tensor h = rms(run.x, n.ln1, cfg_.norm_eps);
-  at::Tensor q = at::linear(h, w[0]).view({1, run.total, cfg_.heads, cfg_.head_dim}).transpose(1, 2);
+  at::Tensor q = lt_linear(h, w[0]).view({1, run.total, cfg_.heads, cfg_.head_dim}).transpose(1, 2);
   at::Tensor k =
-      at::linear(h, w[1]).view({1, run.total, cfg_.kv_heads, cfg_.head_dim}).transpose(1, 2);
+      lt_linear(h, w[1]).view({1, run.total, cfg_.kv_heads, cfg_.head_dim}).transpose(1, 2);
   at::Tensor v =
-      at::linear(h, w[2]).view({1, run.total, cfg_.kv_heads, cfg_.head_dim}).transpose(1, 2);
+      lt_linear(h, w[2]).view({1, run.total, cfg_.kv_heads, cfg_.head_dim}).transpose(1, 2);
   q = rms(q, n.qn, cfg_.norm_eps);
   k = rms(k, n.kn, cfg_.norm_eps);
   q = te_apply_rope_split_half1(q, run.matrix);
   k = te_apply_rope_split_half1(k, run.matrix);
   at::Tensor o = at::scaled_dot_product_attention(q, k, v, run.attn_mask, 0.0, false, std::nullopt, true);
   o = o.transpose(1, 2).reshape({1, run.total, int64_t{cfg_.heads} * cfg_.head_dim});
-  run.x = run.x + at::linear(o, w[3]);
+  run.x = run.x + lt_linear(o, w[3]);
 
   h = rms(run.x, n.ln2, cfg_.norm_eps);
-  at::Tensor gate = at::linear(h, w[4]);
-  at::Tensor up = at::linear(h, w[5]);
-  run.x = run.x + at::linear(at::silu(gate) * up, w[6]);
+  at::Tensor gate = lt_linear(h, w[4]);
+  at::Tensor up = lt_linear(h, w[5]);
+  run.x = run.x + lt_linear(at::silu(gate) * up, w[6]);
 
   if (run.image && std::cmp_less(i, run.image->deepstack.size())) {
     run.x.index_add_(1, run.vision_rows, run.image->deepstack[i].to(device_).unsqueeze(0));

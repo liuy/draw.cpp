@@ -15,6 +15,7 @@
 #include <cublasLt.h>
 
 #include "kernels.h"
+#include "lt.h"
 
 #include <cfloat>
 
@@ -564,9 +565,9 @@ at::Tensor QuantLinear::forward(const at::Tensor &x) const {
 
   if (mode == QuantMode::DEQUANT) {
     // full_precision_mm (comfy.ops cast_bias_weight) dequantizes and runs one
-    // F.linear: handing the bias to both at::linear and finish() would add it twice.
+    // F.linear: handing the bias to both the linear and finish() would add it twice.
     at::Tensor w_d = w_deq.to(x.dtype());
-    return at::linear(x, w_d, bias.defined() ? bias.to(x.dtype()) : at::Tensor());
+    return lt_linear(x, w_d, bias.defined() ? bias.to(x.dtype()) : at::Tensor());
   }
   // The fused CUDA kernels read bf16 payloads; anything else stays on the ATen chain,
   // same guard as forward_swiglu.
