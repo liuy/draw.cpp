@@ -469,7 +469,8 @@ O1Ref o1_prepare_ref(const at::Tensor &ref_image, at::Device device) {
   // resample is rejected instead of silently pinning scale math as the whole semantic.
   if (sw != w0 || sh != h0) {
     throw std::runtime_error(
-        "lanczos/16 正语义未实现，请提供 4MP（2048²）参考图或使用恒等形态");
+        "ideogram/lanczos semantics unimplemented: provide a 4MP (2048^2) reference "
+        "image or the identity form");
   }
   O1Ref out;
   out.target_w = static_cast<int64_t>(std::floor(static_cast<double>(sw) / 32)) * 32;

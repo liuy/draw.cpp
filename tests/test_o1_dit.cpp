@@ -338,7 +338,8 @@ TEST_CASE("the o1 ref chain rejects a reference the 4MP identity form would resc
   // fake alignment - the guard must name the unsupported semantics instead.
   at::Tensor small = at::zeros({1, 512, 512, 3}, at::TensorOptions().dtype(at::kFloat));
   REQUIRE_THROWS_WITH(draw::o1_prepare_ref(small, at::Device(at::kCUDA)),
-                      "lanczos/16 正语义未实现，请提供 4MP（2048²）参考图或使用恒等形态");
+                      "ideogram/lanczos semantics unimplemented: provide a 4MP (2048^2) reference "
+                      "image or the identity form");
   // A reference already at 4MP rounds back to itself - any near-4MP shape is the
   // identity form and must pass the guard (2508x1672 is the toast's 4MP area fit).
   at::Tensor four_mp = at::zeros({1, 1672, 2508, 3}, at::TensorOptions().dtype(at::kFloat));

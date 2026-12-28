@@ -82,7 +82,8 @@ TEST_CASE("the flux2 encode chain matches ComfyUI's vae.encode bitwise") {
 }
 
 TEST_CASE("the tiled decode reproduces the klein i2i anchor's tile math bitwise") {
-  // The retired dev i2i anchor (77deb480) froze the OOM fallback's bytes: its pixels in
+  // The dev i2i anchor (77deb480) is the tiled decode - anchoring froze the OOM
+  // fallback's bytes (its pixels in
   // the i2i fixture are decode_tiled_ of the i2i latent, so they gate the tile fusion
   // (three pass shapes, feather ramp, fp32 average /3) without a new dump. The untiled
   // leg of the same latent must differ - the two modes are distinct semantics.

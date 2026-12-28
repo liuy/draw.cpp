@@ -46,6 +46,10 @@ ap.add_argument("--i2i", action="store_true",
                 help="with --base: the i2i chain, ref = the klein t2i anchor PNG, target 1024^2")
 ap.add_argument("--keep", default="", help="comma-separated forward indices to store (default all)")
 args = ap.parse_args()
+if args.i2i and not args.base:
+    # the dev i2i fixtures come from dump_flux3_i2i.py (different sampler and ref chain);
+    # silently regenerating the t2i set here would look like a refresh but corrupt them
+    raise SystemExit("--i2i requires --base; dev i2i fixtures come from dump_flux3_i2i.py")
 
 if args.base and args.i2i:
     STEPS = 50

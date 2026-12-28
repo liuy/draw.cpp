@@ -331,3 +331,16 @@ TEST_CASE("50 batched euler i2i steps at cfg 4 reproduce the base i2i anchor lat
   MESSAGE("base i2i latent rel err = " << e);
   CHECK(latent.cpu().equal(fx.load("latent_raw")));
 }
+
+TEST_CASE("sample_batched rejects the cfg~1 misuse its router forbids") {
+  // comfy's cfg1 optimization (samplers.py:621) routes cfg~1 to the batch-1 path;
+  // sample_batched is the batch-2 leg and must refuse that band (guard added after
+  // the reviewer flagged the router/guard tolerance mismatch).
+  const draw::PairDenoiseFn flat = [](const at::Tensor &x, double) {
+    return std::make_pair(at::zeros_like(x), at::zeros_like(x));
+  };
+  REQUIRE_THROWS_AS(draw::sample_batched(flat, at::zeros({1, 1, 2, 2}),
+                                          {1.0, 0.5, 0.0}, 1.0),
+                    c10::Error);
+  draw::sample_batched(flat, at::zeros({1, 1, 2, 2}), {1.0, 0.5, 0.0}, 1.000005);
+}
