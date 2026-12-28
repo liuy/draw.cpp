@@ -552,15 +552,18 @@ at::Tensor QuantLinear::forward(const at::Tensor &x) const {
   const int64_t n = w.size(0);
   const int64_t k = w.size(1);
   // The bias enters after the bf16 rescale in the reference's own dtype (int8_linear's
-  // tail add), so every branch below funnels through this one call site.
+  // tail add), so the int8 branches below funnel through this one call site. DEQUANT's
+  // reference is a plain linear instead: its bias rides inside the addmm.
   const auto finish = [this, n](at::Tensor out) {
     if (bias.defined()) out = out + bias.reshape({1, -1});
     return out;
   };
 
   if (mode == QuantMode::DEQUANT) {
+    // full_precision_mm (comfy.ops cast_bias_weight) dequantizes and runs one
+    // F.linear: handing the bias to both at::linear and finish() would add it twice.
     at::Tensor w_d = w_deq.to(x.dtype());
-    return finish(at::linear(x, w_d, bias.defined() ? bias : at::Tensor()));
+    return at::linear(x, w_d, bias.defined() ? bias.to(x.dtype()) : at::Tensor());
   }
   // The fused CUDA kernels read bf16 payloads; anything else stays on the ATen chain,
   // same guard as forward_swiglu.

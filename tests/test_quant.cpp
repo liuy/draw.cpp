@@ -410,6 +410,17 @@ TEST_CASE("DEQUANT mode reproduces the full-precision linear the TE uses") {
   CHECK(at::equal(got, want));
   // Dequantizing is a different numeric path from the int8 GEMM, so it must not coincide.
   CHECK_FALSE(at::equal(got, f.load("y_cpu_bf16")));
+
+  // full_precision_mm's reference is one plain linear (comfy.ops cast_bias_weight
+  // dequantizes, F.linear folds the bias into the addmm): the bias must be added once,
+  // not once by at::linear and once more by the int8 tail add.
+  at::Tensor bias = (at::randn({256}) * 0.5).to(at::kBFloat16);
+  draw::QuantLinear biased{f.load("w_int8"), f.load("w_scale_f32"), w_deq, bias, 256,
+                           draw::QuantMode::DEQUANT};
+  at::Tensor got_b = biased.forward(f.load("x_bf16"));
+  at::Tensor want_b = at::linear(f.load("x_bf16"), w_deq, bias);
+  CHECK(sizes(got_b) == sizes(want_b));
+  CHECK(at::equal(got_b, want_b));
 }
 TEST_CASE("pack_qkv's forward is bitwise the three separate q/k/v GEMMs") {
   const int64_t m = 4148, k = 4096, n = 4096;
