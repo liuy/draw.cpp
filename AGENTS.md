@@ -258,6 +258,39 @@ dtype 提升、查表计算设备、标量语义、张量布局。位级锚定�
   不传则无 metadata——像素仍逐位，文件 md5 自然不同。复现锚 md5 时该文件必须是锚里
   那段 `json.dumps(API graph)` 的字节（1616 B），不是原始 API json 文件本身。
 
+### FLUX.3 Klein base 变体（CFG 双分支，2026-12-28）
+
+- **flow_map 判别按 checkpoint 键**（model_detection.py:273）：`ref_time_in.in_layer.weight`
+  在 = 蒸馏 dev（每步 vec += ref_time_in(te(next_sigma))）；**不在 = base**（50 步 cfg 4.0，
+  官方 base workflow）——ctor 按此装填，base 不读 ref_time_in（键根本不存在）。
+- **base 的早期文本流走 extra_conds 预处理，不进每步 forward**：`Flux3.extra_conds`
+  （model_base.py:1153-1164）在 `torch.is_inference_mode_enabled() && !flow_map` 时对
+  **每个条件各跑一次** preprocess_conds（batch 1，vec = time0，无每步 target），产物
+  txt_states 塞进 cond dict 并删掉 c_crossattn；`_forward` 收到 txt_states 就跳过文本流。
+  服务器把整个 prompt 执行包在 torch.inference_mode 里（execution.py:822）——**脱离
+  inference_mode 的脚本/探针不走这条分支**（本轮 0.674 位差的根源之一）。C++ 侧
+  `Flux3DiT::preprocess_txt` 在 DIT 相跑两次（pos/neg 各一次，与条件同生命周期）。
+- **image/joint 块跑 batch-2 单次前向，且 batch-2 ≠ 2×batch-1 位级**：calc_cond_batch
+  在内存检查允许时把 cond+uncond 拼成一个前向（本机 16GB 允许；Flux3 未覆写
+  memory_required）。三探针实证：批内/拆分支对锚 max_abs 0.674 / 0.620——内核归约序
+  随形状变。C++ `sample_batched`（sampler.cpp）复刻该形态：`cat({x,x})`、
+  `t={σ,σ}`、euler/CFG 组合在拆块后的 denoised 预测上（apply_model 的
+  calculate_denoised 是拆块前整批算的，model_base.py:271,335）。
+- **批内行序 = uncond 在前**：hooked_to_run 按 [cond, uncond] 收集，但 concat 候选
+  `to_batch_temp.reverse()` 后再 pop（samplers.py:270-304）——行 0 是负词。C++ 闭包
+  `cat({ts_neg, ts_pos})`、返回 (cond=row1, uncond=row0)。判定时首探针文件是
+  **负词**（conds 字典序 negative 在前）的 preprocess 产物，别被它骗成正词。
+- cfg≈1.0 的 base 请求走 sample() 单分支 batch-1（sampling_function 的 cfg1 优化
+  samplers.py:621）——不是 batch-2 路径。CLI 族缺省：parse_gen 尾部 flux3-klein-base
+  → steps=50/cfg=4.0（显式 flag 恒胜）。**base i2i 未移植**（ref 走 preprocess 的
+  ref_states 分支，无锚）→ generate_flux3 显式拒绝。
+- base 位级锚：klein_base_ref_s7.png `ceab4e320e7b514f08b98e4cf84ff773` /
+  latent `9f8d57bb425506964ad275e60fe4eb0e`（comfy 服务器两连渲逐位定）；fixtures 在
+  tests/fixtures/flux3_base/（`dump_flux3.py --base`，脚本内含 inference_mode 语义，
+  in-process 即验锚逐位）。性能：1.39 s/it（batch-2）/ 墙钟 71.8 s vs comfy 3.90 s/it
+  / 204.8 s；dev 0.68 s/it / 14.1 s（蒸馏税 ≈ 5 倍墙钟）。见 docs/bench.md base 节。
+
+
 ### HiDream-O1-Image DiT（o1_dit.cpp，Round A 2026-12-28）
 
 - **LM-as-DiT**：checkpoint 只有 `model.*`（Qwen3-VL-8B 本体 36 层 hidden4096 GQA 32/8 +

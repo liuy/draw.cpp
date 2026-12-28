@@ -120,6 +120,26 @@ B-寄存器设计的 1 CTA/SM（117 寄存器）下的每行延迟链，2 行交
 - 环境注记：klein 的 VAE/TE/DiT 全部 fp16-eager 组合由 registry 策略决定（quant_ops.py:23
   禁 cuda 后端），位级锚绑定 venv214 + 此卡 + zlib 1.2.11，与 qwen21 同一份声明。
 
+## FLUX.3 Klein base 变体基线（CFG 双分支轮，2026-12-28）
+
+- **位级锚**：base t2i PNG md5 `ceab4e320e7b514f08b98e4cf84ff773`（comfy 服务器实渲，
+  官方 base workflow 语义：seed 7 / 50 步 / **cfg 4.0 真 CFG** / 1024²，同 TE qwen3vl_4b
+  同 VAE flux2-vae，负词 = 空串）；latent md5 `9f8d57bb425506964ad275e60fe4eb0e`。两连渲
+  逐位确定；`dump_flux3.py --base`（含 torch.inference_mode 语义）in-process 即验逐位。
+- **基础架构事实（本轮实证）**：base checkpoint **没有 `ref_time_in.*`**（flow_map=false，
+  model_detection.py:273 按键判别）→ comfy 走 model_base.py:1153-1164 的 extra_conds 分支：
+  早期文本流**每条件一次**预处理（batch 1，vec 无每步 target；执行包在 torch.inference_mode
+  里，execution.py:822）后以 txt_states 随条件走 cond_cat；image/joint 块以 **batch-2 单次
+  前向**跑（calc_cond_batch 内存检查允许），且 **batch-2 ≠ 2×batch-1 位级**（三个探针实证：
+  批内/拆分支与锚的 max_abs 分别 0.674 / 0.620，行序 = **uncond 在前**，samplers.py:270 的
+  reverse）。蒸馏 dev（flow_map=true）不走该分支——四锚回归不受影响。
+- **整机基线（RTX 4060 Ti）**：`draw gen --model flux3-klein-base --seed 7`（族缺省
+  50 步 / cfg 4.0）→ te 1.1 s / sample 69.3 s = **1.39 s/it**（batch-2 前向）/ vae 1.3 s，
+  墙钟 71.8 s。comfy 对照（同机服务器实渲）：**3.90 s/it**（Prompt executed 204.8 s）——
+  约 2.8 倍。dev（蒸馏）对照：0.68 s/it 单前向 / 墙钟 14.1 s——蒸馏税 = 同图 5 倍墙钟。
+- 闸门：test_flux3_dit 三件（preprocess_txt 逐位 / 步 0,1,49 batch-2 前向逐位 / 50 步
+  batched euler 终态 latent 逐位）+ test_flux3_pipeline e2e PNG 全文件。
+
 ## HiDream-O1 Goal ③ 收官基线（Round B，2026-12-28）
 
 - **位级锚**：t2i PNG md5 `83b38ec70b601c4b2640b5e4b2f43b0e`（comfy 服务器实渲 2048²，
