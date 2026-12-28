@@ -17,14 +17,17 @@ clean:
 # real exit code.
 # check is THE daily gate: unit lane, then the e2e anchors, then memcheck overlapped
 # with lint (memcheck holds the GPU plus a few cores, lint is CPU-only - the overlap
-# buys the whole lint lane for free).
+# buys the whole lint lane for free). Each lane consults the per-suite verdict cache
+# (tools/verdict.py): suites whose key (binary content + fixtures + env) still matches
+# a green verdict are skipped; DRAW_FORCE=1 runs everything.
 check: build
-	DRAW_FIXTURE_DIR=tests/fixtures ctest --test-dir $(BUILD) --parallel $(JOBS) \
-		--resource-spec-file $(CURDIR)/tools/ctest_resources.json --output-on-failure \
+	DRAW_FIXTURE_DIR=tests/fixtures python3 tools/verdict.py run --lane unit \
+		--build $(BUILD) --jobs $(JOBS) \
+		--resource-spec $(CURDIR)/tools/ctest_resources.json \
 		> /tmp/draw_check.log 2>&1 || { cat /tmp/draw_check.log; exit 1; }
 	@tail -12 /tmp/draw_check.log
-	DRAW_E2E=1 DRAW_FIXTURE_DIR=tests/fixtures ctest --test-dir $(BUILD) -L e2e \
-		--output-on-failure > /tmp/draw_e2e.log 2>&1 || { cat /tmp/draw_e2e.log; exit 1; }
+	DRAW_E2E=1 DRAW_FIXTURE_DIR=tests/fixtures python3 tools/verdict.py run --lane e2e \
+		--build $(BUILD) > /tmp/draw_e2e.log 2>&1 || { cat /tmp/draw_e2e.log; exit 1; }
 	@tail -30 /tmp/draw_e2e.log
 	@make lint > /tmp/draw_lint_gate.log 2>&1 & \
 	LINT_PID=$$!; \
@@ -34,10 +37,11 @@ check: build
 # e2e gate: the 2-step anchors through the full Pipeline, byte-equal to comfy's own
 # renders at the same (seed, steps, resolution). The official full-param anchors have
 # NO dedicated gate (2-step anchors prove the same code; a full-param pass would need
-# its own re-dumped fixture tree via the dump tools' default anchors).
+# its own re-dumped fixture tree via the dump tools' default anchors). Same verdict
+# cache as the unit lane, namespaced per lane (DRAW_E2E=1 vs the cheap-skip plain run).
 check-e2e: build
-	DRAW_E2E=1 DRAW_FIXTURE_DIR=tests/fixtures ctest --test-dir $(BUILD) -L e2e \
-		--output-on-failure > /tmp/draw_e2e.log 2>&1 || { cat /tmp/draw_e2e.log; exit 1; }
+	DRAW_E2E=1 DRAW_FIXTURE_DIR=tests/fixtures python3 tools/verdict.py run --lane e2e \
+		--build $(BUILD) > /tmp/draw_e2e.log 2>&1 || { cat /tmp/draw_e2e.log; exit 1; }
 	@tail -30 /tmp/draw_e2e.log
 # Memory-safety gate over the fused/quant CUDA kernels only: the CPU-only cases buy
 # nothing under the sanitizer. PYTORCH_NO_CUDA_MEMORY_CACHING=1 is load-bearing - the
@@ -45,17 +49,17 @@ check-e2e: build
 # landing in the block's slack is invisible to the sanitizer AND to the bit-level
 # tests. compute-sanitizer only sees the OOB when each tensor gets its own cudaMalloc.
 # The --test-case filter keeps exactly the kernel-touching cases (doctest wildcards).
+# Verdicts live in the mem lane (test_quant's key under the sanitizer env fingerprint).
 check-mem: build
 	DRAW_FIXTURE_DIR=tests/fixtures PYTORCH_NO_CUDA_MEMORY_CACHING=1 \
-		compute-sanitizer --tool memcheck $(BUILD)/test_quant "--test-case=hadamard*,QuantLinear*,int8_gemm_lt*,the CUDA fused path*,the K=4096 fused*,a non-bf16 CUDA*,forward_swiglu*,int8_mm pads*,pack_qkv*,scaled_mm_bf16*" \
+	python3 tools/verdict.py mem --build $(BUILD) -- \
+		compute-sanitizer --tool memcheck $(BUILD)/test_quant "--test-case=hadamard*,QuantLinear*,int8_gemm_lt*,the CUDA fused path*,the K=4096 fused*,a non-bf16 CUDA*,forward_swiglu*,int8_mm pads*,pack_qkv*,scaled_mm_bf16" \
 		> /tmp/draw_memcheck.log 2>&1 || { cat /tmp/draw_memcheck.log; exit 1; }
 	@grep -E "ERROR SUMMARY|test cases" /tmp/draw_memcheck.log
 lint:
 	@command -v clang-tidy >/dev/null || { echo "clang-tidy not found - install with: pip install clang-tools && clang-tools install clang-tidy"; exit 1; }
 	@test -f build/compile_commands.json || { echo "build/compile_commands.json missing - reconfigure with -DCMAKE_EXPORT_COMPILE_COMMANDS=ON"; exit 1; }
-	@ls src/*.cpp | xargs -P $(JOBS) -n 1 clang-tidy -p build -quiet 2>/dev/null > /tmp/draw_lint.log || true
-	@sort -u /tmp/draw_lint.log > /tmp/draw_lint_uniq.log
-	@echo "clang-tidy warnings: $$(grep -c 'warning:' /tmp/draw_lint_uniq.log || true) (details: /tmp/draw_lint_uniq.log)"
+	@python3 tools/verdict.py lint --build $(BUILD) --jobs $(JOBS)
 # Regenerate every fixture (cold start), all of it into tests/fixtures: the shared
 # qwen dumps from the real ComfyUI weights, then the 2-step anchors - render_anchors.sh
 # drives the ComfyUI-ref server, and dump_anchor_fixtures.sh re-runs each dump tool at

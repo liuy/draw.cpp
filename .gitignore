@@ -18,3 +18,6 @@ tests/fixtures/hidream_o1/
 tests/fixtures/hidream_o1_i2i/
 __pycache__/
 /models
+
+# Per-suite verdict cache (Bazel-style test skipping; keys in .verdicts/<lane>/).
+.verdicts/

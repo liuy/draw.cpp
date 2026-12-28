@@ -15,7 +15,9 @@ cmake --build build -j$(nproc)
   单测 fixture 同树；ctest 并行 + GPU 资源组 `tools/ctest_resources.json`，GPU 套件标
   `RESOURCE_GROUPS gpu:1` 自动串行、CPU 套件并行）→ e2e 锚 → memcheck ∥ lint 重叠
   （memcheck 占 GPU，lint 纯 CPU，重叠免费吃掉整条 lint 线）。各线输出重定向 /tmp。
-  `make check-e2e` / `check-mem` / `lint` 是可单独强制重跑的线。
+  每线先查每套件结论缓存（见「分层库与结论缓存」）：key 未变的套件直接跳过，全命中时秒回。
+  `make check-e2e` / `check-mem` / `lint` 是可单独强制重跑的线（缓存命中的强跑姿势是
+  `DRAW_FORCE=1`）。
 - `make check-e2e` — e2e 闸门（`DRAW_E2E=1` + `ctest -L e2e`）：7 个 2 步锚（每族 t2i/i2i）
   与 comfy 同输入逐字节，生产分辨率不减（klein dev 1024² t2i / 4MP i2i、klein base 1024²×2、
   O1 t2i 1024² + i2i 2048²（ISTTP 4MP 恒等约束）、qwen 1024²×2）。
@@ -38,6 +40,55 @@ cmake --build build -j$(nproc)
   anchors_o1/ 的 `*_2step.*`；API 图 commit 在 tools/align/anchor_api/）→
   `tools/align/dump_anchor_fixtures.sh`（逐个 dump，进程内先验终态 latent 与锚位级一致才落盘；
   dump 工具缺省直写 tests/fixtures）。
+### 分层库与结论缓存（改哪跑哪）
+
+CMake 把源码拆成 7 个静态库，依赖只向下、无环；源文件在 CMakeLists.txt 里显式列名
+（无 glob），新文件必须人为落层：
+
+```
+L0 draw_base    image / tokenizer(+unicode+utf8) / safetensors / version
+L1 draw_ops     ops / quant / kitchen_attn / kitchen_gn / kernels.cu / cutlass_gemm.cu
+                （kitchen_sage 归它链：archive + CUDA arch 规则原样）
+L2 draw_models  te / vision / text_encode（qwen 与 flux3 共用 TE、o1 ref 路共用 vision）
+L3 draw_qwen    dit / vae / latent
+   draw_flux3   flux3_dit / flux2_vae
+   draw_o1      o1_dit
+L4 draw_pipe    sampler / pipeline（共享骨架）/ pipeline_qwen / pipeline_flux3 /
+                pipeline_o1 / cli / serve
+```
+
+- pipeline.cpp 只留共享骨架（Pipeline 类、generate 分派、encode_png 等家族无关
+  helpers）；家族实现各归 pipeline_*.cpp。qwen 的生成主体是 Pipeline::generate 本体
+  （分派的直落路径），留在骨架里——拆出 generate_qwen 成员会增符号；qwen 专属自由
+  函数 ref_target_size 在 pipeline_qwen.cpp。
+- 每测试只链自己的闭包（CMakeLists 的 TEST_LINKS_<suite>）：静态库按引用抽取对象，
+  测试二进制内容 = 链接器算好的源码闭包。改某层源码后，未抽取该层对象的测试重链
+  字节不变、结论照常命中。
+- pipeline.h 是全家族伞头，且 Pipeline::enter 构造三族组件：凡引用 Pipeline（或
+  encode_png / parse_vae_decode 这类骨架符号）的测试，二进制内嵌全部家族对象——
+  家族文件的语义改动会让这些套件失配重跑。这是零符号拆分的既定代价；收窄它需要
+  enter 按族拆分（符号增删，需另行裁决）。
+- draw 主二进制与 test_serve 链 draw_pipe 全链；bench_ops 只链 draw_ops。
+
+每套件结论缓存（tools/verdict.py，Bazel 式）：
+
+- key = md5(测试二进制内容)（test_serve 额外并入 build/draw——它 exec 的是真二进制）
+  + fixtures 树 stat 清单（路径/size/mtime_ns，不读内容——内容哈希 5.7GB 会被 key
+  计算支配；套件写回树里的输出文件（large/draw_baseline*.png）不在清单里——输出
+  非输入，新写回文件要在 verdict.py 的 FIXTURE_OUTPUTS 登记）+ 环境指纹
+  （libtorch .so 的 size+mtime、系统与 kitchen 两个 nvcc 版本、
+  GPU 名+驱动、CMakeCache 关键行；mem 线并入 sanitizer 版本）。
+- 绿灯才存 `.verdicts/<lane>/<suite>`（gitignore）；key 失配或该套件上轮红灯即重跑，
+  跑绿重存。lane 即命名空间：unit（全套，e2e 标签套件以廉价跳过形态计入）/
+  e2e（DRAW_E2E=1）/ mem（test_quant + sanitizer）/ lint。
+- check / check-e2e / check-mem / lint 内部跳过失配套件（ctest -R 只跑 run 集），
+  无新增 make 目标。强制全跑 `DRAW_FORCE=1`；单套件手动跑：
+  `tools/verdict.py run --lane unit --only test_quant`。
+- lint 线无二进制：key = src/*.cpp+*.h 与 tests/*.h 内容 + build/compile_commands.json
+  内容 + .clang-tidy + clang-tidy 版本。
+- 权重文件不在任何 key 里：换权重树后用 DRAW_FORCE=1 或 touch fixtures 重建结论。
+
+
 ### 2 步锚
 
 锚的输入（步数）是可选参数：2 步锚 = 同 seed/分辨率/图、只改步数，从 comfy 重渲的位级锚，
@@ -259,7 +310,7 @@ dtype 提升、查表计算设备、标量语义、张量布局。位级锚定�
   带 tEXt "prompt" chunk（内容 = API graph 的 json.dumps）。encode_png 的扩展参数
   （level/truncate/text）两族各用各的；md5 闸门依赖全部四处。
 
-### FLUX.3 Klein 管线（pipeline.cpp generate_flux3）
+### FLUX.3 Klein 管线（pipeline_flux3.cpp generate_flux3）
 
 - `--model flux3-klein` 显式选择（不用 header 自动识别：选型是意图而非探测，显式 flag 让
   gen 命令可预期，也省一次大文件的 header 探测）。模型目录沿用 --models-dir：
@@ -402,7 +453,7 @@ dtype 提升、查表计算设备、标量语义、张量布局。位级锚定�
   冷步 forward + 36 层 KV 快照 + 热步 forward 逐位、28 步 LCM 终态 latent 逐位
   （= anchors_o1 位级锚）。
 
-### HiDream-O1 管线（pipeline.cpp generate_o1）
+### HiDream-O1 管线（pipeline_o1.cpp generate_o1）
 
 - `--model hidream-o1` 显式选择；模型目录只有
   diffusion_models/hidream_o1_image_dev_int8_convrot.safetensors（LM-as-DiT 无 TE/VAE
