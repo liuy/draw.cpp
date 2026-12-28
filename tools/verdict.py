@@ -71,10 +71,14 @@ def md5_blob(text):
 def fixtures_manifest(fixture_dir):
     """Stat-only manifest of the fixture tree: content-hashing 5.7 GB per suite would
     dominate the key computation, while (path, size, mtime) catches every dump the
-    make fixtures target can produce."""
+    make fixtures target can produce. Memoized per directory - 24 suites walk the
+    same tree, once."""
     root = Path(fixture_dir)
     if not root.is_dir():
         return "absent"
+    cached = _MANIFEST_CACHE.get(fixture_dir)
+    if cached is not None:
+        return cached
     entries = []
     for p in sorted(root.rglob("*")):
         if p.is_file():
@@ -83,7 +87,12 @@ def fixtures_manifest(fixture_dir):
                 continue
             st = p.stat()
             entries.append(f"{rel}:{st.st_size}:{st.st_mtime_ns}")
-    return md5_blob("\n".join(entries))
+    manifest = md5_blob("\n".join(entries))
+    _MANIFEST_CACHE[fixture_dir] = manifest
+    return manifest
+
+
+_MANIFEST_CACHE = {}
 
 
 def run_cmd(cmd, timeout=15):
@@ -244,8 +253,11 @@ def cmd_mem(args):
     if not args.cmd:
         sys.exit("mem lane needs the sanitizer command after --")
     fixture_dir = os.environ.get("DRAW_FIXTURE_DIR", "tests/fixtures")
+    # the command line IS gate state: the --test-case whitelist decides which cases
+    # run, so it belongs in the key alongside the sanitizer version.
     env_fp = env_fingerprint(args.build,
-                             extra="sanitizer:" + run_cmd(["compute-sanitizer", "--version"]))
+                             extra="sanitizer:" + run_cmd(["compute-sanitizer", "--version"]) +
+                                   "\ncmd:" + " ".join(args.cmd))
     binaries = [str(Path(args.build) / "test_quant")]
     key = suite_key("mem", "test_quant", binaries, fixture_dir, env_fp)
     if not forced() and load_verdict("mem", "test_quant") == key:
@@ -279,10 +291,16 @@ def cmd_mem(args):
 
 def cmd_lint(args):
     # Key over the analysis INPUTS: the sources clang-tidy reads (src/*.cpp TUs and
-    # their headers, plus tests/*.h per the lane contract), the compile_commands.json
-    # flags it type-checks under, the check config, and the tool itself.
+    # their headers, plus tests/*.h per the lane contract), the .inc tables those
+    # headers include, the vendored single-header libraries, the
+    # compile_commands.json flags it type-checks under, the check config, and the
+    # tool itself.
     src_units = sorted(glob.glob(str(REPO / "src/*.cpp")) + glob.glob(str(REPO / "src/*.h")) +
-                       glob.glob(str(REPO / "tests/test_*.h")))
+                       glob.glob(str(REPO / "src/*.inc")) + glob.glob(str(REPO / "tests/test_*.h")) +
+                       glob.glob(str(REPO / "third_party/cpp-httplib/httplib.h")) +
+                       glob.glob(str(REPO / "third_party/doctest/doctest.h")) +
+                       glob.glob(str(REPO / "third_party/nlohmann/json.hpp")) +
+                       glob.glob(str(REPO / "third_party/stb/*.h")))
     compile_db = Path(args.build) / "compile_commands.json"
     parts = [f"{Path(u).relative_to(REPO)}:{md5_file(u)}" for u in src_units]
     parts.append(f".clang-tidy:{md5_file(REPO / '.clang-tidy')}")
