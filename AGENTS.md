@@ -652,7 +652,8 @@ GEMM 序列不变故位级安全），峰值 <3GB；DiT 相 int8 6.9GB 常驻；
   EPILOGUE）、preference（MAX_WORKSPACE=1048576、MIN_ALIGNMENT=指针实际对齐）、
   请求 1 个结果直接用（ATen 无 autotune）。Lt handle = cublas handle 的 cast。
 - flag 约定：`DRAW_<家族>_<OP>=0` 强制回 ATen 路径（生产逃生口；env 逐次读）。
-  当前在役：`DRAW_LT_LINEAR`（fp32/bf16 linear 族，默认直连）。
+  当前在役：`DRAW_LT_LINEAR`（round-1 linear 形态）与 `DRAW_LT_GEMM`（转置视图
+  linear + lt_matmul 的 mm/bmm 形态），均默认直连。
 
 ## 环境与耦合
 

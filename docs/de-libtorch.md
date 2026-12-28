@@ -19,7 +19,7 @@ ATen 表面实测（`grep at::` 自由函数，v2.14.0）：**56 个算子**（�
 
 | 族 | 算子（调用数） | 档 | 实现路径 | 位保真策略 | 预估轮数 |
 |---|---|---|---|---|---|
-| **GEMM/linear** | linear(33) matmul(4) mm/bmm(隐含) | **A** | cuBLASLt/cuBLAS 直连 | 复刻 ATen 调用参数（§三） | 1（fp32 TE 子族，本轮）+1（全量） |
+| **GEMM/linear** | linear(33) matmul(4) mm/bmm(隐含) | **A** | cuBLASLt/cuBLAS 直连 | 复刻 ATen 调用参数（§三、§七） | 2（fp32 TE 切片 + 全量）**已完成** |
 | SDPA | scaled_dot_product_attention(12) | A/B/C 拆 | cudnn 后端=直连；flash/mem_eff=vendor；math=自写 | 见 §五调查 | 3-4 |
 | conv 族 | conv2d(7) conv3d(1) | **A** | cuDNN v9 graph API 直连 | 复刻 ATen 图构造 + engine heuristic | 2 |
 | norm 族 | rms_norm(10) layer_norm(5) group_norm(2) var_mean(1) batch_norm(1) | **C** | 自写核（rms/LN 契约已逐位钉死，见 AGENTS.md）；batch_norm 待查（cudnn or native） | 归约序复刻（vectorized_layer_norm_kernel 契约） | 2 |
@@ -119,11 +119,13 @@ cuda/CublasHandlePool.cpp）+ venv214 默认值实证（TF32 off、无 workspace
 
 ## 四、迁移路线图（价值/风险排序）
 
-1. **GEMM 族 fp32/bf16 linear 子族**（本轮切片）：TE 全 fp32 linear（te.cpp run_layer 7 处）、
-   vision 塔线性（fp32/bf16 带 bias）、DEQUANT 分支。验收 = 位级 A/B 单测 + e2e 锚。
-2. GEMM 族全量：DiT modulation/末层 linear（qwen/flux3/o1）、VAE 线性、convrot 反量化的
-   matmul（3D 折叠 + bmm 路径）、`rotate_act` bmm。flag 铺开 + 形状探针
-   （tools/bench/probe_scaled.cpp 设施复用）。
+1. **GEMM 族 fp32/bf16 linear 子族**（第一轮切片，已完成）：TE 全 fp32 linear（te.cpp
+   run_layer 7 处）、vision 塔线性（fp32/bf16 带 bias）、DEQUANT 分支。验收 = 位级
+   A/B 单测 + e2e 锚（见 §六）。
+2. **GEMM 族全量（已完成，见 §七）**：DiT modulation/末层 linear（qwen/flux3）、
+   convrot 反量化的 matmul（3D 折叠 + bmm 路径）、`rotate_act`、TE/O1 的 rope 频率
+   外积。flag `DRAW_LT_GEMM`。
+   普查勘误：VAE 无 GEMM 调用点（conv + SDPA only），路线图原列的"VAE 线性"不存在。
 3. elementwise C 族（raw-ptr 核，无底座依赖，与既有 kernels.cu 并轨）。
 4. **底座轮**：tensor/allocator/streams 落地 + creation 族 + from_aten/to_aten shim；
    内存/布局族（cat/pad/embedding/nonzero）随之。
@@ -183,3 +185,58 @@ bias，Lt EPILOGUE 路径）、quant.cpp DEQUANT 分支。范围外（fp16、非
 
 后续族迁移沿用本切片的三件套：**位级 A/B 单测 + 路由计数 + e2e 锚**，flag 命名
 沿用 `DRAW_<FAMILY>_*`。
+
+## 七、GEMM 族全量（第二轮，2026-12-29）
+
+调用点普查（grep `at::linear|at::matmul|at::bmm|at::addmm|at::mm`，src/*.cpp）+ ATen
+v2.14 分派考古（LinearAlgebra.cpp `_matmul_impl`/`should_fold`、Blas.cpp
+`baddbmm_out_cuda_impl`/`prepare_batch_matrix_for_cublas`）定案 17 个直连点，全部
+落 `src/lt.{h,cpp}`；O1 的 LM 线性全走 int8（无 plain linear 调用点），VAE 无 GEMM
+调用点。`src/*.cpp` 至此**零 ATen GEMM 调用**（lt.cpp 自身的回退分支除外）。
+
+| 调用点 | 家族 | dtype | 形态 | ATen 路径 → 直连 |
+|---|---|---|---|---|
+| qwen txt_in/out（in_layer/out_layer 各 (4096,4096)） | qwen DiT | bf16 | 3D 连续无 bias | should_fold→mm（§六 classic） |
+| qwen img_in | qwen DiT | bf16 | **(1,HW,64) 转置视图**（flatten(2).transpose(1,2)） | **B=1 时 should_fold 仍成立**（尺寸 1 批维被 computeStride 吸收 → col-major mm）→ gemm('t','t',N,HW,C,w,lda=C) |
+| qwen time/modulation/norm_out/proj_out | qwen DiT | bf16 | 2D + 3D 连续 | fold→mm classic（m=1 形态触发 v2.14 adjust_ld 钳制） |
+| flux3 mod3/mlp_embed/final_ada | flux3 | bf16 | (B,1,3072)/(1,256) | fold→mm classic |
+| flux3 txt_in / emb_in_cond / final_lin | flux3 | bf16 | 3D 连续（cat/20480 宽） | fold→mm classic |
+| flux3 emb_in_image | flux3 | bf16 | **(B,HW,128) 转置视图，B∈{1,2}** | B=1 同 qwen img_in 的 fold；**B=2（base CFG 单前向）走 bmm 分支** → GemmStridedBatchedEx（A=权重侧 expand 视图 batch stride 0；与 fold 的 flags/ld 全同，仅 cublas 入口不同） |
+| quant.cpp rotate_act | 全 int8 convrot | bf16/fp32 | (M,G,256)@(256,256)（H 行主序） | fold→mm：gemm('n','n',N,M',K,b,lda=N,a,ldb=K)（A 槽=b！）。M'∈[2496,2784] 的换 algo 区间（前缀 pass 52 行）按形状 A/B 钉死 |
+| quant.cpp dequant_convrot_weight/embedding | TE/DEQUANT | fp32 | (n,k/g,256)@h.t()（列主序视图） | fold→mm：gemm('t','n',N,M',K,b,lda=K) |
+| te.cpp freqs（te_freqs_cis，O1 共用） | TE+O1 | fp32 | **3D@3D bmm**：(axes,64,1)@(axes,1,S)，axes∈{1,3} | bmm 分支 → axes=1 单 gemm('n','n',S,64,1)（k=1 触发 lda=S→1 钳制）；axes=3 SgemmStridedBatched（inv 侧 stride 0） |
+
+关键考古发现：
+
+- **`cublasAdjustLdLevel3` 的 v2.14 分支形状**：每个 op 按自己的 leading dimension
+  钳制（非转置 B 的 n≤1 → ldb=max(k,1)），第一轮的转写抄了旧版（统一钳
+  max(k,1)/max(n,1)）——round-1 形状全部 m/n/k>1 从未触发钳制所以 83/83 照绿，
+  本轮的 m=1 形态（mod3/norm_out）当场翻出 INVALID_VALUE。转录必须逐版本核对。
+- **转置视图 linear 的 B=1/B≥2 分岔**：B=1 折叠、B≥2 bmm，但两边推导出的
+  transa/transb/ld 完全一致（w.t() 的 stride (1,K) 使 bmm 的 lda 也等于 K）——分岔
+  只影响 cublas 入口（Sgemm vs SgemmStridedBatched），两形态都按形状 A/B 钉死。
+- bmm 的 m/n/k/ld 全部由 `baddbmm_out_cuda_impl` 的 result-stride 三分支 +
+  `prepare_batch_matrix_for_cublas` 三分支从张量自身推导，不在调用侧硬编码。
+
+验收（三件套 + 性能）：
+
+- 单测（test_quant「lt_matmul and the transpose-view linear are bitwise at the GEMM
+  production shapes」）：**82/82 位级断言全绿**——qwen 7 形态（含 img_in 的
+  4096/16384 token 两种 HW）、flux3 9 形态（含 emb_in_image 的 B=1/B=2）、convrot
+  7 形态（52/58/87 行扫过换 algo 区间 + k=4096 侧 16 组 + fp32 镜像）、DEQUANT 4
+  形态（8B/4B/12288/embedding 行）、TE 频率 4 形态（axes 1/3 × S 77/226/1025）、
+  2 个范围外回退；路由计数 classic 16 / bmm 8 / mm 11 / fallback 2，另
+  `DRAW_LT_GEMM=0` 逐次读 env 验证逃生口。round-1 的 83 断言随 adjust_ld 修正复跑
+  仍全绿（其形状不触钳制）。
+- e2e：`make check` 四线全绿（unit 24 套件 / e2e 6 锚 / memcheck 0 error /
+  lint 0 告警）；flux3 base 的 `DRAW_LT_LINEAR=0 DRAW_LT_GEMM=0` 与直连两跑 PNG
+  逐字节同 md5。
+- 性能（本机 vs docs/bench.md 基线）：qwen txt2img **1.42–1.44 s/it**（基线 1.44，
+  seed 42 复现锚 md5 `cb513759…`）/ te 1906–2237 ms（round-1 实测 2237）/ vae
+  1198–1246；flux3 dev **0.67 s/it**（基线 0.67）；flux3 base **1.40 s/it**（基线
+  1.39；同会话 flags on/off A/B：te 1667 vs 1689、sample 1.40 vs 1.40、vae 1511 vs
+  1511——直连零开销，docs 基线里 base 的 te 1.1s 差额是环境项，flags-off 复跑同
+  样 1.68s）；O1 **0.95 s/it**（基线 1.00，热缓存）；op 表 12 行全部基线 ±1% 内。
+
+flag：`DRAW_LT_GEMM`（本轮形态：lt_matmul + 转置视图 linear），`DRAW_LT_LINEAR`
+（round-1 形态），均默认直连、逐次读 env。
