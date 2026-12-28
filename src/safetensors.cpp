@@ -15,7 +15,7 @@
 namespace draw {
 namespace {
 
-constexpr size_t kMaxHeader = 100u * 1024u * 1024u;
+constexpr size_t kMaxHeader = size_t{100} * 1024u * 1024u;
 
 // nlohmann's object parser silently keeps the last of two identical keys, so a duplicate
 // in the header would alias two tensor names to one view. SAX parsing sees every key.
@@ -68,9 +68,9 @@ at::ScalarType dtype_of(const std::string &s) {
 size_t element_size(at::ScalarType t) {
   switch (t) {
     case at::kFloat: return 4;
-    case at::kBFloat16: return 2;
+    case at::kBFloat16:
     case at::kHalf: return 2;
-    case at::kChar: return 1;
+    case at::kChar:
     case at::kByte: return 1;
     case at::kLong: return 8;
     case at::kInt: return 4;
@@ -135,7 +135,12 @@ SafeFile::SafeFile(const std::string &path) : path_(path) {
   const size_t data_len = file_size - data_start_;
   for (const auto &[key, meta] : root.items()) {
     if (key == "__metadata__") continue;
-    if (!meta.is_object()) throw std::runtime_error(path + ": entry " + key + " is not an object");
+    if (!meta.is_object()) {
+      std::string msg = path + ": entry ";
+      msg += key;
+      msg += " is not an object";
+      throw std::runtime_error(msg);
+    }
     const std::string dtype = meta.at("dtype").get<std::string>();
     SafeTensor t;
     t.key = key;
@@ -143,19 +148,28 @@ SafeFile::SafeFile(const std::string &path) : path_(path) {
     t.shape = meta.at("shape").get<std::vector<int64_t>>();
     const auto offsets = meta.at("data_offsets").get<std::vector<int64_t>>();
     if (offsets.size() != 2 || offsets[0] < 0 || offsets[1] < offsets[0]) {
-      throw std::runtime_error(path + ": bad data_offsets for " + key);
+      std::string msg = path + ": bad data_offsets for ";
+      msg += key;
+      throw std::runtime_error(msg);
     }
     t.offset = static_cast<size_t>(offsets[0]);
     t.nbytes = static_cast<size_t>(offsets[1] - offsets[0]);
     if (t.offset + t.nbytes > data_len) {
-      throw std::runtime_error(path + ": " + key + " data range [" + std::to_string(t.offset) + ", " +
-                               std::to_string(t.offset + t.nbytes) + ") is past the data section (" +
-                               std::to_string(data_len) + " bytes)");
+      std::string msg = path + ": ";
+      msg += key;
+      msg += " data range [";
+      msg += std::to_string(t.offset) + ", ";
+      msg += std::to_string(t.offset + t.nbytes) + ") is past the data section (" +
+             std::to_string(data_len) + " bytes)";
+      throw std::runtime_error(msg);
     }
     int64_t count = 1;
     for (int64_t d : t.shape) count *= d;
     if (count * static_cast<int64_t>(element_size(t.dtype)) != static_cast<int64_t>(t.nbytes)) {
-      throw std::runtime_error(path + ": " + key + " shape and byte count disagree");
+      std::string msg = path + ": ";
+      msg += key;
+      msg += " shape and byte count disagree";
+      throw std::runtime_error(msg);
     }
     index_[key] = tensors_.size();
     tensors_.push_back(std::move(t));
@@ -184,7 +198,7 @@ std::optional<std::string> SafeFile::comfy_quant(const std::string &layer) const
 
 namespace {
 
-std::string dtype_name(at::ScalarType t) {
+std::string_view dtype_name(at::ScalarType t) {
   switch (t) {
     case at::kFloat: return "F32";
     case at::kBFloat16: return "BF16";

@@ -74,14 +74,15 @@ draw::Flux3DiT &base_dit() {
 TEST_CASE("one flux3 DiT forward matches ComfyUI's capture bitwise") {
   const nlohmann::json meta = drawtest::load_json("flux3/tokens.json");
   const std::vector<double> sigmas = json_sigmas(meta);
-  REQUIRE(sigmas.size() == 17);
+  const int steps = meta["steps"].get<int>();
+  REQUIRE(sigmas.size() == static_cast<size_t>(steps) + 1);
   draw::SafeFile &fx = fixture();
   at::Tensor ctx = fx.load("ctx0").cuda();
   REQUIRE(drawtest::dtype_str(ctx.scalar_type()) == "BFloat16");
   REQUIRE(ctx.sizes() == std::vector<int64_t>({1, 80, 20480}));
 
   // The first and the last sampler forward; every intermediate step shares the code path.
-  for (const std::string step : {"0", "15"}) {
+  for (const std::string step : std::vector<std::string>{"0", std::to_string(steps - 1)}) {
     at::Tensor x = fx.load("x" + step).to(at::kBFloat16).cuda();
     at::Tensor t = fx.load("t" + step).cuda();
     REQUIRE(x.sizes() == std::vector<int64_t>({1, 128, 64, 64}));
@@ -99,6 +100,7 @@ TEST_CASE("one flux3 DiT forward matches ComfyUI's capture bitwise") {
 TEST_CASE("16 euler steps from the fixture noise reproduce the clean latent bitwise") {
   const nlohmann::json meta = drawtest::load_json("flux3/tokens.json");
   const std::vector<double> sigmas = json_sigmas(meta);
+  const int steps = meta["steps"].get<int>();
   draw::SafeFile &fx = fixture();
   at::Tensor noise = fx.load("noise").cuda();
   at::Tensor ctx = fx.load("ctx0").cuda();
@@ -116,13 +118,13 @@ TEST_CASE("16 euler steps from the fixture noise reproduce the clean latent bitw
   };
   // cfg = 1.0: the single-forward path, one DiT call per step.
   at::Tensor latent = draw::sample(denoise, ctx, ctx, noise, sigmas, 1.0);
-  REQUIRE(calls == 16);
+  REQUIRE(calls == steps);
   REQUIRE(drawtest::dtype_str(latent.scalar_type()) == "Float");
   // The loop's evolved state feeds the next forward: each step's input must be bitwise
   // the reference's (x_i is the fp32 copy of the reference's bf16 diffusion input).
   int first_bad = -1;
   double first_err = 0.0;
-  for (int i = 0; i < 16; i++) {
+  for (int i = 0; i < steps; i++) {
     at::Tensor want = fx.load("x" + std::to_string(i));
     if (!step_inputs[i].to(at::kFloat).equal(want)) {
       if (first_bad < 0) {
@@ -143,7 +145,7 @@ TEST_CASE("16 euler steps from the fixture noise reproduce the clean latent bitw
 TEST_CASE("base preprocess_txt reproduces the reference's per-cond text states bitwise") {
   const nlohmann::json meta = drawtest::load_json("flux3_base/tokens.json");
   REQUIRE(meta.value("cfg", 0.0) == doctest::Approx(4.0));
-  REQUIRE(meta["forwards_captured"].get<int>() == 50);
+  REQUIRE(meta["forwards_captured"].get<int>() == meta["steps"].get<int>());
   REQUIRE_FALSE(base_dit().flow_map());
   REQUIRE(base_te_fixture().has("context_pos"));
   at::Tensor ts_pos = base_dit().preprocess_txt(base_te_fixture().load("context_pos").to(at::kBFloat16).cuda());
@@ -165,12 +167,13 @@ TEST_CASE("base preprocess_txt reproduces the reference's per-cond text states b
 TEST_CASE("one base DiT forward matches the batched capture bitwise") {
   const nlohmann::json meta = drawtest::load_json("flux3_base/tokens.json");
   const std::vector<double> sigmas = json_sigmas(meta);
-  REQUIRE(sigmas.size() == 51);
+  const int steps = meta["steps"].get<int>();
+  REQUIRE(sigmas.size() == static_cast<size_t>(steps) + 1);
   draw::SafeFile &fx = base_fixture();
   at::Tensor ts = fx.load("txt_states0").cuda();
   REQUIRE(ts.sizes() == std::vector<int64_t>({2, 80, 3072}));
 
-  for (const std::string step : {"0", "1", "49"}) {
+  for (const std::string step : std::vector<std::string>{"0", "1", std::to_string(steps - 1)}) {
     at::Tensor x = fx.load("x" + step).to(at::kBFloat16).cuda();
     at::Tensor t = fx.load("t" + step).cuda();
     REQUIRE(x.sizes() == std::vector<int64_t>({2, 128, 64, 64}));
@@ -185,6 +188,7 @@ TEST_CASE("one base DiT forward matches the batched capture bitwise") {
 TEST_CASE("50 batched euler steps at cfg 4 reproduce the base anchor latent bitwise") {
   const nlohmann::json meta = drawtest::load_json("flux3_base/tokens.json");
   const std::vector<double> sigmas = json_sigmas(meta);
+  const int steps = meta["steps"].get<int>();
   draw::SafeFile &fx = base_fixture();
   at::Tensor noise = fx.load("noise").cuda();
   at::Tensor ts_pos =
@@ -207,12 +211,12 @@ TEST_CASE("50 batched euler steps at cfg 4 reproduce the base anchor latent bitw
   return std::make_pair(den2.slice(0, 1, 2), den2.slice(0, 0, 1));
   };
   at::Tensor latent = draw::sample_batched(denoise, noise, sigmas, 4.0);
-  REQUIRE(calls == 50);
+  REQUIRE(calls == steps);
   // The loop state is shared by both branches: each capture is one batch-2 input whose
   // rows are the same x twice.
   int first_bad = -1;
   double first_err = 0.0;
-  for (int i = 0; i < 50; i++) {
+  for (int i = 0; i < steps; i++) {
     // Only the dumped steps carry captures (the dump keeps 0,1,49); the terminal-latent
     // gate pins every step in between - a diverged loop state cannot re-converge bitwise.
     if (!fx.has("x" + std::to_string(i))) continue;
@@ -238,7 +242,7 @@ TEST_CASE("50 batched euler steps at cfg 4 reproduce the base anchor latent bitw
 TEST_CASE("base preprocess_ref reproduces the reference's ref states bitwise") {
   const nlohmann::json meta = drawtest::load_json("flux3_base_i2i/tokens.json");
   REQUIRE(meta.value("cfg", 0.0) == doctest::Approx(4.0));
-  REQUIRE(meta["forwards_captured"].get<int>() == 50);
+  REQUIRE(meta["forwards_captured"].get<int>() == meta["steps"].get<int>());
   // The reference rides both rows of the batch-2 forward: the two cond entries carry the
   // same ref latent, and the ref early stream never sees the text, so cond_cat's rows
   // must be identical - the pipeline runs preprocess_ref once and repeats the row.
@@ -264,14 +268,15 @@ TEST_CASE("base preprocess_ref reproduces the reference's ref states bitwise") {
 TEST_CASE("one base i2i DiT forward matches the batched capture bitwise") {
   const nlohmann::json meta = drawtest::load_json("flux3_base_i2i/tokens.json");
   const std::vector<double> sigmas = json_sigmas(meta);
-  REQUIRE(sigmas.size() == 51);
+  const int steps = meta["steps"].get<int>();
+  REQUIRE(sigmas.size() == static_cast<size_t>(steps) + 1);
   draw::SafeFile &fx = i2i_fixture();
   at::Tensor ts = fx.load("txt_states0").cuda();
   at::Tensor rs = fx.load("ref_states0").cuda();
   REQUIRE(ts.sizes() == std::vector<int64_t>({2, 80, 3072}));
   REQUIRE(rs.sizes() == std::vector<int64_t>({2, 4096, 3072}));
 
-  for (const std::string step : {"0", "49"}) {
+  for (const std::string step : std::vector<std::string>{"0", std::to_string(steps - 1)}) {
     at::Tensor x = fx.load("x" + step).to(at::kBFloat16).cuda();
     at::Tensor t = fx.load("t" + step).cuda();
     REQUIRE(x.sizes() == std::vector<int64_t>({2, 128, 64, 64}));
@@ -286,6 +291,7 @@ TEST_CASE("one base i2i DiT forward matches the batched capture bitwise") {
 TEST_CASE("50 batched euler i2i steps at cfg 4 reproduce the base i2i anchor latent bitwise") {
   const nlohmann::json meta = drawtest::load_json("flux3_base_i2i/tokens.json");
   const std::vector<double> sigmas = json_sigmas(meta);
+  const int steps = meta["steps"].get<int>();
   draw::SafeFile &fx = i2i_fixture();
   at::Tensor noise = fx.load("noise").cuda();
   at::Tensor ts_pos =
@@ -309,10 +315,10 @@ TEST_CASE("50 batched euler i2i steps at cfg 4 reproduce the base i2i anchor lat
     return std::make_pair(den2.slice(0, 1, 2), den2.slice(0, 0, 1));
   };
   at::Tensor latent = draw::sample_batched(denoise, noise, sigmas, 4.0);
-  REQUIRE(calls == 50);
+  REQUIRE(calls == steps);
   int first_bad = -1;
   double first_err = 0.0;
-  for (int i = 0; i < 50; i++) {
+  for (int i = 0; i < steps; i++) {
     if (!fx.has("x" + std::to_string(i))) continue;
     at::Tensor want = fx.load("x" + std::to_string(i)).slice(0, 0, 1);
     at::Tensor got = step_inputs[static_cast<size_t>(i)];

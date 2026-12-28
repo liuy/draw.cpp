@@ -11,15 +11,55 @@ cmake -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j$(nproc)
 ```
 
-- `make check` — 单测 + 集成测试（CPU+GPU，ctest）。输出重定向到 `/tmp/draw_check.log`。
-- `make check-e2e` — e2e（`DRAW_E2E=1`，`ctest -L e2e`）。
-- `make check-mem` — 内存安全门（~3 分钟）：`PYTORCH_NO_CUDA_MEMORY_CACHING=1
-  compute-sanitizer --tool memcheck build/test_quant`，exit 0 + 0 error 才过。**必须带该环境
+- `make check` — 日常单测+集成闸门：跑 `tests/fixtures/` 的 2 步锚 fixture（qwen 共享单测
+  fixture 同树）；ctest 并行 + GPU 资源组（`tools/ctest_resources.json`，GPU 套件标
+  `RESOURCE_GROUPS gpu:1` 自动串行、CPU 套件并行）。输出重定向到 `/tmp/draw_check.log`。
+- `make check-e2e` — e2e 闸门（`DRAW_E2E=1` + `ctest -L e2e`）：7 个 2 步锚（每族 t2i/i2i）
+  与 comfy 同输入逐字节，生产分辨率不减（klein dev 1024² t2i / 4MP i2i、klein base 1024²×2、
+  O1 t2i 1024² + i2i 2048²（ISTTP 4MP 恒等约束）、qwen 1024²×2）。
+- 官方全参 e2e **无专用目标**（用户裁决 12-28）：2 步锚证明的是同一份代码，生产 sigma
+  序列由单测逐位钉死，全参跑一遍只剩仪式价值。需要全参深检时，用 dump 工具的默认锚重 dump
+  到独立目录，再 `DRAW_FIXTURE_DIR=<dir> DRAW_E2E=1 ctest -L e2e`。
+- `make check-mem` — 内存安全门（~80s）：`PYTORCH_NO_CUDA_MEMORY_CACHING=1
+  compute-sanitizer --tool memcheck build/test_quant --test-case=<内核白名单>`，exit 0 + 0
+  error 才过（跑法收窄：sanitizer 只过 test_quant 里触 CUDA 内核的断言——doctest `--test-case`
+  白名单；CPU-only 用例在 sanitizer 下无价值，OOB 覆盖不减）。**必须带该环境
   变量**：caching allocator 从大 cudaMalloc 块里子分配，越界写落进块内 slack 时位级测试照样全绿
   （比较只覆盖界内字节，"值对但写错地址"正是位级闸门的盲区），sanitizer 也只在每张量独立
   cudaMalloc 时才看见（第二十五轮实证：17/17 全绿与 498 invalid write 并存）。动过 fused 核的
   提交在 `make check` 之后补跑此门。
-- `make fixtures` — 从真实权重重新生成全部数值 fixture（`tools/align/dump_*.py`）。
+- `make lint` — clang-tidy（curated 集，`.clang-tidy` 入库），src/*.cpp 全量，0 告警为绿。
+  二进制不在 apt（无 root）：`pip install clang-tools && clang-tools install clang-tidy`。
+  .cu 不进 lint（compile_commands 里是 nvcc flags clang 吃不下；核由位级闸门管）。
+- `make fixtures` — 冷启动重生成 `tests/fixtures/` 全树：共享 qwen dump（`tools/align/dump_*.py`
+  默认参数，真实权重）→ `tools/align/render_anchors.sh`（起 ComfyUI-ref 服务器，渲染 anchors/、
+  anchors_o1/ 的 `*_2step.*`；API 图 commit 在 tools/align/anchor_api/）→
+  `tools/align/dump_anchor_fixtures.sh`（逐个 dump，进程内先验终态 latent 与锚位级一致才落盘；
+  dump 工具缺省直写 tests/fixtures）。
+### 2 步锚（2026-12-28 测试体系 10x 提速轮；同日坍缩为单树单名）
+2 步锚 = 锚的可选输入（步数）降档后从 comfy 重新渲染的位级锚：同 seed/分辨率/图只改步数，
+循环体不变；每个 dump 工具进程内先验与锚逐位才写 fixture，验证效力与全参锚同级（锚对齐方法
+论的"输入是锚的可选参数"判例的直接应用）。步数取 2（用户裁决 12-28）：定性覆盖 = σ=1.0 全噪
+声态 + 一个中间 σ 部分去噪态各一次前向 + 一次非终态 euler 步，单中间态已接受；4→2 每锚省 2 次
+前向。速度是参数（steps=2）不是身份：无 fast 命名、无第二棵 fixture 树（tests/fixtures-fast
+已删——双树为已删除的 check-full nightly 而设计，用户裁决"原地优化"）。
+官方全参锚不删（无专用闸门）：无后缀文件是 i2i 锚图的 LoadImage 输入与 dump 工具的默认
+--anchor。
+生产形状覆盖：每族至少一个生产分辨率锚；O1 t2i 锚 1024²，i2i 锚 2048²（ISTTP 4MP 恒等是
+C++ 唯一支持的 ref 形态）。
+去 fast 命名对照（2026-12-28）：
+- ComfyUI-ref `anchors/`、`anchors_o1/`：`*_fast2.*` → `*_2step.*`；过时的 `*_fast4.*`
+  中间产物已删（无消费者）。
+- `tools/align/anchor_api/`：`*_fast2_api.json` → `*_api.json`（官方图为 `*_api_s7.json`）。
+  **json 内容未动**：SaveImage filename_prefix 仍是 `*_fast2`——锚 PNG 的 tEXt chunk 与图
+  逐字节绑定，改 prefix = 换全部锚字节；render_anchors.sh 的 mv_out 搜索前缀因此跟图内容走、
+  落盘名带 `_2step`。
+- `tools/align/`：render_fast_anchors.sh → render_anchors.sh；dump_fast_fixtures.sh →
+  dump_anchor_fixtures.sh。
+- fixture meta（`flux3*/tokens.json`、`hidream_o1*/tokens.json`、`large/full*_meta.json`）的
+  anchor 路径同步为 `_2step` / `tests/fixtures`。
+锚 PNG 的 tEXt chunk = 渲染图 json.dumps 的字节，png_prompt.txt 一律从锚 PNG 本身提取
+（dump 工具 `--anchor-png`），不能用 /tmp 的 api json 代（官方锚曾因此差 8 字节）。
 - `make align` — 逐层对拍 `draw dump` 与 python 参照。
 - `make bench` — 融合核 / int8 GEMM / e2e 统一基准表（方法与基线见 docs/bench.md）。
 

@@ -102,26 +102,27 @@ at::Tensor te_apply_rope_split_half1(const at::Tensor &x, const at::Tensor &m);
  */
 class Qwen3VL8B {
  public:
-  Qwen3VL8B(const TEConfig &cfg, at::Device device, SafeFile &weights);
+     Qwen3VL8B(TEConfig cfg, at::Device device, SafeFile &weights);
 
-  TEOutput encode(const std::vector<int32_t> &tokens,
-                  const std::vector<int> &prelayer_blocks = {},
-                  const TEImageInput *image = nullptr,
-                  const std::vector<int8_t> *attention_mask = nullptr) const;
+     TEOutput encode(const std::vector<int32_t> &tokens, const std::vector<int> &prelayer_blocks = {},
+                   const TEImageInput* image = nullptr,
+                   const std::vector<int8_t>* attention_mask = nullptr) const;
 
-  /** Both prompts through one pass: each layer's weights upload + dequant once
-   *  (shared by the two hidden streams) instead of once per prompt, with the
-   *  int8 upload one layer ahead on a side stream. Per-prompt numerics are the
-   *  same op sequence as encode(), so the outputs are bitwise identical.
-   *  attention_mask (0 = pad key, 1 = real) is the FLUX.3 right-padding form:
-   *  rope positions compact over the real tokens (pads all sit at 1,
-   *  flux.py:223) and the SDPA mask biases the pad columns (llama.py:1206-1217). */
-  std::pair<TEOutput, TEOutput> encode_pair(
-      const std::vector<int32_t> &pos_tokens, const std::vector<int32_t> &neg_tokens,
-      const std::vector<int> &pos_prelayers = {}, const std::vector<int> &neg_prelayers = {},
-      const TEImageInput *pos_image = nullptr, const TEImageInput *neg_image = nullptr,
-      const std::vector<int8_t> *pos_mask = nullptr,
-      const std::vector<int8_t> *neg_mask = nullptr) const;
+   /** Both prompts through one pass: each layer's weights upload + dequant once
+    *  (shared by the two hidden streams) instead of once per prompt, with the
+    *  int8 upload one layer ahead on a side stream. Per-prompt numerics are the
+    *  same op sequence as encode(), so the outputs are bitwise identical.
+    *  attention_mask (0 = pad key, 1 = real) is the FLUX.3 right-padding form:
+    *  rope positions compact over the real tokens (pads all sit at 1,
+    *  flux.py:223) and the SDPA mask biases the pad columns (llama.py:1206-1217). */
+     std::pair<TEOutput, TEOutput> encode_pair(const std::vector<int32_t> &pos_tokens,
+                                             const std::vector<int32_t> &neg_tokens,
+                                             const std::vector<int> &pos_prelayers = {},
+                                             const std::vector<int> &neg_prelayers = {},
+                                             const TEImageInput* pos_image = nullptr,
+                                             const TEImageInput* neg_image = nullptr,
+                                             const std::vector<int8_t>* pos_mask = nullptr,
+                                             const std::vector<int8_t>* neg_mask = nullptr) const;
 
  private:
   /** One quantized [N,K] weight, dequantized to fp32 on the GPU. */

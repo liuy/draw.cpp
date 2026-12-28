@@ -1,0 +1,28 @@
+# Curated clang-tidy set for draw.cpp: memory/bug-prone patterns and performance
+# smells on the hot inference paths, plus safe modernizations. The exclusions are the
+# known-noisy checks whose advice the codebase deliberately does not follow (leading
+# return types everywhere; positional params match the upstream ComfyUI signatures the
+# port mirrors).
+Checks: >
+  bugprone-*,
+  performance-*,
+  modernize-*,
+  -bugprone-easily-swappable-parameters,
+  -modernize-use-trailing-return-type,
+  -modernize-use-nodiscard,
+  -modernize-use-designated-initializers,
+  -modernize-avoid-c-arrays,
+  -bugprone-signed-bitwise,
+  -modernize-use-auto,
+  -performance-enum-size,
+WarningsAsErrors: ''
+# Warnings inside the vendored single-header libs (stb, nlohmann, doctest) are upstream
+# style, not ours; the gate speaks only about src/. The exclusions: trailing returns and
+# nodiscard fight the codebase's house style; designated-initializers and avoid-c-arrays
+# are dominated by the generated unicode tables and the fixed-shape port structs;
+# signed-bitwise is endemic to the UTF-8 table walkers (masked classification, benign);
+# use-auto and enum-size churn without a bug signal. What remains are the checks that
+# catch real bugs in this codebase: narrowing/widening, integer division in float
+# context, dead stores, lifetime and perf smells.
+HeaderFilterRegex: '(^|/)src/'
+FormatStyle: file

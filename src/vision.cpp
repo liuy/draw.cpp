@@ -6,6 +6,7 @@
 #include <cmath>
 #include <filesystem>
 #include <stdexcept>
+#include <utility>
 
 namespace draw {
 namespace {
@@ -51,16 +52,24 @@ std::pair<at::Tensor, at::Tensor> vision_preprocess(const at::Tensor &image,
   // :36-46: round each side to the nearest multiple of 32 (banker's rounding), then
   // clamp the pixel budget. nearbyint, not llround: python's round() breaks .5 ties to
   // even while llround goes away from zero (976px: python 960, llround 992).
-  int64_t h_bar = static_cast<int64_t>(std::nearbyint(static_cast<double>(height) / factor)) * factor;
-  int64_t w_bar = static_cast<int64_t>(std::nearbyint(static_cast<double>(width) / factor)) * factor;
+  int64_t h_bar =
+      static_cast<int64_t>(std::nearbyint(static_cast<double>(height) / static_cast<double>(factor))) * factor;
+  int64_t w_bar =
+      static_cast<int64_t>(std::nearbyint(static_cast<double>(width) / static_cast<double>(factor))) * factor;
   if (h_bar * w_bar > max_pixels) {
-    const double beta = std::sqrt(static_cast<double>(height * width) / max_pixels);
-    h_bar = std::max(factor, static_cast<int64_t>(std::floor(height / beta / factor)) * factor);
-    w_bar = std::max(factor, static_cast<int64_t>(std::floor(width / beta / factor)) * factor);
+    const double beta =
+        std::sqrt(static_cast<double>(height) * static_cast<double>(width) / static_cast<double>(max_pixels));
+    h_bar = std::max(factor, static_cast<int64_t>(std::floor(
+                                 static_cast<double>(height) / beta / static_cast<double>(factor))) * factor);
+    w_bar = std::max(factor, static_cast<int64_t>(std::floor(
+                                 static_cast<double>(width) / beta / static_cast<double>(factor))) * factor);
   } else if (h_bar * w_bar < min_pixels) {
-    const double beta = std::sqrt(static_cast<double>(min_pixels) / (height * width));
-    h_bar = std::max(factor, static_cast<int64_t>(std::ceil(height * beta / factor)) * factor);
-    w_bar = std::max(factor, static_cast<int64_t>(std::ceil(width * beta / factor)) * factor);
+    const double beta = std::sqrt(static_cast<double>(min_pixels) /
+                                  (static_cast<double>(height) * static_cast<double>(width)));
+    h_bar = std::max(factor, static_cast<int64_t>(std::ceil(
+                                 static_cast<double>(height) * beta / static_cast<double>(factor))) * factor);
+    w_bar = std::max(factor, static_cast<int64_t>(std::ceil(
+                                 static_cast<double>(width) * beta / static_cast<double>(factor))) * factor);
   }
 
   at::Tensor img = image.slice(0, 0, 1).permute({0, 3, 1, 2}).squeeze(0);  // (3, H, W)
@@ -121,10 +130,9 @@ at::Tensor vision_mrope_position_ids(int64_t seq, int64_t start, int64_t size, c
   return ids;
 }
 
-Qwen3VLVisionModel::Qwen3VLVisionModel(const VisionConfig &cfg, at::Device device,
-                                       const SafeFile &weights, VisionLoad load,
-                                       QuantMode qmode)
-    : cfg_(cfg), device_(device) {
+Qwen3VLVisionModel::Qwen3VLVisionModel(VisionConfig cfg, at::Device device, const SafeFile &weights,
+                                       VisionLoad load, QuantMode qmode)
+    : cfg_(std::move(cfg)), device_(device) {
   const std::string v = "model.visual.";
   // The plain tower weights: fp32-cast for the TE stream (CastWeightBiasOp follows the
   // input dtype) or the checkpoint's own bf16 for the O1 ref path, where the pixel
@@ -307,13 +315,14 @@ VisionOutput Qwen3VLVisionModel::forward(const at::Tensor &patches, const at::Te
     q = split_half(q);
     k = split_half(k);
     // VisionAttention (:516-531): SDPA per cu_seqlens window, heads first, no mask.
+    // (cu_seqlens counts are small; the int truncation below is a lint-noise cast.)
     // SDPA hands back (1, heads, tokens, dim); the heads axis comes back before the
     // token-major reshape, exactly like the reference's optimized_attention contract.
     at::Tensor qs = q.transpose(0, 1).unsqueeze(0);
     at::Tensor ks = k.transpose(0, 1).unsqueeze(0);
     at::Tensor vs = v.transpose(0, 1).unsqueeze(0);
     at::Tensor o = at::scaled_dot_product_attention(qs, ks, vs);
-    o = o.transpose(1, 2).reshape({total, cfg_.heads * cfg_.head_dim()});
+    o = o.transpose(1, 2).reshape({total, int64_t{cfg_.heads} * cfg_.head_dim()});
     x = x + at::linear(o, b.proj_w, b.proj_b);
 
     h = at::layer_norm(x, {cfg_.hidden}, b.norm2_w, b.norm2_b, 1e-6);
@@ -323,7 +332,9 @@ VisionOutput Qwen3VLVisionModel::forward(const at::Tensor &patches, const at::Te
 
     // qwen35.py:689-690: deepstack taps after blocks 8/16/24 (Qwen3-VL indexes).
     for (size_t d = 0; d < cfg_.deepstack_indexes.size(); d++) {
-      if (cfg_.deepstack_indexes[d] == i) out.deepstack.push_back(deepstack_merger(d, x));
+      if (cfg_.deepstack_indexes[d] == i) {
+        out.deepstack.push_back(deepstack_merger(static_cast<int>(d), x));
+      }
     }
   }
   // Main merger (qwen35.py:548-560): LayerNorm over hidden BEFORE the 2x2 reshape, so the
@@ -335,7 +346,9 @@ VisionOutput Qwen3VLVisionModel::forward(const at::Tensor &patches, const at::Te
   vision_dbg("vit_merger_in", x);
   if (merger_fc1_) {
     // NativeBf16's int8 convrot pair: the O1 checkpoint's own storage for the merger.
-    out.merged = merger_fc2_->forward(at::gelu(merger_fc1_->forward(normed)));
+    // fc2 is always present when fc1 is (the convrot pair stores both); the optional
+    // check above covers the pair, not each half.
+    out.merged = merger_fc2_->forward(at::gelu(merger_fc1_->forward(normed)));  // NOLINT(bugprone-unchecked-optional-access)
   } else {
     out.merged = at::linear(at::gelu(at::linear(normed, merger_.fc1_w, merger_.fc1_b)),
                             merger_.fc2_w, merger_.fc2_b);

@@ -32,18 +32,40 @@ if os.getcwd() not in sys.path:
     sys.path.insert(0, os.getcwd())
 
 ROOT = "/home/yliu/repos/draw.cpp"
-OUT = os.path.join(ROOT, "tests", "fixtures", "hidream_o1")
-ANCHOR = os.path.join(os.path.expanduser("~"), "repos/ComfyUI-ref/anchors_o1/o1_int8_s7.latent")
+import argparse
+_ap = argparse.ArgumentParser()
+_ap.add_argument("--steps", type=int, default=28,
+                 help="anchor step count; a reduced count is a reduced-cost anchor")
+_ap.add_argument("--size", type=int, default=2048,
+                 help="square side (32-aligned); a reduced size is a reduced-cost anchor whose "
+                      "shape coverage comes from the production-resolution i2i anchor")
+_ap.add_argument("--anchor", default=None, help="anchor latent (default: the official one)")
+_ap.add_argument("--anchor-png", default=None, help="anchor PNG (default: the official one)")
+_ap.add_argument("--out", default=None,
+                 help="fixture dir name under tests/ (default: fixtures/hidream_o1)")
+_args = _ap.parse_args()
+OUT = os.path.join(ROOT, "tests", _args.out or "fixtures", "hidream_o1")
+ANCHOR = (os.path.expanduser(_args.anchor) if _args.anchor
+          else os.path.join(os.path.expanduser("~"),
+                            "repos/ComfyUI-ref/anchors_o1/o1_int8_s7.latent"))
+ANCHOR_PNG = (os.path.expanduser(_args.anchor_png) if _args.anchor_png
+              else os.path.join(os.path.expanduser("~"),
+                                "repos/ComfyUI-ref/anchors_o1/o1_int8_s7.png"))
 SEED = 7
-STEPS = 28
+STEPS = _args.steps
 SHIFT = 3.0          # supported_models.HiDreamO1.sampling_settings
 NOISE_SCALE = 7.6    # ModelNoiseScale node in the anchor workflow
 CLIP_STD = 2.5       # SamplerLCM node
-SIZE = 2048          # EmptyHiDreamO1LatentImage default
+SIZE = _args.size    # EmptyHiDreamO1LatentImage default
 DIT_PATH = os.path.expanduser(
     "~/.gbot/plugins/data/draw/models/diffusion_models/hidream_o1_image_dev_int8_convrot.safetensors")
-API = "/tmp/o1_api_s7.json"
-DUMP_STEPS = [0, 1, 2, 27]
+# Only the prompts are read here (the render itself is the in-process SamplerCustom
+# chain below); the committed graph is the provenance record of the anchor workflow.
+API = os.path.join(os.path.dirname(os.path.abspath(__file__)), "anchor_api",
+                   "o1_t2i_api_s7.json")
+# 2-step anchors have no step 2; the last in-range step rides instead of the
+# fixed 0/1/2 head (the hot-path/cold-path pair is what the C++ gate consumes).
+DUMP_STEPS = sorted(s for s in {0, 1, 2, STEPS - 1} if s < STEPS)
 
 import comfy.model_management  # noqa: E402
 import comfy.sample  # noqa: E402
@@ -149,9 +171,7 @@ def main():
     # the PNG md5 gate rides those exact bytes. The anchor PNG, not /tmp's api json, is
     # the source of truth: the json on disk was normalized after the render (its node 17
     # says SaveLatent where the rendered graph said VAESave).
-    anchor_png = os.path.join(os.path.expanduser("~"),
-                              "repos/ComfyUI-ref/anchors_o1/o1_int8_s7.png")
-    with open(anchor_png, "rb") as f:
+    with open(ANCHOR_PNG, "rb") as f:
         blob = f.read()
     pos, png_prompt = 8, None
     while pos + 12 <= len(blob):
@@ -172,6 +192,7 @@ def main():
     meta = {
         "seed": SEED, "steps": STEPS, "shift": SHIFT, "noise_scale": NOISE_SCALE,
         "clip_std": CLIP_STD, "size": SIZE,
+        "anchor_png": ANCHOR_PNG, "anchor_latent": ANCHOR,
         "sigmas": [float(s) for s in sigmas],
         "pos_text": PROMPTS["pos"], "neg_text": PROMPTS["neg"],
         "pos_tokens": ids["pos"], "neg_tokens": ids["neg"],

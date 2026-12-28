@@ -19,7 +19,6 @@
 namespace {
 const char *MODELS_DIR = "/home/yliu/.gbot/plugins/data/draw/models";
 const char *TOK_DIR = "/home/yliu/apps/ComfyUI/comfy/text_encoders/qwen25_tokenizer";
-const char *ANCHOR = "tests/fixtures/flux3/i2i_anchor.png";
 }  // namespace
 
 TEST_CASE("flux3-klein i2i end to end reproduces the anchor PNG bytes") {
@@ -27,8 +26,11 @@ TEST_CASE("flux3-klein i2i end to end reproduces the anchor PNG bytes") {
     MESSAGE("DRAW_E2E not set; skipping");
     return;
   }
-  std::ifstream ref(ANCHOR, std::ios::binary);
-  REQUIRE_MESSAGE(ref, "anchor PNG missing: " << ANCHOR);
+  // The anchor lives inside the fixture tree: the 2-step render rides under the same
+  // relative name.
+  const std::string anchor_path = drawtest::fixture_path("flux3/i2i_anchor.png");
+  std::ifstream ref(anchor_path, std::ios::binary);
+  REQUIRE_MESSAGE(ref, "anchor PNG missing: " << anchor_path);
   std::vector<char> want((std::istreambuf_iterator<char>(ref)), std::istreambuf_iterator<char>());
 
   draw::SafeFile fx(drawtest::fixture_path("flux3/i2i.safetensors"));
@@ -84,13 +86,14 @@ TEST_CASE("flux3-klein-base i2i end to end reproduces the anchor PNG bytes") {
     MESSAGE("DRAW_E2E not set; skipping");
     return;
   }
-  const char *ANCHOR = "/home/yliu/repos/ComfyUI-ref/anchors/klein_base_i2i_s7.png";
-  std::ifstream ref(ANCHOR, std::ios::binary);
-  REQUIRE_MESSAGE(ref, "anchor PNG missing: " << ANCHOR);
+  const nlohmann::json meta = drawtest::load_json("flux3_base_i2i/tokens.json");
+  const std::string anchor_path = meta.value("anchor_png",
+    std::string("/home/yliu/repos/ComfyUI-ref/anchors/klein_base_i2i_s7.png"));
+  std::ifstream ref(anchor_path, std::ios::binary);
+  REQUIRE_MESSAGE(ref, "anchor PNG missing: " << anchor_path);
   std::vector<char> want((std::istreambuf_iterator<char>(ref)), std::istreambuf_iterator<char>());
 
   draw::SafeFile fx(drawtest::fixture_path("flux3_base_i2i/dit_steps.safetensors"));
-  const nlohmann::json meta = drawtest::load_json("flux3_base_i2i/tokens.json");
   std::ifstream pf(drawtest::fixture_path("flux3_base_i2i/png_prompt.txt"), std::ios::binary);
   REQUIRE_MESSAGE(pf, "png_prompt.txt fixture missing");
   const std::string prompt_text((std::istreambuf_iterator<char>(pf)),

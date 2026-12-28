@@ -80,7 +80,7 @@ class VAE {
    *  "encoder.head.2", "conv1", "mu"). */
   at::Tensor encode(const at::Tensor &image, const StageSink &sink) const;
 
-  int upscale() const { return 1 << static_cast<int>(config_.dim_mult.size()) - 1; }
+  int upscale() const { return 1 << (static_cast<int>(config_.dim_mult.size()) - 1); }
 
   struct ResBlock {
     at::Tensor g0, g3;
@@ -105,7 +105,7 @@ class VAE {
 
   VAEConfig config_;
   at::Device device_;
-  at::ScalarType dtype_;
+  at::ScalarType dtype_{at::kBFloat16};
   std::vector<int> dims_;
 
   Conv conv2_, conv1_, head_conv_, attn_qkv_, attn_proj_;

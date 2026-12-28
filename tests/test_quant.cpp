@@ -135,44 +135,49 @@ TEST_CASE("int8_gemm_lt is bit-identical to int8_mm everywhere") {
     CHECK(sizes(got) == std::vector<int64_t>({100, 256}));
     CHECK(at::equal(got, want));
 
-    // A wide shape in the DiT's own size class, on random data (m also not %32).
-    auto opts = at::TensorOptions().dtype(at::kChar);
-    at::Tensor big_a = at::randint(-64, 64, {300, 4096}, opts);
-    at::Tensor big_w = at::randint(-64, 64, {1152, 4096}, opts);
+    // Random shapes compare the two CUDA routes against each other: int32 accumulation
+    // is exact on every route (device included), so bitwise equality here is the same
+    // statement the CPU comparison makes, without CPU-side GEMMs of sampler size.
+    auto copts = at::TensorOptions().dtype(at::kChar).device(at::kCUDA);
+    at::Tensor big_a = at::randint(-64, 64, {300, 4096}, copts);
+    at::Tensor big_w = at::randint(-64, 64, {1152, 4096}, copts);
     at::Tensor big_want = draw::int8_mm(big_a, big_w.t().contiguous());
-    at::Tensor big_got = draw::int8_gemm_lt(big_a.to(at::kCUDA), big_w.to(at::kCUDA));
+    at::Tensor big_got = draw::int8_gemm_lt(big_a, big_w);
     CHECK(sizes(big_got) == std::vector<int64_t>({300, 1152}));
-    CHECK(at::equal(big_got.cpu(), big_want));
+    CHECK(at::equal(big_got, big_want));
 
     // A K the IMMA alignment rejects must still come back exact, via the fallbacks.
-    at::Tensor thin_a = at::randint(-64, 64, {5, 9}, opts);
-    at::Tensor thin_w = at::randint(-64, 64, {3, 9}, opts);
+    at::Tensor thin_a = at::randint(-64, 64, {5, 9}, copts);
+    at::Tensor thin_w = at::randint(-64, 64, {3, 9}, copts);
     at::Tensor thin_want = draw::int8_mm(thin_a, thin_w.t().contiguous());
-    at::Tensor thin_got = draw::int8_gemm_lt(thin_a.to(at::kCUDA), thin_w.to(at::kCUDA));
+    at::Tensor thin_got = draw::int8_gemm_lt(thin_a, thin_w);
     CHECK(sizes(thin_got) == std::vector<int64_t>({5, 3}));
-    CHECK(at::equal(thin_got.cpu(), thin_want));
+    CHECK(at::equal(thin_got, thin_want));
 
     // The sampler's real shapes, where an autotuned algo could in principle differ from
     // at::_int_mm's: integer accumulation must stay exact here too.
-    at::Tensor qa = at::randint(-127, 128, {4148, 4096}, opts).to(at::kCUDA);
-    at::Tensor wa = at::randint(-127, 128, {24576, 4096}, opts).to(at::kCUDA);
+    at::Tensor qa = at::randint(-127, 128, {4148, 4096}, copts);
+    at::Tensor wa = at::randint(-127, 128, {24576, 4096}, copts);
     at::Tensor real_want = draw::int8_mm(qa, wa.t().contiguous());
     at::Tensor real_got = draw::int8_gemm_lt(qa, wa);
     CHECK(sizes(real_got) == std::vector<int64_t>({4148, 24576}));
-    CHECK(at::equal(real_got.cpu(), real_want.cpu()));
+    CHECK(at::equal(real_got, real_want));
   }
 }
 
 TEST_CASE("the CUDA fused path is bitwise the ATen chain at the sampler's real shapes") {
   if (!at::cuda::is_available()) return;
-  auto fopts = at::TensorOptions().dtype(at::kChar);
+  auto fopts = at::TensorOptions().dtype(at::kChar).device(at::kCUDA);
+  auto bopts = at::TensorOptions().dtype(at::kBFloat16).device(at::kCUDA);
   const int64_t m = 4148;
   for (const auto &shape : {std::make_pair(int64_t(4096), int64_t(4096)),
                             std::make_pair(int64_t(12288), int64_t(4096))}) {
     const auto [k, n] = shape;
-    at::Tensor x = (at::randn({m, k}) * 3).to(at::kBFloat16).to(at::kCUDA);
-    at::Tensor w = at::randint(-127, 128, {n, k}, fopts).to(at::kCUDA);
-    at::Tensor ws = (at::rand({n, 1}) * 0.01).to(at::kCUDA);
+    // Random data is born on the device: the comparison is got-vs-ATen-chain on the
+    // same tensors, so the RNG stream never matters (a CPU draw only burned seconds).
+    at::Tensor x = (at::randn({m, k}, bopts) * 3).to(at::kBFloat16);
+    at::Tensor w = at::randint(-127, 128, {n, k}, fopts);
+    at::Tensor ws = (at::rand({n, 1}, at::TensorOptions().dtype(at::kFloat).device(at::kCUDA)) * 0.01);
 
     // The fused forward.
     draw::QuantLinear fused{w, ws, {}, {}, 256, draw::QuantMode::INT8_MM};
@@ -199,10 +204,11 @@ TEST_CASE("the CUDA fused path is bitwise the ATen chain at the sampler's real s
 // in the large-M regime where the ATen rotate reference keeps the mma order.
 TEST_CASE("the K=4096 fused rotate+quant kernel is bitwise at block tails and real M") {
   if (!at::cuda::is_available()) return;
-  auto fopts = at::TensorOptions().dtype(at::kChar);
+  auto fopts = at::TensorOptions().dtype(at::kChar).device(at::kCUDA);
+  auto bopts = at::TensorOptions().dtype(at::kBFloat16).device(at::kCUDA);
   const int64_t k = 4096, n = 64;
   for (const int64_t m : {int64_t(1024), int64_t(4154), int64_t(4160), int64_t(8250)}) {
-    at::Tensor x = (at::randn({m, k}) * 3).to(at::kBFloat16).to(at::kCUDA);
+    at::Tensor x = (at::randn({m, k}, bopts) * 3).to(at::kBFloat16);
     at::Tensor h = draw::hadamard_t(256, at::kCUDA, at::kBFloat16);
     at::Tensor q = at::empty({m, k}, fopts.device(at::kCUDA));
     at::Tensor xs = at::empty({m, 1}, at::TensorOptions().dtype(at::kFloat).device(at::kCUDA));
@@ -221,11 +227,12 @@ TEST_CASE("the K=4096 fused rotate+quant kernel is bitwise at block tails and re
 
 TEST_CASE("a non-bf16 CUDA input takes the ATen chain, not the bf16 fused kernels") {
   if (!at::cuda::is_available()) return;
-  auto iopts = at::TensorOptions().dtype(at::kChar);
+  auto iopts = at::TensorOptions().dtype(at::kChar).device(at::kCUDA);
+  auto fopts = at::TensorOptions().dtype(at::kFloat).device(at::kCUDA);
   const int64_t m = 128, k = 512, n = 256;
-  at::Tensor x = at::randn({m, k}).to(at::kCUDA);  // fp32
-  at::Tensor w = at::randint(-127, 128, {n, k}, iopts).to(at::kCUDA);
-  at::Tensor ws = (at::rand({n, 1}) * 0.01).to(at::kCUDA);
+  at::Tensor x = at::randn({m, k}, fopts);  // fp32
+  at::Tensor w = at::randint(-127, 128, {n, k}, iopts);
+  at::Tensor ws = at::rand({n, 1}, fopts) * 0.01;
 
   draw::QuantLinear layer{w, ws, {}, {}, 256, draw::QuantMode::INT8_MM};
   at::Tensor got = layer.forward(x);
@@ -243,9 +250,9 @@ TEST_CASE("a non-bf16 CUDA input takes the ATen chain, not the bf16 fused kernel
   CHECK(at::equal(got, want));
 
   // forward_swiglu on fp32 goes through the same fallback (after the plain ATen activation).
-  at::Tensor x2 = at::randn({m, 2 * k}).to(at::kCUDA);
-  at::Tensor w2 = at::randint(-127, 128, {n, k}, iopts).to(at::kCUDA);
-  at::Tensor ws2 = (at::rand({n, 1}) * 0.01).to(at::kCUDA);
+  at::Tensor x2 = at::randn({m, 2 * k}, fopts);
+  at::Tensor w2 = at::randint(-127, 128, {n, k}, iopts);
+  at::Tensor ws2 = at::rand({n, 1}, fopts) * 0.01;
   draw::QuantLinear layer2{w2, ws2, {}, {}, 256, draw::QuantMode::INT8_MM};
   at::Tensor got2 = layer2.forward_swiglu(x2);
   CHECK_EQ(drawtest::dtype_str(got2.scalar_type()), drawtest::dtype_str(at::kFloat));
@@ -263,12 +270,14 @@ TEST_CASE("a non-bf16 CUDA input takes the ATen chain, not the bf16 fused kernel
 
 TEST_CASE("forward_swiglu folds the activation bitwise at the sampler's real shapes") {
   if (!at::cuda::is_available()) return;
-  auto iopts = at::TensorOptions().dtype(at::kChar);
+  auto iopts = at::TensorOptions().dtype(at::kChar).device(at::kCUDA);
+  auto bopts = at::TensorOptions().dtype(at::kBFloat16).device(at::kCUDA);
+  auto fopts = at::TensorOptions().dtype(at::kFloat).device(at::kCUDA);
   for (const int64_t m : {4148, 8250}) {
     const int64_t k_in = 24576, k_out = 12288, n = 4096;
-    at::Tensor x = (at::randn({m, k_in}) * 3).to(at::kBFloat16).to(at::kCUDA);
-    at::Tensor w = at::randint(-127, 128, {n, k_out}, iopts).to(at::kCUDA);
-    at::Tensor ws = (at::rand({n, 1}) * 0.01).to(at::kCUDA);
+    at::Tensor x = (at::randn({m, k_in}, bopts) * 3).to(at::kBFloat16);
+    at::Tensor w = at::randint(-127, 128, {n, k_out}, iopts);
+    at::Tensor ws = at::rand({n, 1}, fopts) * 0.01;
 
     // The fused chain's q and scale bitwise against swiglu -> rotate_act -> quant_rowwise:
     // this pins the mma rotate against the cuBLAS bmm reduction order directly.
@@ -423,10 +432,9 @@ TEST_CASE("DEQUANT mode reproduces the full-precision linear the TE uses") {
   CHECK(at::equal(got_b, want_b));
 }
 TEST_CASE("pack_qkv's forward is bitwise the three separate q/k/v GEMMs") {
-  const int64_t m = 4148, k = 4096, n = 4096;
-  at::Tensor x_cpu = (at::randn({m, k}) * 3).to(at::kBFloat16);
-  std::vector<draw::QuantLinear> parts;
+  const int64_t k = 4096, n = 4096;
   auto iopts = at::TensorOptions().dtype(at::kChar);
+  std::vector<draw::QuantLinear> parts;
   for (int i = 0; i < 3; i++) {
     at::Tensor w = at::randint(-127, 128, {n, k}, iopts);
     at::Tensor s = at::rand({n, 1}) * 0.01;
@@ -439,16 +447,24 @@ TEST_CASE("pack_qkv's forward is bitwise the three separate q/k/v GEMMs") {
   CHECK_EQ(packed.group, 256);
   CHECK(packed.mode == draw::QuantMode::INT8_MM);
 
-  // CPU chain: per-column exact integers plus elementwise rescale, so packing may not
-  // move a single bit there either.
+  // CPU route at a small shape: per-column exact integers plus elementwise rescale, so
+  // packing may not move a single bit there either. (The property is shape-independent;
+  // the sampler's real M belongs to the CUDA leg below - the CPU _int_mm at M=4148 was
+  // tens of seconds of dead compute per gate run.)
+  const int64_t cm = 128;
+  at::Tensor x_cpu = (at::randn({cm, k}) * 3).to(at::kBFloat16);
   at::Tensor got_cpu = packed.forward(x_cpu);
   at::Tensor want_cpu = at::cat({parts[0].forward(x_cpu), parts[1].forward(x_cpu),
                                  parts[2].forward(x_cpu)}, -1);
-  CHECK(sizes(got_cpu) == std::vector<int64_t>({m, 3 * n}));
+  CHECK(sizes(got_cpu) == std::vector<int64_t>({cm, 3 * n}));
   CHECK(at::equal(got_cpu, want_cpu));
 
   if (!at::cuda::is_available()) return;
-  at::Tensor x = x_cpu.to(at::kCUDA);
+  // Real sampler shape on the CUDA route, randoms born on the device.
+  auto copts = at::TensorOptions().dtype(at::kChar).device(at::kCUDA);
+  auto bopts = at::TensorOptions().dtype(at::kBFloat16).device(at::kCUDA);
+  const int64_t m = 4148;
+  at::Tensor x = (at::randn({m, k}, bopts) * 3).to(at::kBFloat16);
   for (auto &p : parts) {
     p.w = p.w.to(at::kCUDA);
     p.w_scale = p.w_scale.to(at::kCUDA);
@@ -462,7 +478,9 @@ TEST_CASE("pack_qkv's forward is bitwise the three separate q/k/v GEMMs") {
 }
 TEST_CASE("scaled_mm_bf16's fused epilogue is bitwise the two-kernel lt path") {
   if (!at::cuda::is_available()) return;
-  auto iopts = at::TensorOptions().dtype(at::kChar);
+  auto iopts = at::TensorOptions().dtype(at::kChar).device(at::kCUDA);
+  auto bopts = at::TensorOptions().dtype(at::kBFloat16).device(at::kCUDA);
+  auto fopts = at::TensorOptions().dtype(at::kFloat).device(at::kCUDA);
   // The sampler's real shapes: packed qkv N=12288, gate_up N=24576 (both the M=4148
   // bench shape and the M=4096 txt2img target shape), mlp out K=12288, plus one small
   // shape off the tile boundaries.
@@ -473,9 +491,9 @@ TEST_CASE("scaled_mm_bf16's fused epilogue is bitwise the two-kernel lt path") {
                             std::make_tuple(int64_t(4148), int64_t(12288), int64_t(4096)),
                             std::make_tuple(int64_t(128), int64_t(512), int64_t(256))}) {
     const auto [m, k, n] = shape;
-    at::Tensor x = (at::randn({m, k}) * 3).to(at::kBFloat16).to(at::kCUDA);
-    at::Tensor w = at::randint(-127, 128, {n, k}, iopts).to(at::kCUDA);
-    at::Tensor ws = (at::rand({n, 1}) * 0.01).to(at::kCUDA);
+    at::Tensor x = (at::randn({m, k}, bopts) * 3).to(at::kBFloat16);
+    at::Tensor w = at::randint(-127, 128, {n, k}, iopts);
+    at::Tensor ws = at::rand({n, 1}, fopts) * 0.01;
     // The exact reference: ATen quantize -> int8_mm -> fp32 rescale -> bf16.
     at::Tensor x_rot = draw::rotate_act(x, draw::hadamard(256, at::kCUDA, at::kBFloat16));
     at::Tensor q, xs;

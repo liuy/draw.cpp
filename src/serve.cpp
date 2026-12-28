@@ -78,7 +78,7 @@ std::string base64(const std::vector<uint8_t> &raw) {
     out += table[(v >> 18) & 63];
     out += table[(v >> 12) & 63];
     out += table[(v >> 6) & 63];
-    out += "=";
+    out += '=';
   }
   return out;
 }
@@ -103,7 +103,8 @@ struct GenRequest {
 };
 
 /** D6's validation table; a violation becomes a 400 with OpenAI's error shape. */
-std::string validate(const GenRequest &r) {
+std::string validate(const GenRequest &r) {  // NOLINT(modernize-use-string-view): the
+  // result flows into error_json(std::string), which would copy the view anyway
   if (r.prompt.empty()) return "prompt is required";
   if (r.width < 256 || r.width > 2048 || r.width % 16) return "width must be in [256, 2048] and a multiple of 16";
   if (r.height < 256 || r.height > 2048 || r.height % 16) return "height must be in [256, 2048] and a multiple of 16";
@@ -267,19 +268,21 @@ int serve(const std::string &models_dir, const std::string &tokenizer_dir,
   });
 
   // An escaped handler exception becomes the D6 error object, not a bare 500.
-  http.set_exception_handler([](const httplib::Request &, httplib::Response &res,
-                                std::exception_ptr ep) {
-    std::string message = "internal error";
-    try {
-      if (ep) std::rethrow_exception(ep);
-    } catch (const std::exception &e) {
-      message = e.what();
-    } catch (...) {
-    }
-    log_line("handler exception: " + message);
-    res.status = 500;
-    res.set_content(error_json(message, "internal_error").dump(), "application/json");
-  });
+  http.set_exception_handler(
+      [](const httplib::Request&, httplib::Response& res, const std::exception_ptr &ep) {
+        std::string message = "internal error";
+        try {
+          if (ep)
+            std::rethrow_exception(ep);
+        } catch (const std::exception &e) {
+          message = e.what();
+        } catch (...) {  // NOLINT(bugprone-empty-catch): non-std exceptions leave the
+          // message empty on purpose; the log line still records that a handler failed.
+        }
+        log_line("handler exception: " + message);
+        res.status = 500;
+        res.set_content(error_json(message, "internal_error").dump(), "application/json");
+      });
 
   http.set_logger([](const httplib::Request &req, const httplib::Response &res) {
     log_line(req.method + " " + req.path + " -> " + std::to_string(res.status) +

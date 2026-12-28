@@ -130,19 +130,22 @@ TEST_CASE("o1 chat-template token ids match the reference tokenizer") {
 }
 
 TEST_CASE("the MRoPE position ids match the reference conditioning bitwise") {
-  at::Tensor want = fixture("cond.safetensors").load("position_ids").to(at::kLong).cuda().squeeze(0);
-  REQUIRE(want.sizes() == std::vector<int64_t>({3, 4127}));
   const nlohmann::json meta = drawtest::load_json("hidream_o1/tokens.json");
+  at::Tensor want = fixture("cond.safetensors").load("position_ids").to(at::kLong).cuda().squeeze(0);
+  const int64_t total = meta["total_len"].get<int64_t>();
+  REQUIRE(want.sizes() == std::vector<int64_t>({3, total}));
   const int64_t txt = meta["txt_len"].get<int64_t>();
-  at::Tensor got = draw::o1_position_ids(txt, 64, 64, want.device());
+  const int64_t grid = meta["size"].get<int64_t>() / 32;
+  at::Tensor got = draw::o1_position_ids(txt, grid, grid, want.device());
   CHECK(got.equal(want));
 }
 
 TEST_CASE("the normal scheduler sigmas match the reference schedule bitwise") {
   const nlohmann::json meta = drawtest::load_json("hidream_o1/tokens.json");
+  const int steps = meta["steps"].get<int>();
   const std::vector<double> want = json_sigmas(meta);
-  REQUIRE(want.size() == 29);
-  const std::vector<double> got = draw::normal_sigmas(3.0, 28);
+  REQUIRE(want.size() == static_cast<size_t>(steps) + 1);
+  const std::vector<double> got = draw::normal_sigmas(3.0, steps);
   REQUIRE(got.size() == want.size());
   for (size_t i = 0; i < want.size(); i++) {
     CHECK_MESSAGE(got[i] == want[i], "sigma[" << i << "] " << got[i] << " != " << want[i]);
@@ -150,16 +153,18 @@ TEST_CASE("the normal scheduler sigmas match the reference schedule bitwise") {
 }
 
 TEST_CASE("one cold DiT forward matches ComfyUI's step capture bitwise and fills the KV cache") {
-  const std::vector<double> sigmas = json_sigmas(drawtest::load_json("hidream_o1/tokens.json"));
+  const nlohmann::json meta = drawtest::load_json("hidream_o1/tokens.json");
+  const int64_t size = meta["size"].get<int64_t>();
+  const std::vector<double> sigmas = json_sigmas(meta);
   draw::SafeFile &fx = fixture("dit_steps.safetensors");
   at::Tensor x = fx.load("x0").to(at::kBFloat16).cuda();
   at::Tensor t = fx.load("t0").cuda();
-  REQUIRE(x.sizes() == std::vector<int64_t>({1, 3, 2048, 2048}));
+  REQUIRE(x.sizes() == std::vector<int64_t>({1, 3, size, size}));
   REQUIRE(drawtest::dtype_str(t.scalar_type()) == "Float");
 
   draw::O1Cache cache;
   at::Tensor out = dit().forward(x, t, cond().tokens, cond().position_ids, cond().ar_len, &cache);
-  REQUIRE(out.sizes() == std::vector<int64_t>({1, 3, 2048, 2048}));
+  REQUIRE(out.sizes() == std::vector<int64_t>({1, 3, size, size}));
   REQUIRE(cache.valid);
   REQUIRE(cache.cache_len == cond().ar_len);
   CHECK(out.cpu().to(at::kFloat).equal(fx.load("out0")));
@@ -194,6 +199,8 @@ TEST_CASE("one cold DiT forward matches ComfyUI's step capture bitwise and fills
 
 TEST_CASE("the 28-step LCM loop from the fixture noise lands on the reference latent bitwise") {
   const nlohmann::json meta = drawtest::load_json("hidream_o1/tokens.json");
+  const int steps = meta["steps"].get<int>();
+  const int64_t size = meta["size"].get<int64_t>();
   const std::vector<double> sigmas = json_sigmas(meta);
   draw::SafeFile &fx = fixture("dit_steps.safetensors");
   at::Tensor noise = fx.load("noise").cuda();
@@ -216,14 +223,15 @@ TEST_CASE("the 28-step LCM loop from the fixture noise lands on the reference la
   };
   at::Tensor latent = draw::sample_lcm(denoise, noise, sigmas, 7, meta["noise_scale"].get<double>(),
                                        meta["clip_std"].get<double>(), at::Device(at::kCUDA));
-  REQUIRE(calls == 28);
-  REQUIRE(latent.sizes() == std::vector<int64_t>({1, 3, 2048, 2048}));
+  REQUIRE(calls == steps);
+  REQUIRE(latent.sizes() == std::vector<int64_t>({1, 3, size, size}));
 
   // The evolved state must ride the reference's per-step x bitwise (step_x fixtures at
-  // 0/1/2/27 pin the loop; the noise draw order pins the rest through them).
+  // 0/1/2/last pin the loop; the noise draw order pins the rest through them).
   int first_bad = -1;
   double first_err = 0.0;
-  for (const int s : {0, 1, 2, 27}) {
+  for (const int s : std::vector<int>{0, 1, 2, steps - 1}) {
+    if (s >= steps) continue;  // the 2-step anchor has no step 2
     at::Tensor want = fx.load("step_x" + std::to_string(s));
     if (!step_x[static_cast<size_t>(s)].equal(want)) {
       if (first_bad < 0) {
@@ -242,8 +250,7 @@ TEST_CASE("the 28-step LCM loop from the fixture noise lands on the reference la
   // VAEDecode -> SaveImage on the pixel-space checkpoint, through the pipeline's own
   // conversion (o1_pixels): the bf16 vae_dtype detour, the identity decode, sd.py:540's
   // process_output, then SaveImage's truncate at compress_level 4 with the API-graph
-  // tEXt chunk - the klein PNG family. The gate is the anchor file byte for byte
-  // (md5 83b38ec70b601c4b2640b5e4b2f43b0e).
+  // tEXt chunk - the klein PNG family. The gate is the anchor file byte for byte.
   at::Tensor img = draw::o1_pixels(latent.cpu());
   std::ifstream prompt_txt(drawtest::fixture_path("hidream_o1/png_prompt.txt"),
                            std::ios::binary);
@@ -253,9 +260,10 @@ TEST_CASE("the 28-step LCM loop from the fixture noise lands on the reference la
   std::vector<uint8_t> png = draw::encode_png(
       img, 4, /*truncate=*/true, {{"prompt", prompt_meta}});
   MESSAGE("png bytes " << png.size());
-  std::ifstream anchor("/home/yliu/repos/ComfyUI-ref/anchors_o1/o1_int8_s7.png",
-                       std::ios::binary);
-  REQUIRE_MESSAGE(anchor, "anchor PNG missing: anchors_o1/o1_int8_s7.png");
+  const std::string anchor_path =
+      meta.value("anchor_png", std::string("/home/yliu/repos/ComfyUI-ref/anchors_o1/o1_int8_s7.png"));
+  std::ifstream anchor(anchor_path, std::ios::binary);
+  REQUIRE_MESSAGE(anchor, "anchor PNG missing: " << anchor_path);
   std::vector<uint8_t> want_png((std::istreambuf_iterator<char>(anchor)),
                                 std::istreambuf_iterator<char>());
   size_t png_bad = want_png.size();
@@ -404,12 +412,16 @@ TEST_CASE("one i2i cold forward matches ComfyUI's step capture bitwise and fills
 
 TEST_CASE("the i2i 28-step LCM loop lands on the edit-mode anchor latent and PNG bitwise") {
   const nlohmann::json meta = drawtest::load_json("hidream_o1_i2i/tokens.json");
+  const int steps = meta["steps"].get<int>();
+  const int64_t size = meta["size"].get<int64_t>();
   const std::vector<double> sigmas = json_sigmas(meta);
   draw::SafeFile &fx = i2i_fixture("dit_steps.safetensors");
   const I2iCond &c = i2i_cond();
   at::Tensor noise = fx.load("noise").cuda();
-  // Same seed and target shape as t2i: the draw must be the identical tensor.
-  CHECK(noise.equal(fixture("dit_steps.safetensors").load("noise").cuda()));
+  // The fixture noise must be prepare_noise(seed 7) of this anchor's own target shape -
+  // shape-independent statement (the 2-step anchor's t2i and i2i sizes differ, so the
+  // old same-tensor cross-check only held for the full set).
+  CHECK(noise.equal(draw::make_noise(7, noise.sizes()).cuda()));
 
   at::Tensor image_embeds = dit().vision_embeds(c.pixel_values, c.grid);
   draw::O1Cache cache;
@@ -427,12 +439,13 @@ TEST_CASE("the i2i 28-step LCM loop lands on the edit-mode anchor latent and PNG
   at::Tensor latent = draw::sample_lcm(denoise, noise, sigmas, 7,
                                        meta["noise_scale"].get<double>(),
                                        meta["clip_std"].get<double>(), at::Device(at::kCUDA));
-  REQUIRE(calls == 28);
-  REQUIRE(latent.sizes() == std::vector<int64_t>({1, 3, 2048, 2048}));
+  REQUIRE(calls == steps);
+  REQUIRE(latent.sizes() == std::vector<int64_t>({1, 3, size, size}));
 
   int first_bad = -1;
   double first_err = 0.0;
-  for (const int s : {0, 1, 2, 27}) {
+  for (const int s : std::vector<int>{0, 1, 2, steps - 1}) {
+    if (s >= steps) continue;  // the 2-step anchor has no step 2
     at::Tensor want = fx.load("step_x" + std::to_string(s));
     if (!step_x[static_cast<size_t>(s)].equal(want)) {
       if (first_bad < 0) {
@@ -459,9 +472,10 @@ TEST_CASE("the i2i 28-step LCM loop lands on the edit-mode anchor latent and PNG
   std::vector<uint8_t> png = draw::encode_png(
       img, 4, /*truncate=*/true, {{"prompt", prompt_meta}});
   MESSAGE("png bytes " << png.size());
-  std::ifstream anchor("/home/yliu/repos/ComfyUI-ref/anchors_o1/o1_i2i_int8_s7.png",
-                       std::ios::binary);
-  REQUIRE_MESSAGE(anchor, "anchor PNG missing: anchors_o1/o1_i2i_int8_s7.png");
+  const std::string anchor_path =
+      meta.value("anchor_png", std::string("/home/yliu/repos/ComfyUI-ref/anchors_o1/o1_i2i_int8_s7.png"));
+  std::ifstream anchor(anchor_path, std::ios::binary);
+  REQUIRE_MESSAGE(anchor, "anchor PNG missing: " << anchor_path);
   std::vector<uint8_t> want_png((std::istreambuf_iterator<char>(anchor)),
                                 std::istreambuf_iterator<char>());
   size_t png_bad = want_png.size();
@@ -473,7 +487,6 @@ TEST_CASE("the i2i 28-step LCM loop lands on the edit-mode anchor latent and PNG
       }
     }
   }
-  MESSAGE("png first divergence at " << png_bad << " of " << want_png.size()
-                                     << " (anchor md5 0f62ee6aabe92f4e07f112f5f6f5791d)");
+  MESSAGE("png first divergence at " << png_bad << " of " << want_png.size());
   CHECK(png_bad == want_png.size());
 }

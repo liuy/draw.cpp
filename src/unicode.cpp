@@ -56,12 +56,12 @@ bool in_ranges(const CodepointRange (&ranges)[N], uint32_t cp) {
 constexpr uint32_t kHangulFirst = 0xAC00, kLeadFirst = 0x1100, kVowelFirst = 0x1161, kTrailFirst = 0x11A7;
 constexpr uint32_t kLeads = 19, kVowels = 21, kTrails = 28, kSyllables = kLeads * kVowels * kTrails;
 
-bool has(uint8_t since, UnicodeVersion version) { return since <= (uint8_t) version; }
+bool has(uint8_t since, UnicodeVersion version) { return since <= static_cast<uint8_t>(version); }
 
 int combining_class(uint32_t cp, UnicodeVersion version) {
     const auto * end = std::end(kCombiningClasses);
     const auto * it = std::upper_bound(std::begin(kCombiningClasses), end, cp,
-                                       [](uint32_t c, const CombiningClassRange & r) { return c < r.first; });
+                                       [](uint32_t c, const CombiningClassRange &r) { return c < r.first; });
     if (it == std::begin(kCombiningClasses)) return 0;
     --it;
     return cp <= it->last && has(it->since, version) ? it->combining_class : 0;
@@ -78,7 +78,7 @@ void decompose(uint32_t cp, bool compatibility, UnicodeVersion version, std::vec
     }
     const auto * end = std::end(kDecompositions);
     const auto * it = std::lower_bound(std::begin(kDecompositions), end, cp,
-                                       [](const Decomposition & d, uint32_t c) { return d.code_point < c; });
+                                       [](const Decomposition &d, uint32_t c) { return d.code_point < c; });
     if (it == end || it->code_point != cp || !has(it->since, version) || (it->compatibility && !compatibility)) {
         out.push_back(cp);
         return;
@@ -99,13 +99,13 @@ uint32_t compose(uint32_t a, uint32_t b, UnicodeVersion version) {
     }
     const auto * end = std::end(kCompositions);
     const auto * it = std::lower_bound(std::begin(kCompositions), end, std::make_pair(a, b),
-                                       [](const Composition & c, const std::pair<uint32_t, uint32_t> & k) {
+                                       [](const Composition &c, const std::pair<uint32_t, uint32_t> &k) {
                                            return c.first < k.first || (c.first == k.first && c.second < k.second);
                                        });
     return it != end && it->first == a && it->second == b && has(it->since, version) ? it->composite : 0;
 }
 
-std::vector<uint32_t> normalize(const std::vector<uint32_t> & text, bool compatibility, UnicodeVersion version) {
+std::vector<uint32_t> normalize(const std::vector<uint32_t> &text, bool compatibility, UnicodeVersion version) {
     std::vector<uint32_t> d;
     for (uint32_t cp : text) decompose(cp, compatibility, version, d);
     const auto lower_class = [version](uint32_t a, uint32_t b) { return combining_class(a, version) < combining_class(b, version); };
@@ -117,7 +117,8 @@ std::vector<uint32_t> normalize(const std::vector<uint32_t> & text, bool compati
         }
         size_t j = i;
         while (j < d.size() && combining_class(d[j], version) != 0) j++;
-        std::stable_sort(d.begin() + (std::ptrdiff_t) i, d.begin() + (std::ptrdiff_t) j, lower_class);
+        std::stable_sort(d.begin() + static_cast<std::ptrdiff_t>(i),
+                         d.begin() + static_cast<std::ptrdiff_t>(j), lower_class);
         i = j;
     }
     std::vector<uint32_t> out;
@@ -149,7 +150,7 @@ constexpr uint32_t kCapitalSigma = 0x3A3, kSmallSigma = 0x3C3, kFinalSigma = 0x3
  * Whether the capital sigma at `i` of `text` is a final sigma, as handle_capital_sigma() of CPython's unicodeobject.c
  * decides: a cased character before it and none after it, each the first that is not case-ignorable.
  */
-bool final_sigma(const std::vector<uint32_t> & text, size_t i) {
+bool final_sigma(const std::vector<uint32_t> &text, size_t i) {
     size_t before = i;
     while (before > 0 && in_ranges(kCaseIgnorable, text[before - 1])) before--;
     if (before == 0 || !in_ranges(kCased, text[before - 1])) return false;
@@ -160,22 +161,22 @@ bool final_sigma(const std::vector<uint32_t> & text, size_t i) {
 
 }  // namespace
 
-std::vector<uint32_t> nfc(const std::vector<uint32_t> & text, UnicodeVersion version) {
+std::vector<uint32_t> nfc(const std::vector<uint32_t> &text, UnicodeVersion version) {
     return normalize(text, false, version);
 }
 
-std::vector<uint32_t> nfkc(const std::vector<uint32_t> & text, UnicodeVersion version) {
+std::vector<uint32_t> nfkc(const std::vector<uint32_t> &text, UnicodeVersion version) {
     return normalize(text, true, version);
 }
 
 bool python_space(uint32_t cp) {
-    for (const CodepointRange & r : kWhitespace) {
+    for (const CodepointRange &r : kWhitespace) {
         if (cp >= r.first && cp <= r.last) return true;
     }
     return false;
 }
 
-std::vector<uint32_t> python_lower(const std::vector<uint32_t> & text) {
+std::vector<uint32_t> python_lower(const std::vector<uint32_t> &text) {
     std::vector<uint32_t> out;
     out.reserve(text.size());
     for (size_t i = 0; i < text.size(); i++) {
@@ -186,7 +187,7 @@ std::vector<uint32_t> python_lower(const std::vector<uint32_t> & text) {
         }
         const auto * end = std::end(kLowercase);
         const auto * it = std::lower_bound(std::begin(kLowercase), end, cp,
-                                           [](const CaseMapping & m, uint32_t c) { return m.code_point < c; });
+                                           [](const CaseMapping &m, uint32_t c) { return m.code_point < c; });
         if (it == end || it->code_point != cp) {
             out.push_back(cp);
             continue;
@@ -196,12 +197,12 @@ std::vector<uint32_t> python_lower(const std::vector<uint32_t> & text) {
     return out;
 }
 
-std::vector<uint32_t> python_casefold(const std::vector<uint32_t> & text) {
+std::vector<uint32_t> python_casefold(const std::vector<uint32_t> &text) {
     std::vector<uint32_t> out;
     out.reserve(text.size());
     for (uint32_t cp : text) {
         const auto * end = std::end(kCasefold);
-        const auto * it = std::lower_bound(std::begin(kCasefold), end, cp, [](const CaseMapping & m, uint32_t c) { return m.code_point < c; });
+        const auto * it = std::lower_bound(std::begin(kCasefold), end, cp, [](const CaseMapping &m, uint32_t c) { return m.code_point < c; });
         if (it == end || it->code_point != cp) {
             out.push_back(cp);
             continue;

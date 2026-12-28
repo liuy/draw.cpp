@@ -92,7 +92,7 @@ int n_alignment(const at::Tensor &a) {
   return (a.is_cuda() && cuda_is_turing(a.device().index())) ? 32 : 8;
 }
 
-int round_up(int value, int alignment) { return ((value + alignment - 1) / alignment) * alignment; }
+int64_t round_up(int64_t value, int64_t alignment) { return ((value + alignment - 1) / alignment) * alignment; }
 
 at::Tensor pad_rows(const at::Tensor &t, int64_t rows) {
   if (rows == 0) return t;
@@ -161,8 +161,8 @@ std::pair<at::Tensor, at::Tensor> quant_rowwise(const at::Tensor &x) {
   // quantization.py:873-876. max(|row|) equals max(|row min|, |row max|) because abs is
   // exact in this dtype, so one aminmax reduction replaces abs()+amax() and their two
   // extra full-tensor passes without moving a single value.
-  at::Tensor mn, mx;
-  std::tie(mn, mx) = at::aminmax(x, -1, /*keepdim=*/true);
+
+  auto [mn, mx] = at::aminmax(x, -1, /*keepdim=*/true);
   at::Tensor abs_max = at::clamp_min(at::abs(mn), at::abs(mx));
   at::Tensor scale = (abs_max.to(at::kFloat) / 127.0).clamp_min(1e-30);
   // _int8_scale_for_math: the division happens in x's dtype, with the fp32 scale cast down
@@ -190,7 +190,7 @@ at::Tensor int8_mm(const at::Tensor &a, const at::Tensor &bT) {
   const int64_t padded_m = ap.is_cuda() ? round_up(std::max<int64_t>(orig_m, 32), 32) : orig_m;
   ap = pad_rows(ap, padded_m - orig_m);
 
-  const int64_t padded_k = ((k + 7) / 8) * 8;
+  const int64_t padded_k = ((k + 7) / 8) * int64_t{8};
   if (padded_k != k) {
     ap = pad_cols(ap, padded_k - k);
     bp = pad_rows(bp, padded_k - k);
@@ -327,7 +327,7 @@ bool build_plan(LtState &state, LtState::Plan &plan, int64_t m, int64_t k, int64
 
 void lt_matmul(int64_t m, int64_t k, int64_t n, const void *a, const void *w, void *out) {
   LtState &state = lt_state();
-  std::lock_guard<std::mutex> lock(state.mu);
+  std::scoped_lock lock(state.mu);
   const auto key = std::make_tuple(m, k, n);
   auto it = state.plans.find(key);
   if (it == state.plans.end()) {
@@ -336,7 +336,7 @@ void lt_matmul(int64_t m, int64_t k, int64_t n, const void *a, const void *w, vo
       throw std::runtime_error("no cuBLASLt int8 algo for shape " + std::to_string(m) + "x" +
                                std::to_string(k) + "x" + std::to_string(n));
     }
-    it = state.plans.emplace(key, std::move(plan)).first;
+    it = state.plans.emplace(key, plan).first;
   }
   LtState::Plan &plan = it->second;
   const int32_t one = 1, zero = 0;
@@ -556,8 +556,9 @@ at::Tensor QuantLinear::forward(const at::Tensor &x) const {
   // The bias enters after the bf16 rescale in the reference's own dtype (int8_linear's
   // tail add), so the int8 branches below funnel through this one call site. DEQUANT's
   // reference is a plain linear instead: its bias rides inside the addmm.
-  const auto finish = [this, n](at::Tensor out) {
-    if (bias.defined()) out = out + bias.reshape({1, -1});
+  const auto finish = [this](at::Tensor out) {
+    if (bias.defined())
+      out = out + bias.reshape({1, -1});
     return out;
   };
 
@@ -571,8 +572,8 @@ at::Tensor QuantLinear::forward(const at::Tensor &x) const {
   // same guard as forward_swiglu.
   if (!x.is_cuda() || x.scalar_type() != at::kBFloat16) {
     at::Tensor x_rot = rotate_act(x.reshape({-1, k}), hadamard(group, x.device(), x.scalar_type()));
-    at::Tensor q, x_scale;
-    std::tie(q, x_scale) = quant_rowwise(x_rot);
+
+    auto [q, x_scale] = quant_rowwise(x_rot);
     at::Tensor result = int8_gemm_lt(q, w);
     at::Tensor out = (result.to(at::kFloat) * (x_scale * w_scale.reshape({1, -1}))).to(x.dtype());
     std::vector<int64_t> out_shape = x.sizes().vec();

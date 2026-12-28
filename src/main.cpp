@@ -34,12 +34,17 @@ using draw::GenArgs;
 const char *kDefaultModelsDir = "/home/yliu/apps/ComfyUI";
 
 std::string models_dir(const std::string &flag) {
-  // Distribution layout first: a ./models directory ships the weights with the binaries.
-  struct stat st = {};
-  if (::stat("models", &st) == 0 && S_ISDIR(st.st_mode)) return "models";
+  // Explicit overrides always win (same rule as the CLI flags): a named tree is a
+  // statement of intent, and the ./models staging tree this repo keeps must not
+  // shadow it - that tree carries only part of the weights (the flux3/O1 downloads),
+  // so a shadowed override makes the qwen21 pipeline fail to open its TE.
   if (!flag.empty()) return flag;
   const char *env = std::getenv("DRAW_MODELS_DIR");
-  return env && *env ? env : kDefaultModelsDir;
+  if (env && *env) return env;
+  // Distribution layout: a ./models directory ships the weights with the binaries.
+  struct stat st = {};
+  if (::stat("models", &st) == 0 && S_ISDIR(st.st_mode)) return "models";
+  return kDefaultModelsDir;
 }
 
 std::string tokenizer_dir(const std::string &models) { return models + "/comfy/text_encoders/qwen25_tokenizer"; }
@@ -106,7 +111,7 @@ void cmd_info(const std::string &models) {
       "VRAM budget (peak = one component): TE stream <3 GB, DiT ~9 GB, VAE ~3 GB\n");
 }
 
-void cmd_gen(GenArgs a) {
+void cmd_gen(const GenArgs &a) {
   draw::set_cuda_graph_enabled(a.cuda_graph);
   draw::SampleParams p;
   p.prompt = a.prompt;
@@ -154,7 +159,7 @@ void cmd_gen(GenArgs a) {
               r.sample_ms / 1000.0 / std::max(1, a.steps), r.vae_ms, a.out.c_str());
 }
 
-void cmd_dump_tokens(GenArgs a, const nlohmann::json &prompts, const std::string &models) {
+void cmd_dump_tokens(const GenArgs &a, const nlohmann::json &prompts, const std::string &models) {
   draw::Qwen2Tokenizer tok(tokenizer_dir(models));
   nlohmann::json out;
   out["positive"] = draw::tokenize_prompt(tok, prompts["prompt"]);
@@ -165,7 +170,7 @@ void cmd_dump_tokens(GenArgs a, const nlohmann::json &prompts, const std::string
   std::printf("wrote %s/tokens.json\n", a.out_dir.c_str());
 }
 
-void cmd_dump_te(GenArgs a, const nlohmann::json &prompts, const std::string &models) {
+void cmd_dump_te(const GenArgs &a, const nlohmann::json &prompts, const std::string &models) {
   const std::string m = models_dir(a.models);
   draw::SafeFile wf(draw::weights_root(m) + "/text_encoders/qwen3vl_8b_int8_convrot.safetensors");
   draw::TEConfig cfg;
@@ -181,7 +186,7 @@ void cmd_dump_te(GenArgs a, const nlohmann::json &prompts, const std::string &mo
   std::printf("wrote %s/te.safetensors\n", a.out_dir.c_str());
 }
 
-void cmd_dump_dit(GenArgs a, const nlohmann::json &prompts, const std::string &models) {
+void cmd_dump_dit(const GenArgs &a, const nlohmann::json &prompts, const std::string &models) {
   draw::set_cuda_graph_enabled(a.cuda_graph);
   const std::string m = models_dir(a.models);
   const std::string root = draw::weights_root(m);
@@ -214,7 +219,7 @@ void cmd_dump_dit(GenArgs a, const nlohmann::json &prompts, const std::string &m
   std::printf("wrote %s/dit_step.safetensors\n", a.out_dir.c_str());
 }
 
-void cmd_dump_vae(GenArgs a, const std::string &models) {
+void cmd_dump_vae(const GenArgs &a, const std::string &models) {
   const std::string m = models_dir(a.models);
   draw::SafeFile f(draw::weights_root(m) + "/vae/qwen_image_2.1_vae_bf16.safetensors");
   draw::VAEConfig cfg;
@@ -227,7 +232,7 @@ void cmd_dump_vae(GenArgs a, const std::string &models) {
   std::printf("wrote %s/vae.safetensors\n", a.out_dir.c_str());
 }
 
-void cmd_dump_sample(GenArgs a, const nlohmann::json &prompts, const std::string &models) {
+void cmd_dump_sample(const GenArgs &a, const nlohmann::json &prompts, const std::string &models) {
   draw::set_cuda_graph_enabled(a.cuda_graph);
   draw::SampleParams p;
   p.prompt = prompts["prompt"];

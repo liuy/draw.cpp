@@ -72,11 +72,10 @@ class Qwen3VLVisionModel {
   /** FP32Cast: the TE family's tower (weights upcast to fp32, plain merger linears).
    *  NativeBf16: the HiDream-O1 tower - bf16 weights, the merger's fc1/fc2 loaded as
    *  int8 convrot QuantLinears (model.visual.merger.* in the O1 checkpoint). */
-  Qwen3VLVisionModel(const VisionConfig &cfg, at::Device device, const SafeFile &weights,
-                     VisionLoad load = VisionLoad::FP32Cast,
-                     QuantMode qmode = QuantMode::INT8_MM);
+     Qwen3VLVisionModel(VisionConfig cfg, at::Device device, const SafeFile &weights,
+                      VisionLoad load = VisionLoad::FP32Cast, QuantMode qmode = QuantMode::INT8_MM);
 
-  VisionOutput forward(const at::Tensor &patches, const at::Tensor &grid) const;
+     VisionOutput forward(const at::Tensor &patches, const at::Tensor &grid) const;
 
  private:
   at::Tensor deepstack_merger(int i, const at::Tensor &x) const;

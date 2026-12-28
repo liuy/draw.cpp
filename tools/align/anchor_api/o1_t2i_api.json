@@ -1,0 +1,131 @@
+{
+ "6": {
+  "class_type": "CheckpointLoaderSimple",
+  "inputs": {
+   "ckpt_name": "hidream_o1_image_dev_int8_convrot.safetensors"
+  }
+ },
+ "7": {
+  "class_type": "CLIPTextEncode",
+  "inputs": {
+   "clip": [
+    "6",
+    1
+   ],
+   "text": "a cute red fox sitting in a snowy pine forest, soft morning light, detailed fur, photorealistic"
+  }
+ },
+ "8": {
+  "class_type": "CLIPTextEncode",
+  "inputs": {
+   "clip": [
+    "6",
+    1
+   ],
+   "text": ""
+  }
+ },
+ "10": {
+  "class_type": "ModelNoiseScale",
+  "inputs": {
+   "model": [
+    "6",
+    0
+   ],
+   "noise_scale": 7.6
+  }
+ },
+ "11": {
+  "class_type": "BasicScheduler",
+  "inputs": {
+   "model": [
+    "10",
+    0
+   ],
+   "scheduler": "normal",
+   "steps": 2,
+   "denoise": 1.0
+  }
+ },
+ "12": {
+  "class_type": "SamplerLCM",
+  "inputs": {
+   "s_noise": 1.0,
+   "s_noise_end": 1.0,
+   "noise_clip_std": 2.5
+  }
+ },
+ "13": {
+  "class_type": "EmptyHiDreamO1LatentImage",
+  "inputs": {
+   "width": 1024,
+   "height": 1024,
+   "batch_size": 1
+  }
+ },
+ "14": {
+  "class_type": "SamplerCustom",
+  "inputs": {
+   "model": [
+    "10",
+    0
+   ],
+   "add_noise": true,
+   "noise_seed": 7,
+   "cfg": 1.0,
+   "positive": [
+    "7",
+    0
+   ],
+   "negative": [
+    "8",
+    0
+   ],
+   "sampler": [
+    "12",
+    0
+   ],
+   "sigmas": [
+    "11",
+    0
+   ],
+   "latent_image": [
+    "13",
+    0
+   ]
+  }
+ },
+ "15": {
+  "class_type": "VAEDecode",
+  "inputs": {
+   "samples": [
+    "14",
+    0
+   ],
+   "vae": [
+    "6",
+    2
+   ]
+  }
+ },
+ "16": {
+  "class_type": "SaveImage",
+  "inputs": {
+   "images": [
+    "15",
+    0
+   ],
+   "filename_prefix": "o1_int8_s7_fast2"
+  }
+ },
+ "17": {
+  "class_type": "SaveLatent",
+  "inputs": {
+   "samples": [
+    "14",
+    0
+   ],
+   "filename_prefix": "o1_int8_s7_fast2_latent"
+  }
+ }
+}

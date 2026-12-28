@@ -12,6 +12,8 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <utility>
+#include <utility>
 #include <vector>
 
 #include <c10/cuda/CUDACachingAllocator.h>
@@ -224,7 +226,7 @@ GenResult Pipeline::generate_flux3(const SampleParams &params) {
   const draw::Flux3Prompt neg = flux3_tokenize(tok_, params.negative);
   const auto real_mask = [](const Flux3Prompt &p) {
     std::vector<int8_t> m(p.ids.size(), 0);
-    for (int64_t i = 0; i < p.real_len && i < static_cast<int64_t>(m.size()); i++) {
+    for (int64_t i = 0; i < p.real_len && std::cmp_less(i, m.size()); i++) {
       m[static_cast<size_t>(i)] = 1;
     }
     return m;
@@ -247,13 +249,15 @@ GenResult Pipeline::generate_flux3(const SampleParams &params) {
     const int64_t w0 = img.size(2), h0 = img.size(1);
     // python round() is banker's rounding; nearbyint matches it at the .5 boundary.
     const auto py_round = [](double v) { return static_cast<int64_t>(std::nearbyint(v)); };
-    const double scale_by = std::sqrt(4.0 * 1024.0 * 1024.0 / (static_cast<double>(w0) * h0));
+    const double scale_by =
+      std::sqrt(4.0 * 1024.0 * 1024.0 / (static_cast<double>(w0) * static_cast<double>(h0)));
     const int64_t tw = py_round(static_cast<double>(w0) * scale_by);
     const int64_t th = py_round(static_cast<double>(h0) * scale_by);
     // F.interpolate(mode="area") dispatches to _adaptive_avg_pool2d for explicit sizes.
     at::Tensor area = at::_adaptive_avg_pool2d(img.permute({0, 3, 1, 2}), {th, tw})
                           .permute({0, 2, 3, 1});
-    const double r_scale = std::sqrt(1.0 * 1024.0 * 1024.0 / (static_cast<double>(tw) * th));
+    const double r_scale =
+      std::sqrt(1.0 * 1024.0 * 1024.0 / (static_cast<double>(tw) * static_cast<double>(th)));
     const int64_t r_w = std::max<int64_t>(1, py_round(static_cast<double>(tw) * r_scale));
     const int64_t r_h = std::max<int64_t>(1, py_round(static_cast<double>(th) * r_scale));
     // The distilled family's target rides the scaled reference; the base family keeps
@@ -405,8 +409,8 @@ at::Tensor o1_resize_tensor(const at::Tensor &img_t, int64_t image_size, int64_t
     t = at::avg_pool2d(t, 2, 2);
   }
   const int64_t height = t.size(-2), width = t.size(-1);
-  const double s_max = static_cast<double>(image_size) * image_size;
-  const double scale = std::sqrt(s_max / (static_cast<double>(width) * height));
+  const double s_max = static_cast<double>(image_size) * static_cast<double>(image_size);
+  const double scale = std::sqrt(s_max / (static_cast<double>(width) * static_cast<double>(height)));
   struct Dim { int64_t w, h; };
   std::vector<Dim> cands = {
       {py_round(static_cast<double>(width) * scale) / m * m,
@@ -420,18 +424,17 @@ at::Tensor o1_resize_tensor(const at::Tensor &img_t, int64_t image_size, int64_t
   };
   // sorted(..., key=area, reverse=True) is stable; stable_sort with > keeps ties in
   // the original order the same way.
-  std::stable_sort(cands.begin(), cands.end(),
-                   [](const Dim &a, const Dim &b) { return a.w * a.h > b.w * b.h; });
+  std::ranges::stable_sort(cands, [](const Dim &a, const Dim &b) { return a.w * a.h > b.w * b.h; });
   Dim new_size = cands.back();
   for (const Dim &c : cands) {
-    if (static_cast<double>(c.w) * c.h <= s_max) {
+    if (static_cast<double>(c.w) * static_cast<double>(c.h) <= s_max) {
       new_size = c;
       break;
     }
   }
   const int64_t new_w = new_size.w, new_h = new_size.h;
-  const double s1 = static_cast<double>(width) / new_w;
-  const double s2 = static_cast<double>(height) / new_h;
+  const double s1 = static_cast<double>(width) / static_cast<double>(new_w);
+  const double s2 = static_cast<double>(height) / static_cast<double>(new_h);
   int64_t resize_w, resize_h;
   if (s1 < s2) {
     resize_w = new_w;
@@ -447,7 +450,7 @@ at::Tensor o1_resize_tensor(const at::Tensor &img_t, int64_t image_size, int64_t
 
 // utils.py calculate_dimensions: 32-aligned aspect fit inside max_size^2.
 std::pair<int64_t, int64_t> o1_cond_dims(int64_t max_size, double ratio) {
-  double width = std::sqrt(static_cast<double>(max_size) * max_size * ratio);
+  double width = std::sqrt(static_cast<double>(max_size) * static_cast<double>(max_size) * ratio);
   double height = width / ratio;
   return {static_cast<int64_t>(width / 32) * 32, static_cast<int64_t>(height / 32) * 32};
 }
@@ -461,7 +464,7 @@ O1Ref o1_prepare_ref(const at::Tensor &ref_image, at::Device device) {
   // matters here (nodes_post_processing.py:254-263), never the resampled pixels.
   const int64_t w0 = ref_image.size(2), h0 = ref_image.size(1);
   const double scale_by =
-      std::sqrt(4.0 * 1024 * 1024 / (static_cast<double>(w0) * h0));
+      std::sqrt(4.0 * 1024 * 1024 / (static_cast<double>(w0) * static_cast<double>(h0)));
   const int64_t sw = py_round(static_cast<double>(w0) * scale_by);
   const int64_t sh = py_round(static_cast<double>(h0) * scale_by);
   // The guard rides the ISTTP scale math before any tensor work: only the identity form
@@ -492,7 +495,7 @@ O1Ref o1_prepare_ref(const at::Tensor &ref_image, at::Device device) {
   at::Tensor patches =
       t_norm.reshape({3, out.ref_hp, 32, out.ref_wp, 32})
           .permute({1, 3, 0, 2, 4})
-          .reshape({out.ref_hp * out.ref_wp, 3 * 32 * 32});
+          .reshape({out.ref_hp * out.ref_wp, int64_t{3} * 32 * 32});
   // The conds' cast to the inference dtype rounds both ref streams through bf16 before
   // the model boundary (calc_cond's dtype conversion), so that single cast is what the
   // tower and the x_embedder see.
@@ -502,7 +505,8 @@ O1Ref o1_prepare_ref(const at::Tensor &ref_image, at::Device device) {
   // preprocessing (which for an already 32-aligned input skips its own bilinear leg).
   VisionConfig vcfg;
   vcfg.deepstack_indexes = {};
-  auto [cond_w, cond_h] = o1_cond_dims(384, static_cast<double>(t.size(-1)) / t.size(-2));
+  auto [cond_w, cond_h] = o1_cond_dims(
+      384, static_cast<double>(t.size(-1)) / static_cast<double>(t.size(-2)));
   at::Tensor t_v = flux3_lanczos(t, std::max<int64_t>(cond_w, 32), std::max<int64_t>(cond_h, 32));
   auto [pv, grid] = vision_preprocess(t_v.permute({0, 2, 3, 1}), vcfg, 0, 1000000000000LL);
   out.pixel_values = pv.to(device).to(at::kBFloat16);
@@ -598,13 +602,17 @@ std::pair<int64_t, int64_t> ref_target_size(const int64_t width, const int64_t h
   const auto round32 = [](double v) {
     return static_cast<int64_t>(std::nearbyint(v / 32.0)) * 32;
   };
-  return {std::max<int64_t>(32, round32(std::sqrt(1024.0 * 1024.0 * static_cast<double>(width) / height))),
-          std::max<int64_t>(32, round32(std::sqrt(1024.0 * 1024.0 * static_cast<double>(height) / width)))};
+  return {
+      std::max<int64_t>(32, round32(std::sqrt(1024.0 * 1024.0 * static_cast<double>(width) /
+                                              static_cast<double>(height)))),
+      std::max<int64_t>(32, round32(std::sqrt(1024.0 * 1024.0 * static_cast<double>(height) /
+                                              static_cast<double>(width))))};
 }
 
-Pipeline::Pipeline(const std::string &models_dir, const std::string &tokenizer_dir,
-                   at::Device device, const std::string &model)
-    : models_dir_(models_dir), model_(model), device_(device), tok_(tokenizer_dir) {
+Pipeline::Pipeline(std::string models_dir, const std::string &tokenizer_dir, at::Device device,
+                   std::string model)
+    : models_dir_(std::move(models_dir)), model_(std::move(model)), device_(device),
+      tok_(tokenizer_dir) {
   const std::string root = weights_root(models_dir_);
   if (model_ == "qwen21") {
     te_file_ = std::make_unique<SafeFile>(root + "/text_encoders/qwen3vl_8b_int8_convrot.safetensors");
@@ -737,7 +745,7 @@ GenResult Pipeline::generate(const SampleParams &params) {
       };
       TEImageInput in;
       in.start = span(pos_ids);
-      in.grid = grid;
+      in.grid = std::move(grid);
       in.merged = vout.merged;
       in.deepstack = vout.deepstack;
       const int64_t merged = vout.merged.size(0);

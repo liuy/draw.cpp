@@ -33,8 +33,8 @@ ROOT = "/home/yliu/repos/draw.cpp"
 OUT = os.path.join(ROOT, "tests", "fixtures", "flux3")
 ANCHOR_PNG = "/home/yliu/repos/ComfyUI-ref/anchors/klein_ref_s7.png"
 ANCHOR_LATENT = "/home/yliu/repos/ComfyUI-ref/anchors/klein_ref_s7.safetensors"
-ANCHOR_MD5 = "d6a1cad8eb2846a859779de2738e5440"
-API = "/tmp/klein_api_s7.json"
+API = os.path.join(os.path.dirname(os.path.abspath(__file__)), "anchor_api",
+                   "klein_dev_t2i_api_s7.json")
 
 import comfy.quant_ops  # noqa: E402
 import comfy.sd  # noqa: E402
@@ -48,6 +48,7 @@ def md5(data):
 
 
 def main():
+    global OUT, ANCHOR_PNG, ANCHOR_LATENT, API
     ap = argparse.ArgumentParser()
     ap.add_argument("--trace-dir", default="")
     ap.add_argument("--trace-from", type=int, default=0,
@@ -55,7 +56,17 @@ def main():
                          "trace is ~20 GB, bisecting only needs the tail")
     ap.add_argument("--trace-to", type=int, default=0,
                     help="stop recording at this index (0 = no limit)")
+    ap.add_argument("--anchor-png", default=ANCHOR_PNG)
+    ap.add_argument("--anchor-latent", default=ANCHOR_LATENT)
+    ap.add_argument("--api", default=API,
+                    help="the API graph json whose dumps is the anchor PNG's tEXt payload")
+    ap.add_argument("--out", default=None,
+                    help="fixture dir under tests/ (default: fixtures/flux3)")
     args = ap.parse_args()
+    OUT = os.path.join(ROOT, "tests", args.out or "fixtures", "flux3")
+    ANCHOR_PNG = os.path.expanduser(args.anchor_png)
+    ANCHOR_LATENT = os.path.expanduser(args.anchor_latent)
+    API = args.api
 
     device = torch.device("cuda:0")
 
@@ -168,8 +179,9 @@ def main():
     img.save(buf, format="PNG", pnginfo=meta, compress_level=4)
     png = buf.getvalue()
     got = md5(png)
-    print("png md5:", got, "anchor:", ANCHOR_MD5, "match:", got == ANCHOR_MD5)
-    if got != ANCHOR_MD5:
+    anchor_md5 = md5(open(ANCHOR_PNG, "rb").read())
+    print("png md5:", got, "anchor:", anchor_md5, "match:", got == anchor_md5)
+    if got != anchor_md5:
         print("first divergence: the reference itself moved; NOT writing fixtures")
         return 1
 
@@ -181,7 +193,7 @@ def main():
     save_file(out_tensors, os.path.join(OUT, "vae_decode.safetensors"),
               metadata={"format": "pt"})
     with open(os.path.join(OUT, "vae_png_meta.json"), "w") as f:
-        json.dump({"prompt_text": prompt_meta, "anchor_md5": ANCHOR_MD5,
+        json.dump({"prompt_text": prompt_meta, "anchor_md5": anchor_md5,
                    "png_bytes_len": len(png)}, f, indent=1)
     print("wrote", os.path.join(OUT, "vae_decode.safetensors"), len(stages), "stages")
     return 0

@@ -68,7 +68,7 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> te_freqs_cis(const at::Tensor &po
   } else {
     at::Tensor inter = freqs.select(0, 0).clone();
     for (const auto &[axis, offset] : {std::pair<int, int>{1, 1}, std::pair<int, int>{2, 2}}) {
-      const int64_t length = cfg.rope_dims[axis] * 3;
+      const int64_t length = cfg.rope_dims[axis] * int64_t{3};
       inter.slice(-1, offset, length, /*step=*/3) = freqs.select(0, axis).slice(-1, offset, length, 3);
     }
     emb = at::cat({inter, inter}, -1);  // (S, head_dim)
@@ -139,8 +139,8 @@ TEContext te_slice_context_with_images(const at::Tensor &hidden,
   return out;
 }
 
-Qwen3VL8B::Qwen3VL8B(const TEConfig &cfg, at::Device device, SafeFile &weights)
-    : cfg_(cfg), device_(device), weights_(weights) {
+Qwen3VL8B::Qwen3VL8B(TEConfig cfg, at::Device device, SafeFile& weights)
+    : cfg_(std::move(cfg)), device_(device), weights_(weights) {
   // resident: an int8 gather table keeps the embedding a cheap row gather instead
   // of a full-table upload per encode
   embed_q_ = weights_.load(prefix() + "embed_tokens.weight").to(device_);
@@ -289,7 +289,7 @@ TEPromptRun Qwen3VL8B::prepare_prompt(const std::vector<int32_t> &tokens,
                                       const std::vector<int8_t> *attention_mask) const {
   const int64_t S = static_cast<int64_t>(tokens.size());
   if (S == 0) throw std::runtime_error("TE encode: empty token sequence");
-  if (attention_mask != nullptr && static_cast<int64_t>(attention_mask->size()) != S) {
+  if (attention_mask != nullptr && std::cmp_not_equal(attention_mask->size(), S)) {
     throw std::runtime_error("TE encode: attention mask size != token count");
   }
   if (attention_mask != nullptr && image != nullptr) {
@@ -372,7 +372,7 @@ TEPromptRun Qwen3VL8B::prepare_prompt(const std::vector<int32_t> &tokens,
 
 void Qwen3VL8B::run_layer(TEPromptRun &run, const at::Tensor (&w)[7], int i) const {
   const auto want = [blocks = run.prelayer_blocks](int i) {
-    return std::find(blocks->begin(), blocks->end(), i) != blocks->end();
+    return std::ranges::find(*blocks, i) != blocks->end();
   };
   if (want(i)) run.pres.push_back(run.x.clone());  // llama.py:972-974: the layer's INPUT
   const Norms &n = norms_[i];
@@ -388,7 +388,7 @@ void Qwen3VL8B::run_layer(TEPromptRun &run, const at::Tensor (&w)[7], int i) con
   q = te_apply_rope_split_half1(q, run.matrix);
   k = te_apply_rope_split_half1(k, run.matrix);
   at::Tensor o = at::scaled_dot_product_attention(q, k, v, run.attn_mask, 0.0, false, std::nullopt, true);
-  o = o.transpose(1, 2).reshape({1, run.total, cfg_.heads * cfg_.head_dim});
+  o = o.transpose(1, 2).reshape({1, run.total, int64_t{cfg_.heads} * cfg_.head_dim});
   run.x = run.x + at::linear(o, w[3]);
 
   h = rms(run.x, n.ln2, cfg_.norm_eps);
@@ -396,7 +396,7 @@ void Qwen3VL8B::run_layer(TEPromptRun &run, const at::Tensor (&w)[7], int i) con
   at::Tensor up = at::linear(h, w[5]);
   run.x = run.x + at::linear(at::silu(gate) * up, w[6]);
 
-  if (run.image && i < static_cast<int>(run.image->deepstack.size())) {
+  if (run.image && std::cmp_less(i, run.image->deepstack.size())) {
     run.x.index_add_(1, run.vision_rows, run.image->deepstack[i].to(device_).unsqueeze(0));
   }
 }

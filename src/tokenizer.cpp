@@ -56,7 +56,9 @@ size_t match_at(const std::vector<uint32_t> &cps, size_t i) {
   const size_t n = cps.size();
   const auto is_word = [](uint32_t c) { return unicode_letter(c); };
   const auto is_other = [&](uint32_t c) { return !unicode_space(c) && !unicode_number(c) && !is_word(c); };
-  auto lower = [](uint32_t c) { return c < 128 ? (uint32_t)std::tolower((int)c) : c; };
+  auto lower = [](uint32_t c) {
+    return c < 128 ? static_cast<uint32_t>(std::tolower(static_cast<int>(c))) : c;
+  };
   // (?i:'s|'t|'re|'ve|'m|'ll|'d)
   if (cps[i] == '\'' && i + 1 < n) {
     const uint32_t a = lower(cps[i + 1]);
@@ -117,10 +119,15 @@ Qwen2Tokenizer::Qwen2Tokenizer(const std::string &dir) {
     if (!line.empty() && line.back() == '\r') line.pop_back();
     // The "#version:" banner and blank lines are not merges; transformers skips them the
     // same way, and the rank numbering has to stay aligned with the file.
-    if (rank == 0 && line.rfind("#version:", 0) == 0) continue;
+    if (rank == 0 && line.starts_with("#version:"))
+      continue;
     if (line.empty()) continue;
     const size_t sp = line.find(' ');
-    if (sp == std::string::npos) throw std::runtime_error(dir + "/merges.txt: merge without a space: " + line);
+    if (sp == std::string::npos) {
+      std::string msg = dir + "/merges.txt: merge without a space: ";
+      msg += line;
+      throw std::runtime_error(msg);
+    }
     ranks_[{line.substr(0, sp), line.substr(sp + 1)}] = rank++;
   }
 
@@ -132,21 +139,23 @@ Qwen2Tokenizer::Qwen2Tokenizer(const std::string &dir) {
     // Every added token here is lstrip/rstrip/single_word false, so a plain longest literal
     // match is what transformers' trie does; anything else would need different trimming.
     if (spec.value("lstrip", false) || spec.value("rstrip", false) || spec.value("single_word", false)) {
-      throw std::runtime_error(dir + "/tokenizer_config.json: added token " + content +
-                               " needs whitespace handling this tokenizer does not implement");
+      std::string msg = dir + "/tokenizer_config.json: added token ";
+      msg += content;
+      msg += " needs whitespace handling this tokenizer does not implement";
+      throw std::runtime_error(msg);
     }
-    added_by_first_byte_[(unsigned char)content[0]].push_back({content, id});
+    added_by_first_byte_[static_cast<unsigned char>(content[0])].emplace_back(content, id);
   }
   for (auto &same : added_by_first_byte_) {
-    std::stable_sort(same.begin(), same.end(),
-                     [](const auto &a, const auto &b) { return a.first.size() > b.first.size(); });
+    std::ranges::stable_sort(
+        same, [](const auto &a, const auto &b) { return a.first.size() > b.first.size(); });
   }
 
   // GPT-2's byte-to-unicode table: printable bytes map to themselves, the rest to 256 and up.
   int extra = 0;
   for (int b = 0; b < 256; b++) {
     const bool printable = (b >= '!' && b <= '~') || (b >= 0xA1 && b <= 0xAC) || (b >= 0xAE && b <= 0xFF);
-    const uint32_t cp = printable ? (uint32_t)b : (uint32_t)(256 + extra++);
+    const uint32_t cp = printable ? static_cast<uint32_t>(b) : static_cast<uint32_t>(256 + extra++);
     byte_to_unicode_[b] = encode_utf8({cp});
   }
 }
@@ -159,8 +168,9 @@ std::vector<std::string> Qwen2Tokenizer::pre_tokenize(const std::string &text) c
   std::vector<std::string> pieces;
   for (size_t i = 0; i < cps.size();) {
     const size_t len = match_at(cps, i);
-    pieces.push_back(encode_utf8(std::vector<uint32_t>(cps.begin() + (std::ptrdiff_t)i,
-                                                       cps.begin() + (std::ptrdiff_t)(i + len))));
+    pieces.push_back(
+        encode_utf8(std::vector<uint32_t>(cps.begin() + static_cast<std::ptrdiff_t>(i),
+                                          cps.begin() + static_cast<std::ptrdiff_t>(i + len))));
     i += len;
   }
   return pieces;
@@ -181,7 +191,7 @@ std::vector<int32_t> Qwen2Tokenizer::bpe(const std::string &piece) const {
     }
     if (best == INT_MAX) break;
     symbols[at] += symbols[at + 1];
-    symbols.erase(symbols.begin() + at + 1);
+    symbols.erase(symbols.begin() + static_cast<std::ptrdiff_t>(at) + 1);
   }
   std::vector<int32_t> ids;
   ids.reserve(symbols.size());
@@ -209,9 +219,9 @@ std::vector<int32_t> Qwen2Tokenizer::encode(const std::string &text) const {
   };
   size_t last = 0;
   for (size_t i = 0; i < text.size();) {
-    const auto &same = added_by_first_byte_[(unsigned char)text[i]];
-    const auto match = std::find_if(same.begin(), same.end(),
-                                    [&](const auto &a) { return text.compare(i, a.first.size(), a.first) == 0; });
+    const auto &same = added_by_first_byte_[static_cast<unsigned char>(text[i])];
+    const auto match = std::ranges::find_if(
+        same, [&](const auto &a) { return text.compare(i, a.first.size(), a.first) == 0; });
     if (match == same.end()) {
       i++;
       continue;
@@ -227,7 +237,7 @@ std::vector<int32_t> Qwen2Tokenizer::encode(const std::string &text) const {
 
 std::optional<int32_t> Qwen2Tokenizer::added_token_id(const std::string &token) const {
   if (token.empty()) return std::nullopt;
-  for (const auto &[text, id] : added_by_first_byte_[(unsigned char)token[0]]) {
+  for (const auto &[text, id] : added_by_first_byte_[static_cast<unsigned char>(token[0])]) {
     if (text == token) return id;
   }
   return std::nullopt;

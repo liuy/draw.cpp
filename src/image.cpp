@@ -16,7 +16,7 @@ at::Tensor decode_impl(const unsigned char *bytes, int w, int h, int comps) {
     for (int x = 0; x < w; x++) {
       const unsigned char *px = bytes + (static_cast<size_t>(y) * w + x) * comps;
       for (int c = 0; c < 3; c++) {
-        out[(static_cast<size_t>(y) * w + x) * 3 + c] = px[c] / 255.0f;
+        out[(static_cast<size_t>(y) * w + x) * 3 + c] = static_cast<float>(px[c]) / 255.0f;
       }
     }
   }

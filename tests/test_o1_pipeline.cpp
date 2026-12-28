@@ -31,17 +31,20 @@ TEST_CASE("hidream-o1 end to end reproduces the anchor PNG bytes") {
     MESSAGE("DRAW_E2E not set; skipping");
     return;
   }
-  std::vector<uint8_t> want = read_bytes(ANCHOR);
   const nlohmann::json meta = drawtest::load_json("hidream_o1/tokens.json");
+  // The fixture meta names the anchor this fixture set was dumped against (the 2-step
+  // render; the official 28-step anchor stays as the fallback).
+  const std::string anchor_path = meta.value("anchor_png", std::string(ANCHOR));
+  std::vector<uint8_t> want = read_bytes(anchor_path.c_str());
   std::ifstream prompt_txt(drawtest::fixture_path("hidream_o1/png_prompt.txt"), std::ios::binary);
   REQUIRE_MESSAGE(prompt_txt, "missing fixture hidream_o1/png_prompt.txt");
   std::string prompt_meta((std::istreambuf_iterator<char>(prompt_txt)),
                           std::istreambuf_iterator<char>());
   draw::SampleParams p;
   p.prompt = meta["pos_text"].get<std::string>();
-  p.width = 2048;
-  p.height = 2048;
-  p.steps = 28;
+  p.width = meta["size"].get<int>();
+  p.height = meta["size"].get<int>();
+  p.steps = meta["steps"].get<int>();
   p.cfg = 1.0;
   p.seed = 7;
   // The anchor PNG carries SaveImage's tEXt prompt chunk; the gate is byte equality
@@ -73,8 +76,9 @@ TEST_CASE("hidream-o1 i2i end to end reproduces the edit-mode anchor PNG bytes")
     MESSAGE("DRAW_E2E not set; skipping");
     return;
   }
-  std::vector<uint8_t> want = read_bytes(ANCHOR_I2I);
   const nlohmann::json meta = drawtest::load_json("hidream_o1_i2i/tokens.json");
+  const std::string anchor_path = meta.value("anchor_png", std::string(ANCHOR_I2I));
+  std::vector<uint8_t> want = read_bytes(anchor_path.c_str());
   std::ifstream prompt_txt(drawtest::fixture_path("hidream_o1_i2i/png_prompt.txt"),
                            std::ios::binary);
   REQUIRE_MESSAGE(prompt_txt, "missing fixture hidream_o1_i2i/png_prompt.txt");
@@ -83,10 +87,10 @@ TEST_CASE("hidream-o1 i2i end to end reproduces the edit-mode anchor PNG bytes")
   draw::SampleParams p;
   p.prompt = meta["pos_text"].get<std::string>();
   // The edit subgraph derives the target from the ref (ImageScaleToTotalPixels ->
-  // floor/32): 2048^2 for the anchor ref; the request dims ride along unused.
-  p.width = 2048;
-  p.height = 2048;
-  p.steps = 28;
+  // floor/32); the request dims ride along unused.
+  p.width = meta["size"].get<int>();
+  p.height = meta["size"].get<int>();
+  p.steps = meta["steps"].get<int>();
   p.cfg = 1.0;
   p.seed = 7;
   p.ref_image = draw::load_png_rgb(REF_IMAGE);

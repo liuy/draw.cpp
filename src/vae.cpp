@@ -70,8 +70,8 @@ at::Tensor dup_up_shortcut(const at::Tensor &x, int64_t out_dim, int64_t factor_
   return sel.permute({0, 1, 4, 2, 5, 3}).reshape({x.size(0), out_dim, x.size(2) * fs, x.size(3) * fs});
 }
 
-VAE::VAE(const VAEConfig &config, at::Device device, SafeFile &weights)
-    : config_(config), device_(device), dtype_(at::kBFloat16) {
+VAE::VAE(const VAEConfig &config, at::Device device, SafeFile& weights)
+    : config_(config), device_(device) {
   dims_.clear();
   dims_.push_back(config.dec_dim * config.dim_mult.back());
   for (auto it = config.dim_mult.rbegin(); it != config.dim_mult.rend(); ++it) {

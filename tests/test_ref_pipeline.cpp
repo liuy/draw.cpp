@@ -1,6 +1,6 @@
 // The img2img e2e acceptance (#1323): draw's reference-image pipeline vs ComfyUI's own
-// ref workflow output (dump_sample.py --ref, grey1024, seed 42, 25 steps). SSIM >= 0.95.
-// Runs only under DRAW_E2E=1 like the txt2img e2e.
+// ref workflow output (dump_sample.py --ref, grey1024, seed 42). PNG byte identity plus
+// the sampler-latent bitwise gate; runs only under DRAW_E2E=1 like the txt2img e2e.
 #include <algorithm>
 #include <cstdlib>
 #include <cstdio>
@@ -8,6 +8,7 @@
 #include <iterator>
 #include <vector>
 
+#include <nlohmann/json.hpp>
 #include <stb_image_write.h>
 
 #include "image.h"
@@ -17,10 +18,21 @@
 
 namespace {
 
-const char *kBaseline = "tests/fixtures/large/baseline_ref.png";
-const char *kOut = "tests/fixtures/large/draw_baseline_ref.png";
+std::string fixture_dir() {
+  const char *env = std::getenv("DRAW_FIXTURE_DIR");
+  return env && *env ? env : "tests/fixtures";
+}
+
+const std::string kBaseline = fixture_dir() + "/large/baseline_ref.png";
+const std::string kOut = fixture_dir() + "/large/draw_baseline_ref.png";
 const char *kRefImage = "/home/yliu/apps/ComfyUI/input/grey1024.png";
-const char *kRefLatent = "tests/fixtures/large/fullref_latent.safetensors";
+const std::string kRefLatent = fixture_dir() + "/large/fullref_latent.safetensors";
+
+int steps_from_meta() {
+  std::ifstream f(fixture_dir() + "/large/fullref_meta.json");
+  if (!f) throw std::runtime_error("missing fixture: large/fullref_meta.json");
+  return nlohmann::json::parse(f)["steps"].get<int>();
+}
 
 }  // namespace
 
@@ -32,7 +44,8 @@ int main() {
   try {
     std::ifstream probe(kBaseline);
     if (!probe) {
-      std::fprintf(stderr, "missing fixture: %s (run tools/align/dump_sample.py --ref)\n", kBaseline);
+      std::fprintf(stderr, "missing fixture: %s (run tools/align/dump_sample.py --ref)\n",
+                   kBaseline.c_str());
       return 1;
     }
     draw::SampleParams p;
@@ -41,7 +54,7 @@ int main() {
     p.ref_image = draw::load_png_rgb(kRefImage);
     p.width = static_cast<int>(p.ref_image.size(2));
     p.height = static_cast<int>(p.ref_image.size(1));
-    p.steps = 25;
+    p.steps = steps_from_meta();
     p.cfg = 2.5;
     p.seed = 42;
     const char *models = std::getenv("DRAW_MODELS_DIR");
@@ -59,7 +72,7 @@ int main() {
               static_cast<std::streamsize>(r.png.size()));
     }
     std::printf("te %.0f ms   sample %.0f ms (%.2f s/it)   vae %.0f ms   -> %s\n",
-                r.te_ms, r.sample_ms, r.sample_ms / 1000.0 / p.steps, r.vae_ms, kOut);
+                r.te_ms, r.sample_ms, r.sample_ms / 1000.0 / p.steps, r.vae_ms, kOut.c_str());
 
     // Terminal byte-identity gate (see test_pipeline.cpp): PNG must equal the python
     // fixture's bytes; SSIM below stays as the human-readable cross-check.
@@ -67,7 +80,7 @@ int main() {
       std::ifstream ref_file(kBaseline, std::ios::binary);
       std::ifstream got_file(kOut, std::ios::binary);
       if (!ref_file || !got_file) {
-        std::fprintf(stderr, "cannot reopen %s or %s\n", kBaseline, kOut);
+        std::fprintf(stderr, "cannot reopen %s or %s\n", kBaseline.c_str(), kOut.c_str());
         return 1;
       }
       const std::vector<char> ref_bytes((std::istreambuf_iterator<char>(ref_file)),
@@ -80,28 +93,18 @@ int main() {
                      kBaseline, got_bytes.size(), ref_bytes.size());
         return 1;
       }
-      std::printf("PNG byte-identical to %s\n", kBaseline);
+      std::printf("PNG byte-identical to %s\n", kBaseline.c_str());
     }
 
-    std::string py = "/home/yliu/apps/ComfyUI/venv214/bin/python";
-    if (const char *env = std::getenv("DRAW_PYTHON")) py = env;
-    const std::string cmd =
-        std::string(py) + " tools/align/compare.py --ref " + kBaseline + " --got " + kOut +
-        " --ssim 0.95";
-    std::printf("+ %s\n", cmd.c_str());
-    const int rc = std::system(cmd.c_str());
-    if (rc != 0) {
-      std::fprintf(stderr, "SSIM check failed\n");
-      return 1;
-    }
+    // No SSIM leg here: byte identity already implies SSIM 1.0 (audit round
+    // 2026-12-28); compare.py stays available through `make align`.
     // The sampler trajectory is bitwise-reproducible: every DiT input (noise, sigmas,
     // conditioning, processed reference) matches the python run bit for bit and the Euler
     // update repeats the same op sequence. The python fixture stores the latent
     // round-tripped through process_out + renormalize (dump_sample.py:173), so the same
     // round trip is applied here before the bitwise comparison.
-    if (std::ifstream latent_probe{kRefLatent}) {
-      const std::string latent_path(kRefLatent);
-      draw::SafeFile ref_fixture(latent_path);
+    {
+      draw::SafeFile ref_fixture(kRefLatent);
       const at::Tensor cpu_mean =
           draw::QwenImage21Latent::mean(at::Device(at::kCPU), at::kFloat);
       const at::Tensor cpu_std = draw::QwenImage21Latent::std(at::Device(at::kCPU), at::kFloat);

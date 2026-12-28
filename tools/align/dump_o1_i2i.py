@@ -48,15 +48,32 @@ if os.getcwd() not in sys.path:
 ROOT = "/home/yliu/repos/draw.cpp"
 OUT = os.path.join(ROOT, "tests", "fixtures", "hidream_o1_i2i")
 ANCHOR_DIR = os.path.join(os.path.expanduser("~"), "repos/ComfyUI-ref/anchors_o1")
-ANCHOR = os.path.join(ANCHOR_DIR, "o1_i2i_int8_s7.latent")
-ANCHOR_PNG = os.path.join(ANCHOR_DIR, "o1_i2i_int8_s7.png")
+import argparse
+_ap = argparse.ArgumentParser()
+_ap.add_argument("--steps", type=int, default=28,
+                 help="anchor step count; a reduced count is a reduced-cost anchor (the "
+                      "sampler chain is unchanged, so the gate stays bit-level)")
+_ap.add_argument("--anchor", default=None, help="anchor latent (default: the official one)")
+_ap.add_argument("--anchor-png", default=None, help="anchor PNG (default: the official one)")
+_ap.add_argument("--out", default=None,
+                 help="fixture dir name under tests/ (default: fixtures/hidream_o1_i2i)")
+_args = _ap.parse_args()
+ANCHOR = os.path.expanduser(_args.anchor) if _args.anchor else os.path.join(ANCHOR_DIR, "o1_i2i_int8_s7.latent")
+ANCHOR_PNG = (os.path.expanduser(_args.anchor_png) if _args.anchor_png
+              else os.path.join(ANCHOR_DIR, "o1_i2i_int8_s7.png"))
+# The edit chain's reference is the official 2048^2 t2i anchor in both lines: the
+# 4MP ISTTP identity form is the only ref the C++ supports, so the reduced-cost anchor
+# cuts steps, never the ref resolution.
 REF_PNG = os.path.join(ANCHOR_DIR, "o1_int8_s7.png")
+OUT = os.path.join(ROOT, "tests", _args.out or "fixtures", "hidream_o1_i2i")
 SEED = 7
-STEPS = 28
+STEPS = _args.steps
 NOISE_SCALE = 7.6
 CLIP_STD = 2.5
 SIZE = 2048          # target = floor32(scaled ref); the anchor ref is 2048^2 = 4MP
-DUMP_STEPS = [0, 1, 2, 27]
+# 2-step anchors have no step 2; the last in-range step rides instead of the
+# fixed 0/1/2 head (the hot-path/cold-path pair is what the C++ gate consumes).
+DUMP_STEPS = sorted(s for s in {0, 1, 2, STEPS - 1} if s < STEPS)
 PROMPT = ("a cute red fox sitting in a snowy pine forest, soft morning light, "
           "detailed fur, photorealistic")
 
@@ -262,6 +279,7 @@ def main():
     meta = {
         "seed": SEED, "steps": STEPS, "noise_scale": NOISE_SCALE, "clip_std": CLIP_STD,
         "size": SIZE, "sigmas": [float(s) for s in sigmas],
+        "anchor_png": ANCHOR_PNG, "anchor_latent": ANCHOR,
         "pos_text": PROMPT, "neg_text": "",
         "pos_tokens": ids,
         "txt_len": int(cap0["input_ids"].shape[1]),

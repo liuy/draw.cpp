@@ -122,14 +122,21 @@ endif()
 
 enable_testing()
 file(GLOB DRAW_TEST_SRC CONFIGURE_DEPENDS ${CMAKE_SOURCE_DIR}/tests/test_*.cpp)
+# Suites that never leave the CPU run in parallel with the GPU queue; everything that
+# touches CUDA declares the gpu resource so ctest serializes them (one GPU, and the
+# bit-level anchors are pinned to it - the second card is sm_61 and cannot run them).
+set(DRAW_CPU_TESTS test_cli test_tokenizer test_safetensors test_dit_mask)
 foreach(test_src ${DRAW_TEST_SRC})
   get_filename_component(test_name ${test_src} NAME_WE)
   add_executable(${test_name} ${test_src})
   target_link_libraries(${test_name} PRIVATE draw_core)
   add_test(NAME ${test_name} COMMAND ${test_name})
-  set_tests_properties(${test_name} PROPERTIES
-    WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
-    ENVIRONMENT "DRAW_FIXTURE_DIR=${CMAKE_SOURCE_DIR}/tests/fixtures")
+  set_tests_properties(${test_name} PROPERTIES WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
+  # DRAW_FIXTURE_DIR deliberately unset here: the Makefile gates pin it to
+  # tests/fixtures, and an exported env still wins for manual runs.
+  if(NOT test_name IN_LIST DRAW_CPU_TESTS)
+    set_tests_properties(${test_name} PROPERTIES RESOURCE_GROUPS "gpu:1")
+  endif()
 endforeach()
 
 # e2e tests gate themselves on DRAW_E2E at runtime (cheap skip in the plain suite);

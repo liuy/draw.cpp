@@ -371,8 +371,8 @@ class Flux2VAE::Impl {
   /** Encoder.forward's fused path (model.py:783-837) for a single 2-D image. */
   at::Tensor encoder_fused(const at::Tensor &x) const {
     at::Tensor h = conv2d(enc_conv_in_, x.contiguous(at::MemoryFormat::ChannelsLast), 1);
-    for (size_t li = 0; li < down_.size(); li++) {
-      for (auto &block : down_[li].blocks) {
+    for (const auto &li : down_) {
+      for (auto &block : li.blocks) {
         const int64_t in_ch = block.conv1.w.size(1), out_ch = block.conv1.out_channels();
         if (in_ch == out_ch) {
           h = res_block(block, h, nullptr);
@@ -384,8 +384,8 @@ class Flux2VAE::Impl {
           h = res_block_shortcut(block, h);
         }
       }
-      if (down_[li].downsample.w.defined()) {
-        h = strip_down(down_[li].downsample, h);
+      if (li.downsample.w.defined()) {
+        h = strip_down(li.downsample, h);
       }
     }
     h = res_block(enc_mid_[0], h, nullptr);

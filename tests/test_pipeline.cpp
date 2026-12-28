@@ -17,11 +17,18 @@
 
 namespace {
 
-const char *kBaseline = "tests/fixtures/large/baseline.png";
-const char *kOut = "tests/fixtures/large/draw_baseline.png";
+// The e2e runs against the fixture tree selected by the gate; every path below
+// resolves through DRAW_FIXTURE_DIR like the doctest suites do.
+std::string fixture_dir() {
+  const char *env = std::getenv("DRAW_FIXTURE_DIR");
+  return env && *env ? env : "tests/fixtures";
+}
+
+const std::string kBaseline = fixture_dir() + "/large/baseline.png";
+const std::string kOut = fixture_dir() + "/large/draw_baseline.png";
 
 nlohmann::json workflow_prompts() {
-  std::ifstream f("tests/fixtures/workflow_txt2img.json");
+  std::ifstream f(fixture_dir() + "/workflow_txt2img.json");
   if (!f) throw std::runtime_error("run from the repo root (workflow fixture missing)");
   nlohmann::json wf = nlohmann::json::parse(f);
   for (const auto &[id, node] : wf.items()) {
@@ -41,12 +48,18 @@ int main() {
   }
   try {
     const nlohmann::json prompts = workflow_prompts();
+    // The step count comes from the fixture meta (2 for the 2-step anchor set) so the
+    // anchor PNG and the binary stay in lockstep.
+    const std::string meta_path = fixture_dir() + "/large/full_meta.json";
+    std::ifstream meta_file(meta_path);
+    if (!meta_file) throw std::runtime_error("missing fixture: " + meta_path);
+    const nlohmann::json meta = nlohmann::json::parse(meta_file);
     draw::SampleParams p;
     p.prompt = prompts["prompt"];
     p.negative = prompts["negative"];
     p.width = 1024;
     p.height = 1024;
-    p.steps = 25;
+    p.steps = meta["steps"].get<int>();
     p.cfg = 2.5;
     p.seed = 42;
     const char *models = std::getenv("DRAW_MODELS_DIR");
@@ -57,27 +70,28 @@ int main() {
     {
       std::ofstream f(kOut, std::ios::binary);
       if (!f) {
-        std::fprintf(stderr, "cannot write %s\n", kOut);
+        std::fprintf(stderr, "cannot write %s\n", kOut.c_str());
         return 1;
       }
       f.write(reinterpret_cast<const char *>(r.png.data()),
               static_cast<std::streamsize>(r.png.size()));
       if (!f) {
-        std::fprintf(stderr, "short write on %s\n", kOut);
+        std::fprintf(stderr, "short write on %s\n", kOut.c_str());
         return 1;
       }
     }
     std::printf("te %.0f ms   sample %.0f ms (%.2f s/it)   vae %.0f ms   -> %s\n",
-                r.te_ms, r.sample_ms, r.sample_ms / 1000.0 / p.steps, r.vae_ms, kOut);
+                r.te_ms, r.sample_ms, r.sample_ms / 1000.0 / p.steps, r.vae_ms,
+                kOut.c_str());
 
     // The terminal byte-identity gate: the sampler chain is bitwise and the VAE decode +
     // PNG encoder are PIL-identical, so the emitted PNG must equal the python fixture's
-    // bytes (md5 equality follows). SSIM below stays as the human-readable cross-check.
+    // bytes (md5 equality follows).
     {
       std::ifstream ref_file(kBaseline, std::ios::binary);
       std::ifstream got_file(kOut, std::ios::binary);
       if (!ref_file || !got_file) {
-        std::fprintf(stderr, "cannot reopen %s or %s\n", kBaseline, kOut);
+        std::fprintf(stderr, "cannot reopen %s or %s\n", kBaseline.c_str(), kOut.c_str());
         return 1;
       }
       const std::vector<char> ref_bytes((std::istreambuf_iterator<char>(ref_file)),
@@ -88,24 +102,15 @@ int main() {
           !std::equal(ref_bytes.begin(), ref_bytes.end(), got_bytes.begin())) {
         std::fprintf(stderr,
                      "PNG bytes diverge from %s (got %zu bytes, want %zu)\n",
-                     kBaseline, got_bytes.size(), ref_bytes.size());
+                     kBaseline.c_str(), got_bytes.size(), ref_bytes.size());
         return 1;
       }
-      std::printf("PNG byte-identical to %s\n", kBaseline);
+      std::printf("PNG byte-identical to %s\n", kBaseline.c_str());
     }
 
-    // SSIM >= 0.95 against ComfyUI's own txt2img output (same seed, same prompts),
-    // computed by tools/align/compare.py.
-    std::string py = "/home/yliu/apps/ComfyUI/venv214/bin/python";
-    if (const char *env = std::getenv("DRAW_PYTHON")) py = env;
-    const std::string cmd = std::string(py) + " tools/align/compare.py --ref " + kBaseline +
-                            " --got " + kOut + " --ssim 0.95";
-    std::printf("+ %s\n", cmd.c_str());
-    const int rc = std::system(cmd.c_str());
-    if (rc != 0) {
-      std::fprintf(stderr, "SSIM check failed\n");
-      return 1;
-    }
+    // No SSIM leg here: byte identity already implies SSIM 1.0, so the python round
+    // trip asserted nothing (audit round 2026-12-28). tools/align/compare.py stays for
+    // `make align`, the human-facing acceptance flow.
     return 0;
   } catch (const std::exception &e) {
     std::fprintf(stderr, "error: %s\n", e.what());

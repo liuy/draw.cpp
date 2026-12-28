@@ -97,10 +97,10 @@ struct GenResult {
  * are fixed in this build (see AGENTS.md). */
 class Pipeline {
  public:
-  Pipeline(const std::string &models_dir, const std::string &tokenizer_dir, at::Device device,
-           const std::string &model = "qwen21");
+     Pipeline(std::string models_dir, const std::string &tokenizer_dir, at::Device device,
+            std::string model = "qwen21");
 
-  GenResult generate(const SampleParams &params);
+     GenResult generate(const SampleParams &params);
 
  private:
   enum class Stage { TE, DIT, VAE };

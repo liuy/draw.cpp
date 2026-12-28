@@ -28,9 +28,18 @@ if os.getcwd() not in sys.path:
     sys.path.insert(0, os.getcwd())
 
 ROOT = "/home/yliu/repos/draw.cpp"
-OUT = os.path.join(ROOT, "tests", "fixtures", "flux3")
+import argparse
+_ap = argparse.ArgumentParser()
+_ap.add_argument("--steps", type=int, default=16,
+                 help="anchor step count; a reduced count is a reduced-cost anchor (comfy "
+                      "re-renders at the same seed/ref and the loop body is unchanged, so "
+                      "the gate stays bit-level)")
+_ap.add_argument("--out", default=None,
+                 help="fixture dir name under tests/ (default: fixtures/flux3)")
+_args = _ap.parse_args()
+OUT = os.path.join(ROOT, "tests", _args.out or "fixtures", "flux3")
 SEED = 758781618552631
-STEPS = 16
+STEPS = _args.steps
 SHIFT = 2.772588722239781  # ln(16) = log(16.0) from the workflow's ComfyMathExpression
 PROMPT = ("spread strawberry jam on the toast and add a few fresh blueberries on the plate")
 NEG = ""
@@ -179,7 +188,12 @@ def main():
     latent_raw = samples_out.detach().float().cpu()
     print("forwards:", len(forwards), "latent:", tuple(latent_raw.shape))
 
-    images = vae.decode(latent_raw)
+    # Pin the tiled decode explicitly (anchor-alignment methodology): the official
+    # anchor's bytes are the OOM fallback's decode_tiled_ output, and whether untiled
+    # happens to fit is a VRAM-state accident that a smaller step count changes. The
+    # explicit wrapper (64, 64, overlap 16) is what sd.py's fallback ran, and being the
+    # public entry it also forces the VAE onto the GPU the way decode() does.
+    images = vae.decode_tiled(latent_raw, tile_x=64, tile_y=64, overlap=16)
     print("images:", tuple(images.shape))
     os.makedirs(OUT, exist_ok=True)
     u8 = save_png(images, os.path.join(OUT, "i2i_anchor.png"))

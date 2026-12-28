@@ -144,9 +144,10 @@ at::Tensor image_ids(int64_t pos, int64_t h, int64_t w, int64_t target_h, int64_
   const at::TensorOptions f32 = at::TensorOptions().dtype(at::kFloat).device(device);
   // model.py:284-285, copied verbatim. The parity term centres a reference grid whose side
   // has the other parity on the target, at half a token.
-  at::Tensor hh = at::arange(h, f32) - static_cast<double>(h - h / 2) +
+  // h - h/2 is python's h - h//2: integer division is the upstream semantic.
+  at::Tensor hh = at::arange(h, f32) - static_cast<double>(h - h / 2) +  // NOLINT(bugprone-integer-division)
                   0.5 * static_cast<double>((h % 2) - (target_h % 2));
-  at::Tensor ww = at::arange(w, f32) - static_cast<double>(w - w / 2) +
+  at::Tensor ww = at::arange(w, f32) - static_cast<double>(w - w / 2) +  // NOLINT(bugprone-integer-division)
                   0.5 * static_cast<double>((w % 2) - (target_w % 2));
   return at::stack({at::full({h, w}, static_cast<double>(pos), f32), hh.unsqueeze(1).expand({h, w}),
                     ww.unsqueeze(0).expand({h, w})},
@@ -198,7 +199,6 @@ at::Tensor segment_mask(int64_t start, int64_t end, at::Device device) {
 DiT::Sequence DiT::build_sequence(const at::Tensor &x, const at::Tensor &context,
                                   const std::vector<at::Tensor> &ref_latents,
                                   const std::vector<int> &image_slots) const {
-  const at::ScalarType dtype = x.scalar_type();
   const at::Tensor txt = [&] {
     // TextProjection.forward (model.py:37-38).
     at::Tensor c = context.to(x.options());
@@ -208,6 +208,7 @@ DiT::Sequence DiT::build_sequence(const at::Tensor &x, const at::Tensor &context
 
   // model.py:268-269: slots past the end of the text fall off the end of the sequence.
   std::vector<int64_t> slots;
+  slots.reserve(ref_latents.size());
   for (size_t i = 0; i < ref_latents.size(); i++) {
     slots.push_back(i < image_slots.size() ? image_slots[i] : static_cast<int64_t>(txt.size(1)));
   }
@@ -220,7 +221,6 @@ DiT::Sequence DiT::build_sequence(const at::Tensor &x, const at::Tensor &context
   std::vector<Segment> segments;
   int64_t pos = 0, length = 0;
 
-  const auto f32 = at::TensorOptions().dtype(at::kFloat).device(x.device());
   for (size_t i = 0; i < ref_latents.size() + 1; i++) {
     const at::Tensor &img = i < ref_latents.size() ? ref_latents[i] : x;
     const int64_t start = bounds[i], end = bounds[i + 1];
@@ -291,7 +291,7 @@ at::Tensor DiT::attention(const Block &block, const at::Tensor &x, const at::Ten
     SdpPriority comfy_order(qs.numel());
     at::Tensor o = at::scaled_dot_product_attention(qs, ks, vs, mask, 0.0, false,
                                                     std::nullopt, false);
-    outs.push_back(o.permute({0, 2, 1, 3}).reshape({B, seg.end - seg.start, heads * hd}));
+    outs.push_back(o.permute({0, 2, 1, 3}).reshape({B, seg.end - seg.start, int64_t{heads} * hd}));
   }
   at::Tensor merged = outs.size() == 1 ? outs[0] : at::cat(outs, 1);
   return block.to_out.forward(merged);
@@ -319,7 +319,7 @@ at::Tensor DiT::attention_cached(const Block &block, const at::Tensor &x, const 
   SdpPriority comfy_order(qs.numel());
   at::Tensor o = at::scaled_dot_product_attention(qs, ks, vs, std::nullopt, 0.0, false,
                                                   std::nullopt, false);
-  at::Tensor merged = o.permute({0, 2, 1, 3}).reshape({B, N, heads * hd});
+  at::Tensor merged = o.permute({0, 2, 1, 3}).reshape({B, N, int64_t{heads} * hd});
   return block.to_out.forward(merged);
 }
 
@@ -434,7 +434,8 @@ at::Tensor DiT::forward(const at::Tensor &x, const at::Tensor &t, const at::Tens
         if (began) {
           try {
             g.cuda_graph.capture_end();
-          } catch (const std::exception &) {
+          } catch (const std::exception &) {  // NOLINT(bugprone-empty-catch): the eager
+            // result is already computed; a failed unwind only confirms the latch-off.
           }
         }
         cache->graph.reset();
@@ -480,7 +481,6 @@ at::Tensor DiT::forward_impl(const at::Tensor &x, const at::Tensor &t, const at:
   auto t0 = tick();
   sync();
   const double bs_ms = ms_since_(t0);
-  auto tb = tick();
   double attn_ms = 0, mlp_ms = 0;
 
   // The MLP half of one block, shared by all three forward modes.

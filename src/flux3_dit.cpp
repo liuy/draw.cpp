@@ -216,7 +216,7 @@ at::Tensor Flux3DiT::block_forward(
     // never reaches torch SDPA on this path.
     at::Tensor o = kitchen_int8_attention(q.transpose(1, 2), k.transpose(1, 2),
                                           v.transpose(1, 2));
-    merged = o.transpose(1, 2).reshape({B, N, heads * hd});
+    merged = o.transpose(1, 2).reshape({B, N, int64_t{heads} * hd});
   } else {
     // model.py:70: optimized_attention over the whole joint sequence, comfy.ops backend
     // order (SdpPriority) since these calls are far above the 128K small-input branch.
@@ -226,7 +226,7 @@ at::Tensor Flux3DiT::block_forward(
     SdpPriority comfy_order(qs.numel());
     at::Tensor o = at::scaled_dot_product_attention(qs, ks, vs, std::nullopt, 0.0, false,
                                                     std::nullopt, false);
-    merged = o.permute({0, 2, 1, 3}).reshape({B, N, heads * hd});
+    merged = o.permute({0, 2, 1, 3}).reshape({B, N, int64_t{heads} * hd});
   }
   at::Tensor out = block.attn_out.forward(merged);
   if (label == "dbg_image_b0") {
@@ -240,7 +240,7 @@ at::Tensor Flux3DiT::block_forward(
         at::Tensor ob = at::scaled_dot_product_attention(
             q.permute({0, 2, 1, 3}), k.permute({0, 2, 1, 3}), v.permute({0, 2, 1, 3}),
             std::nullopt, 0.0, false, std::nullopt, false);
-        alt = ob.permute({0, 2, 1, 3}).reshape({B, N, heads * hd});
+        alt = ob.permute({0, 2, 1, 3}).reshape({B, N, int64_t{heads} * hd});
       } catch (const std::exception &) {
         at::globalContext().setSDPPriorityOrder({1, 2, 0, 3, 4});
         continue;
@@ -302,11 +302,13 @@ std::pair<at::Tensor, at::Tensor> Flux3DiT::ref_stream(
   // stream's modulation; reference i takes l = -1 - i on the rope's 4th axis. The ids
   // ride along because the joint sequence needs them again for the image_cond span.
   std::vector<at::Tensor> flat;
+  flat.reserve(ref_latents.size());
   for (const at::Tensor &ref : ref_latents) {
     flat.push_back(ref.flatten(2).transpose(1, 2));
   }
   at::Tensor refs = at::linear(at::cat(flat, 1), emb_in_cond_);
   std::vector<at::Tensor> rids;
+  rids.reserve(ref_latents.size());
   for (size_t i = 0; i < ref_latents.size(); i++) {
     rids.push_back(image_ids(ref_latents[i].size(-2), ref_latents[i].size(-1),
                              -1 - static_cast<int64_t>(i)));
@@ -388,6 +390,7 @@ at::Tensor Flux3DiT::forward(const at::Tensor &x, const at::Tensor &t,
     TORCH_CHECK(!ref_shapes.empty(), "ref_states without ref_shapes");
     refs = ref_states;
     std::vector<at::Tensor> rids;
+    rids.reserve(ref_shapes.size());
     for (size_t i = 0; i < ref_shapes.size(); i++) {
       rids.push_back(image_ids(ref_shapes[i][0], ref_shapes[i][1],
                                -1 - static_cast<int64_t>(i)));
@@ -434,18 +437,18 @@ at::Tensor Flux3DiT::forward(const at::Tensor &x, const at::Tensor &t,
   int64_t start = H * W;
   {
     const auto [s, sc, g] = mod3(single_image_, vec_img);
-    spans.push_back({0, H * W, s, sc, g});
+    spans.emplace_back(0, H * W, s, sc, g);
   }
   if (refs.defined()) {
     const auto [s, sc, g] = mod3(single_cond_, vec_zero);
-    spans.push_back({start, start + refs.size(1), s, sc, g});
+    spans.emplace_back(start, start + refs.size(1), s, sc, g);
     id_parts.push_back(ref_pe_ids);
     joint_parts.push_back(refs);
     start += refs.size(1);
   }
   {
     const auto [s, sc, g] = mod3(single_txt_, vec_zero);
-    spans.push_back({start, start + txt.size(1), s, sc, g});
+    spans.emplace_back(start, start + txt.size(1), s, sc, g);
   }
   id_parts.push_back(text_ids(txt.size(1)));
   joint_parts.push_back(txt);

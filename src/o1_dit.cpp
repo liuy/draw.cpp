@@ -117,7 +117,7 @@ at::Tensor HiDreamO1DiT::two_pass_attention(const at::Tensor &q, const at::Tenso
   const auto ops_sdpa = [](const at::Tensor &qs, const at::Tensor &ks, const at::Tensor &vs,
                            bool causal) {
     at::Tensor out;
-    if (qs.numel() < 128 * 1024) {
+    if (qs.numel() < int64_t{128} * 1024) {
       out = at::scaled_dot_product_attention(qs, ks, vs, std::nullopt, 0.0, causal, std::nullopt,
                                              true);
     } else {
@@ -258,7 +258,7 @@ at::Tensor HiDreamO1DiT::forward(const at::Tensor &x, const at::Tensor &timestep
       dbg("dbg_k_rope0", k);
       dbg("dbg_attn0", o_raw);
     }
-    at::Tensor o = o_raw.transpose(1, 2).reshape({B, seq, config_.heads * config_.head_dim});
+    at::Tensor o = o_raw.transpose(1, 2).reshape({B, seq, int64_t{config_.heads} * config_.head_dim});
     at::Tensor attn_out = l.o.forward(o);
     if (i == 0) dbg("dbg_attn_out0", attn_out);
     hidden = hidden + attn_out;

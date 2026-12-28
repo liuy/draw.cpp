@@ -45,6 +45,18 @@ ap.add_argument("--base", action="store_true", help="the Klein base variant: 50 
 ap.add_argument("--i2i", action="store_true",
                 help="with --base: the i2i chain, ref = the klein t2i anchor PNG, target 1024^2")
 ap.add_argument("--keep", default="", help="comma-separated forward indices to store (default all)")
+ap.add_argument("--steps", type=int, default=None,
+                help="override the anchor's step count (default: the variant's official value). "
+                     "A reduced count is a reduced-cost anchor: comfy re-renders it at the same "
+                     "seed/resolution and the fixtures gate the same loop body, so the "
+                     "verification stays bit-level.")
+ap.add_argument("--anchor", default=None,
+                help="anchor safetensors to validate against (default: the variant's official "
+                     "anchors/ file; point at the reduced-step render when --steps differs)")
+ap.add_argument("--anchor-png", default=None,
+                help="anchor PNG to extract the tEXt prompt chunk from (with --base)")
+ap.add_argument("--out", default=None,
+                help="fixture dir name under tests/ (default: the variant's directory)")
 args = ap.parse_args()
 if args.i2i and not args.base:
     # the dev i2i fixtures come from dump_flux3_i2i.py (different sampler and ref chain);
@@ -52,28 +64,31 @@ if args.i2i and not args.base:
     raise SystemExit("--i2i requires --base; dev i2i fixtures come from dump_flux3_i2i.py")
 
 if args.base and args.i2i:
-    STEPS = 50
+    STEPS = args.steps or 50
     CFG = 4.0
-    OUT = os.path.join(ROOT, "tests", "fixtures", "flux3_base_i2i")
-    ANCHOR = os.path.join(os.path.expanduser("~"),
-                          "repos/ComfyUI-ref/anchors/klein_base_i2i_s7.safetensors")
-    ANCHOR_PNG = os.path.join(os.path.dirname(ANCHOR), "klein_base_i2i_s7.png")
+    OUT = os.path.join(ROOT, "tests", args.out or "fixtures", "flux3_base_i2i")
+    ANCHOR = os.path.expanduser(args.anchor or os.path.join(
+        "~", "repos/ComfyUI-ref/anchors/klein_base_i2i_s7.safetensors"))
+    ANCHOR_PNG = args.anchor_png or os.path.join(os.path.dirname(ANCHOR),
+                                                 "klein_base_i2i_s7.png")
+    # The ref chain re-renders LoadImage(klein_ref_s7.png); the official t2i anchor is
+    # the ref for both lines (the server's input dir has it under that exact name).
     REF_PNG = os.path.join(os.path.dirname(ANCHOR), "klein_ref_s7.png")
 elif args.base:
-    STEPS = 50
+    STEPS = args.steps or 50
     CFG = 4.0
-    OUT = os.path.join(ROOT, "tests", "fixtures", "flux3_base")
-    ANCHOR = os.path.join(os.path.expanduser("~"),
-                          "repos/ComfyUI-ref/anchors/klein_base_ref_s7.safetensors")
-    ANCHOR_PNG = None
+    OUT = os.path.join(ROOT, "tests", args.out or "fixtures", "flux3_base")
+    ANCHOR = os.path.expanduser(args.anchor or os.path.join(
+        "~", "repos/ComfyUI-ref/anchors/klein_base_ref_s7.safetensors"))
+    ANCHOR_PNG = args.anchor_png  # the tEXt source; None falls back to the official png
     REF_PNG = None
 else:
-    STEPS = 16
+    STEPS = args.steps or 16
     CFG = 1.0
-    OUT = os.path.join(ROOT, "tests", "fixtures", "flux3")
-    ANCHOR = os.path.join(os.path.expanduser("~"),
-                          "repos/ComfyUI-ref/anchors/klein_ref_s7.safetensors")
-    ANCHOR_PNG = None
+    OUT = os.path.join(ROOT, "tests", args.out or "fixtures", "flux3")
+    ANCHOR = os.path.expanduser(args.anchor or os.path.join(
+        "~", "repos/ComfyUI-ref/anchors/klein_ref_s7.safetensors"))
+    ANCHOR_PNG = args.anchor_png
     REF_PNG = None
 KEEP = {int(x) for x in args.keep.split(",") if x != ""}
 
@@ -96,7 +111,9 @@ if args.base and args.i2i:
                "neg": ""}
 else:
     PROMPTS = {}
-    API = "/tmp/base_api_s7.json" if args.base else "/tmp/klein_api_s7.json"
+    API_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "anchor_api")
+    API = os.path.join(API_DIR, "klein_base_t2i_api_s7.json" if args.base
+                       else "klein_dev_t2i_api_s7.json")
     with open(API) as f:
         api = json.load(f)
     for node in api.values():
@@ -286,6 +303,10 @@ def main():
         "context_pos_shape": list(context["pos"].shape),
         "context_neg_shape": list(context["neg"].shape),
         "latent_bitwise_vs_anchor": bool(same),
+        # The e2e gates byte-compare against the anchor PNG; the path rides in the meta
+        # so the fixture set points at its own render without test changes.
+        "anchor_png": ANCHOR_PNG or os.path.splitext(ANCHOR)[0] + ".png",
+        "anchor_safetensors": ANCHOR,
     }
     if args.base:
         # New keys only for the new variant: a regenerated dev tokens.json must stay

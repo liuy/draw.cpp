@@ -17,7 +17,17 @@
 
 namespace {
 const char *VAE_PATH = "/home/yliu/.gbot/plugins/data/draw/models/vae/flux2-vae.safetensors";
+// The anchor this fixture set was dumped against rides in the tree's tokens.json, so
+// the gate follows the 2-step anchor the set was dumped against.
 const char *ANCHOR_LATENT = "/home/yliu/repos/ComfyUI-ref/anchors/klein_ref_s7.safetensors";
+const char *ANCHOR_PNG = "/home/yliu/repos/ComfyUI-ref/anchors/klein_ref_s7.png";
+std::string anchor_latent() {
+  return drawtest::load_json("flux3/tokens.json")
+      .value("anchor_safetensors", std::string(ANCHOR_LATENT));
+}
+std::string anchor_png() {
+  return drawtest::load_json("flux3/tokens.json").value("anchor_png", std::string(ANCHOR_PNG));
+}
 const char *FIXTURE = "flux3/vae_decode.safetensors";
 const char *PNG_META = "flux3/vae_png_meta.json";
 }  // namespace
@@ -26,7 +36,7 @@ TEST_CASE("the flux2 decode chain matches ComfyUI bitwise at every stage") {
   const std::string fixture = drawtest::fixture_path(FIXTURE);
   std::ifstream probe(fixture);
   REQUIRE_MESSAGE(probe, "missing fixture: " << fixture << " (run tools/align/dump_flux2_vae.py)");
-  draw::SafeFile anchor(ANCHOR_LATENT);
+  draw::SafeFile anchor(anchor_latent());
   at::Tensor latent = anchor.load("latent_tensor").to(at::kFloat);
   REQUIRE(latent.sizes() == std::vector<int64_t>({1, 128, 64, 64}));
 
@@ -112,7 +122,7 @@ TEST_CASE("the flux2 decode reproduces the anchor PNG bytes") {
   std::ifstream probe(fixture);
   REQUIRE_MESSAGE(probe, "missing fixture: " << fixture);
   draw::SafeFile fx(drawtest::fixture_path(FIXTURE));
-  draw::SafeFile anchor(ANCHOR_LATENT);
+  draw::SafeFile anchor(anchor_latent());
   draw::SafeFile wf(VAE_PATH);
   draw::Flux2VAE vae(at::Device(at::kCUDA), wf);
   at::Tensor img = vae.decode(anchor.load("latent_tensor").to(at::kFloat));
@@ -129,8 +139,8 @@ TEST_CASE("the flux2 decode reproduces the anchor PNG bytes") {
                        {{"prompt", meta["prompt_text"].get<std::string>()}});
 
   // The acceptance gate: md5 against the anchor rendered by the real ComfyUI server.
-  std::ifstream ref("/home/yliu/repos/ComfyUI-ref/anchors/klein_ref_s7.png", std::ios::binary);
-  REQUIRE_MESSAGE(ref, "anchor PNG missing");
+  std::ifstream ref(anchor_png(), std::ios::binary);
+  REQUIRE_MESSAGE(ref, "anchor PNG missing: " << anchor_png());
   std::vector<char> want((std::istreambuf_iterator<char>(ref)), std::istreambuf_iterator<char>());
   REQUIRE(png.size() == want.size());
   size_t first_bad = want.size();

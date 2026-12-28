@@ -19,7 +19,7 @@ namespace draw {
 class SdpPriority {
  public:
   explicit SdpPriority(int64_t nelements) {
-    small_ = nelements < 1024 * 128;
+    small_ = nelements < int64_t{1024} * 128;
     if (!small_) at::globalContext().setSDPPriorityOrder({1, 3, 2, 0});
   }
   ~SdpPriority() {

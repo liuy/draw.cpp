@@ -24,6 +24,11 @@
 namespace {
 
 constexpr const char *kServer = "build/draw";
+constexpr const char *kModelsDir = "/home/yliu/apps/ComfyUI";
+// Pin the qwen21 weights tree explicitly: models_dir()'s distribution rule prefers a
+// repo-local ./models, and the HF staging tree that now lives there only carries the
+// flux3/O1 weights - an ambient-layout dependency made serve fail with the qwen TE
+// missing (17:47 baseline round).
 
 /** A server process whose stdout (the DRAW_SERVER_PORT line) is readable and whose pid
  *  is killable; popen hides the pid, so fork and exec by hand. */
@@ -43,7 +48,11 @@ struct ServerProc {
       close(fds[0]);
       close(fds[1]);
       freopen("/dev/null", "w", stderr);
+      // setenv + execl: env survives the exec, so the child's models_dir() skips the
+      // repo-local ./models staging tree (flux3/O1 weights only, no qwen21 TE).
+      setenv("DRAW_MODELS_DIR", kModelsDir, 1);
       execl(kServer, kServer, "serve", "--port", "0", static_cast<char *>(nullptr));
+
       _exit(127);
     }
     close(fds[1]);

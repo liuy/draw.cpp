@@ -8,7 +8,7 @@ reference image (the drawn fixtures workflow already strips node 10).
 
 Run with the ComfyUI venv from the ComfyUI directory:
     cd ~/apps/ComfyUI && ./venv214/bin/python <repo>/tools/align/dump_sample.py
-    ./venv214/bin/python .../dump_sample.py --steps 1 --tag s1     # fast sampler fixture
+    ./venv214/bin/python .../dump_sample.py --steps 1 --tag s1     # 1-step sampler fixture
 
 Outputs under tests/fixtures/large/ (gitignored, `make fixtures` regenerates):
     <tag>_latent.safetensors   the sampler output after process_latent_out (fp32)
@@ -181,6 +181,8 @@ def main():
     ap.add_argument("--seed", type=int, default=None, help="default: the workflow's seed")
     ap.add_argument("--size", type=int, default=1024)
     ap.add_argument("--tag", default=None, help="default: full, or fullref with --ref")
+    ap.add_argument("--out", default=None,
+                    help="output dir override (default: tests/fixtures/large)")
     ap.add_argument("--runs", type=int, default=2, help="2 stores a run-to-run noise floor")
     ap.add_argument("--no-vae", action="store_true")
     ap.add_argument("--ref", action="store_true",
@@ -225,7 +227,7 @@ def main():
     if args.tag is None:
         args.tag = "full"
 
-    os.makedirs(OUTDIR, exist_ok=True)
+    os.makedirs(args.out or OUTDIR, exist_ok=True)
     # "latent_raw" is the sampler's own space (the C++ sampler compares in it); "latent"
     # is the denormalized form the VAE consumes. The encoded contexts ride along because
     # the TE forward is deterministic within a process but not across runs: every
@@ -242,7 +244,7 @@ def main():
             tensors[key] = capture[key].contiguous()
     if args.runs > 1:
         tensors["latent_run2_raw"] = latents[1].contiguous()
-    latent_path = os.path.join(OUTDIR, f"{args.tag}_latent.safetensors")
+    latent_path = os.path.join(args.out or OUTDIR, f"{args.tag}_latent.safetensors")
     save_file(tensors, latent_path)
     result["latent_path"] = latent_path
     if args.runs > 1:
@@ -259,7 +261,8 @@ def main():
             image = vae.decode((latents[0] * latent_std() + latent_mean()).to(device))
         timings["vae_ms"] = (time.perf_counter() - t_vae) * 1000.0
         # vae.decode returns (B,H,W,C) float in [0,1]; SaveImage stores HWC uint8.
-        png_path = os.path.join(OUTDIR, {"full": "baseline.png", "fullref": "baseline_ref.png"}.get(
+        png_path = os.path.join(args.out or OUTDIR,
+                                {"full": "baseline.png", "fullref": "baseline_ref.png"}.get(
             args.tag, f"{args.tag}.png"))
         save_png(image, png_path)
         result["png_path"] = png_path
@@ -272,7 +275,7 @@ def main():
         "timings": timings,
         **result,
     }
-    meta_path = os.path.join(OUTDIR, f"{args.tag}_meta.json")
+    meta_path = os.path.join(args.out or OUTDIR, f"{args.tag}_meta.json")
     with open(meta_path, "w") as f:
         json.dump(meta, f, indent=1)
     print(json.dumps(meta, indent=1))
