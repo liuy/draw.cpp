@@ -29,10 +29,6 @@ find_package(CUDAToolkit REQUIRED)
 # pipeline.cpp's PNG encoder must byte-match PIL's, i.e. the same libz deflate.
 find_package(ZLIB REQUIRED)
 
-file(GLOB DRAW_CORE_SRC CONFIGURE_DEPENDS ${CMAKE_SOURCE_DIR}/src/*.cpp)
-file(GLOB DRAW_CORE_CUDA CONFIGURE_DEPENDS ${CMAKE_SOURCE_DIR}/src/*.cu)
-list(REMOVE_ITEM DRAW_CORE_SRC ${CMAKE_SOURCE_DIR}/src/main.cpp)
-
 # The comfy_kitchen SAGE INT8 attention (third_party/comfy-kitchen, Apache-2.0): FLUX.3
 # Klein's checkpoint dispatches most blocks through it, and its int8 quantization is
 # numerically unlike any fp32 SDPA, so the bit-level gate needs this exact kernel family.
@@ -79,38 +75,99 @@ add_custom_command(OUTPUT ${KITCHEN_ARCHIVE}
   VERBATIM)
 add_custom_target(kitchen_sage ALL DEPENDS ${KITCHEN_ARCHIVE})
 
-add_library(draw_core STATIC ${DRAW_CORE_SRC} ${DRAW_CORE_CUDA})
-add_dependencies(draw_core kitchen_sage)
-if(DRAW_CORE_CUDA AND CMAKE_CUDA_COMPILER)
-  set_target_properties(draw_core PROPERTIES CUDA_ARCHITECTURES "61;89")
-endif()
-# cutlass_gemm.cu instantiates only the sm80-path int8 kernels sm89 runs; building
-# them for sm_61 fails (OpClassTensorOp needs sm_75+) and buys nothing.
-if(DRAW_CORE_CUDA AND CMAKE_CUDA_COMPILER)
-  foreach(src ${DRAW_CORE_CUDA})
-    if(src MATCHES "cutlass_gemm[.]cu$")
-      set_source_files_properties(${src} PROPERTIES CUDA_ARCHITECTURES "89")
-    endif()
-  endforeach()
-endif()
-target_include_directories(draw_core PUBLIC
+# Layered static libraries, L0..L4 with strictly downward dependencies (each layer links
+# only lower layers; no cycles). The layer split replaces the single draw_core so each
+# test binary links its own closure: a static archive contributes only the objects the
+# test actually references, so a test's content IS the source closure the linker
+# computed - exactly what tools/verdict.py hashes for the per-suite verdict cache. With
+# the monolith every src change relinked and reran all 24 suites; here an ops-only
+# change leaves the DiT/VAE/TE binaries byte-identical and their verdicts hit.
+# Sources are listed explicitly (no glob): a new file must be consciously assigned to
+# the layer whose dependency contract it satisfies.
+
+# L0: CPU-facing base - PNG pixels, the tokenizer stack (unicode/utf8), the safetensors
+# mmap, the version string.
+add_library(draw_base STATIC
+  src/image.cpp
+  src/tokenizer.cpp
+  src/unicode.cpp
+  src/utf8.cpp
+  src/safetensors.cpp
+  src/version.cpp)
+target_include_directories(draw_base PUBLIC
   ${CMAKE_SOURCE_DIR}/src
   ${CMAKE_SOURCE_DIR}/third_party/cpp-httplib
   ${CMAKE_SOURCE_DIR}/third_party
-  ${CMAKE_SOURCE_DIR}/third_party/stb
-  ${CMAKE_SOURCE_DIR}/third_party/cutlass/include
-  ${CMAKE_SOURCE_DIR}/third_party/cutlass_extensions)
-target_link_libraries(draw_core PUBLIC ${TORCH_LIBRARIES} ZLIB::ZLIB ${KITCHEN_ARCHIVE})
-target_include_directories(draw_core PUBLIC ${CUDAToolkit_INCLUDE_DIRS})
-target_link_libraries(draw_core PUBLIC CUDA::cublasLt)
-target_compile_options(draw_core PUBLIC -Wall -Wextra -Wno-unused-parameter)
+  ${CMAKE_SOURCE_DIR}/third_party/stb)
+target_link_libraries(draw_base PUBLIC ${TORCH_LIBRARIES})
+target_compile_options(draw_base PUBLIC -Wall -Wextra -Wno-unused-parameter)
 
+# L1: the compute layer - fused kernels, the quantized linear stack, the kitchen
+# attention/group-norm host sides. Owns the kitchen_sage archive and the CUDA sources.
+add_library(draw_ops STATIC
+  src/ops.cpp
+  src/quant.cpp
+  src/kitchen_attn.cpp
+  src/kitchen_gn.cpp
+  src/kernels.cu
+  src/cutlass_gemm.cu)
+add_dependencies(draw_ops kitchen_sage)
+set_target_properties(draw_ops PROPERTIES CUDA_ARCHITECTURES "61;89")
+# cutlass_gemm.cu instantiates only the sm80-path int8 kernels sm89 runs; building
+# them for sm_61 fails (OpClassTensorOp needs sm_75+) and buys nothing.
+set_source_files_properties(src/cutlass_gemm.cu PROPERTIES CUDA_ARCHITECTURES "89")
+target_include_directories(draw_ops PUBLIC
+  ${CMAKE_SOURCE_DIR}/third_party/cutlass/include
+  ${CMAKE_SOURCE_DIR}/third_party/cutlass_extensions
+  ${CUDAToolkit_INCLUDE_DIRS})
+target_link_libraries(draw_ops PUBLIC draw_base ${KITCHEN_ARCHIVE} CUDA::cublasLt)
+
+# L2: shared model towers - the Qwen3-VL TE (qwen + flux3 families) and the vision
+# tower (qwen i2i + the O1 ref path), plus the prompt-template/tokenization glue both
+# the pipelines and the family tests build on.
+add_library(draw_models STATIC
+  src/te.cpp
+  src/vision.cpp
+  src/text_encode.cpp)
+target_link_libraries(draw_models PUBLIC draw_ops)
+
+# L3: one library per model family. draw_qwen: the Qwen-Image-2.1 DiT + VAE + latent
+# format; draw_flux3: the Klein DiT + the FLUX.2 VAE; draw_o1: the LM-as-DiT (needs
+# the shared TE/vision towers, hence draw_models).
+add_library(draw_qwen STATIC
+  src/dit.cpp
+  src/vae.cpp
+  src/latent.cpp)
+target_link_libraries(draw_qwen PUBLIC draw_ops)
+
+add_library(draw_flux3 STATIC
+  src/flux3_dit.cpp
+  src/flux2_vae.cpp)
+target_link_libraries(draw_flux3 PUBLIC draw_ops)
+
+add_library(draw_o1 STATIC
+  src/o1_dit.cpp)
+target_link_libraries(draw_o1 PUBLIC draw_models draw_ops)
+
+# L4: the pipeline layer - sampler, the pipeline family implementations (pipeline.cpp
+# holds the shared skeleton: Pipeline class, generate dispatch, encode_png and the
+# other family-neutral helpers), the CLI grammar and the HTTP serve side.
+add_library(draw_pipe STATIC
+  src/sampler.cpp
+  src/pipeline.cpp
+  src/pipeline_qwen.cpp
+  src/pipeline_flux3.cpp
+  src/pipeline_o1.cpp
+  src/cli.cpp
+  src/serve.cpp)
+target_link_libraries(draw_pipe PUBLIC
+  draw_qwen draw_flux3 draw_o1 draw_models draw_ops draw_base ZLIB::ZLIB)
 
 add_executable(draw src/main.cpp)
-target_link_libraries(draw PRIVATE draw_core)
+target_link_libraries(draw PRIVATE draw_pipe)
 # Op-level microbench for the fused kernels (round 12); not installed, dev tool.
 add_executable(bench_ops tools/bench/bench_ops.cpp)
-target_link_libraries(bench_ops PRIVATE draw_core)
+target_link_libraries(bench_ops PRIVATE draw_ops)
 
 # Single-directory distribution: the binaries find libtorch's .so next to them or
 # in the vendored tree, without LD_LIBRARY_PATH in the user's shell.
@@ -122,6 +179,33 @@ endif()
 
 enable_testing()
 file(GLOB DRAW_TEST_SRC CONFIGURE_DEPENDS ${CMAKE_SOURCE_DIR}/tests/test_*.cpp)
+# Per-suite link closure: the layers each test's own object files reference. Static
+# archives are lazy, so the extra transitives cost link time only, never content.
+# Unlisted tests take draw_pipe (the full chain through Pipeline).
+set(TEST_LINKS_test_cli draw_pipe)
+set(TEST_LINKS_test_dit draw_qwen)
+set(TEST_LINKS_test_dit_mask draw_qwen)
+set(TEST_LINKS_test_env draw_base)
+set(TEST_LINKS_test_flux2_vae draw_flux3 draw_pipe)
+set(TEST_LINKS_test_flux3_dit draw_flux3 draw_pipe)
+set(TEST_LINKS_test_flux3_i2i draw_flux3 draw_pipe)
+set(TEST_LINKS_test_flux3_pipeline draw_flux3 draw_pipe)
+set(TEST_LINKS_test_flux3_te draw_models)
+set(TEST_LINKS_test_o1_dit draw_o1 draw_pipe)
+set(TEST_LINKS_test_o1_pipeline draw_o1 draw_pipe)
+set(TEST_LINKS_test_ops draw_ops)
+set(TEST_LINKS_test_pipeline draw_qwen draw_pipe)
+set(TEST_LINKS_test_quant draw_ops)
+set(TEST_LINKS_test_ref_pipeline draw_qwen draw_pipe)
+set(TEST_LINKS_test_safetensors draw_base)
+set(TEST_LINKS_test_sampler draw_qwen draw_pipe)
+set(TEST_LINKS_test_serve draw_pipe)
+set(TEST_LINKS_test_te draw_models)
+set(TEST_LINKS_test_te_img2img draw_models)
+set(TEST_LINKS_test_tokenizer draw_models)
+set(TEST_LINKS_test_vae draw_qwen draw_pipe)
+set(TEST_LINKS_test_vae_encode draw_qwen)
+set(TEST_LINKS_test_vision draw_models)
 # Suites that never leave the CPU run in parallel with the GPU queue; everything that
 # touches CUDA declares the gpu resource so ctest serializes them (one GPU, and the
 # bit-level anchors are pinned to it - the second card is sm_61 and cannot run them).
@@ -129,7 +213,11 @@ set(DRAW_CPU_TESTS test_cli test_tokenizer test_safetensors test_dit_mask)
 foreach(test_src ${DRAW_TEST_SRC})
   get_filename_component(test_name ${test_src} NAME_WE)
   add_executable(${test_name} ${test_src})
-  target_link_libraries(${test_name} PRIVATE draw_core)
+  if(DEFINED TEST_LINKS_${test_name})
+    target_link_libraries(${test_name} PRIVATE ${TEST_LINKS_${test_name}})
+  else()
+    target_link_libraries(${test_name} PRIVATE draw_pipe)
+  endif()
   add_test(NAME ${test_name} COMMAND ${test_name})
   set_tests_properties(${test_name} PROPERTIES WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
   # DRAW_FIXTURE_DIR deliberately unset here: the Makefile gates pin it to

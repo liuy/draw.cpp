@@ -45,6 +45,12 @@ std::vector<uint8_t> encode_png(const at::Tensor &img01);
 std::vector<uint8_t> encode_png(const at::Tensor &img01, int compress_level, bool truncate,
                                 const std::vector<std::pair<std::string, std::string>> &text = {});
 
+/** comfy/utils.py:1131-1146's torch>=2.12 branch for 3-channel, no-alpha images: lanczos
+ *  resampling runs on the CPU in float32 (aten's _upsample_lanczos2d_aa, the kernel
+ *  torch.nn.functional.interpolate(mode="lanczos") dispatches to) and clamps to [0, 1].
+ *  Shared by the flux3 reference chain and the O1 edit-mode ViT leg. */
+at::Tensor flux3_lanczos(const at::Tensor &samples, int64_t width, int64_t height);
+
 /** HiDream-O1's VAEDecode on the pixel-space checkpoint: the latent IS RGB in [-1,1]
  *  (HiDreamO1Pixel process_out is identity) and the "VAE" is the identity
  *  PixelspaceConversionVAE - but the pixel_space_vae branch leaves working_dtypes at
