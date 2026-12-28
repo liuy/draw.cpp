@@ -68,6 +68,35 @@ TEST_CASE("--cuda-graph defaults off and parses as a valueless flag") {
   CHECK(a.cuda_graph);
 }
 
+TEST_CASE("a hidream-o1 gen resolves unset flags to the official dev graph defaults") {
+  char **argv = argv_of({"draw", "gen", "--model", "hidream-o1"});
+  const draw::GenArgs a = draw::parse_gen(2, argv + 2);
+  CHECK_EQ(a.width, 2048);
+  CHECK_EQ(a.height, 2048);
+  CHECK_EQ(a.steps, 28);
+  CHECK_EQ(a.cfg, doctest::Approx(1.0));
+}
+
+TEST_CASE("explicit gen flags beat the hidream-o1 family defaults") {
+  // --width ahead of --model pins the resolution order too: --model may sit anywhere.
+  char **argv = argv_of({"draw", "gen", "--width", "1024", "--model", "hidream-o1",
+                         "--steps", "10", "--cfg", "2.5"});
+  const draw::GenArgs a = draw::parse_gen(8, argv + 2);
+  CHECK_EQ(a.width, 1024);
+  CHECK_EQ(a.height, 2048);
+  CHECK_EQ(a.steps, 10);
+  CHECK_EQ(a.cfg, doctest::Approx(2.5));
+}
+
+TEST_CASE("dump mode keeps the qwen21 struct defaults even with --model hidream-o1") {
+  char **argv = argv_of({"draw", "dump", "sample", "--model", "hidream-o1"});
+  const draw::GenArgs a = draw::parse_gen(2, argv + 3, true);
+  CHECK_EQ(a.width, 1024);
+  CHECK_EQ(a.height, 1024);
+  CHECK_EQ(a.steps, 25);
+  CHECK_EQ(a.cfg, doctest::Approx(2.5));
+}
+
 TEST_CASE("dump mode routes -o/--out and --out-dir into out_dir") {
   char **argv = argv_of({"draw", "dump", "dit", "--out-dir", "/tmp/a", "--side", "16"});
   const draw::GenArgs a = draw::parse_gen(4, argv + 3, true);

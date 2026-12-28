@@ -310,6 +310,12 @@ dtype 提升、查表计算设备、标量语义、张量布局。位级锚定�
   steps)` + `sample_lcm(7.6, 2.5)`，cfg 恒 1.0（dev 模板 SamplerCustom 单分支，非 1.0
   直接拒绝不静默忽略）；宽高 32 对齐（patch）。CLI 打印无 te/vae 项（tokenizer-only +
   像素重映射，无相级耗时）。
+- **gen 的缺省 flag 按模型族解析**（cli.cpp parse_gen 尾部，终审轮落地）：qwen21 用计划值
+  1024/25/2.5，hidream-o1 换官方 dev 图常数 2048/2048/28/1.0（usage 文案写的就是这些
+  值）；显式 flag 恒胜——--cfg 2.5 照样到管线被拒，不静默改写。选实现而非把 usage 改成
+  "requires"：cfg≠1.0 本就被硬拒，裸 `draw gen --model hidream-o1` 撞默认 2.5 是脚枪，
+  且 "requires" 措辞同样失真（宽高只需 32 对齐、步数任意正数）。dump 目标钉死 qwen21
+  权重路径，不吃族缺省。
 - **像素解码链的 bf16 绕行是 load-bearing**（VAEDecode 在 pixel-space checkpoint 上）：
   sd.py 的 pixel_space_vae 分支不改 working_dtypes（留在默认 [bf16, fp32]），Ada 上
   vae_dtype 选 bf16（model_management.py:1301-1316 + 2072-2117）→ [-1,1] 像素先过 bf16

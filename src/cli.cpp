@@ -6,6 +6,7 @@ namespace draw {
 
 GenArgs parse_gen(int argc, char **argv, bool dump_mode) {
   GenArgs a;
+  bool width_set = false, height_set = false, steps_set = false, cfg_set = false;
   for (int i = 0; i < argc; i++) {
     const std::string s = argv[i];
     auto next = [&]() -> std::string {
@@ -19,10 +20,10 @@ GenArgs parse_gen(int argc, char **argv, bool dump_mode) {
       if (dump_mode) a.out_dir = next();
       else a.out = next();
     }
-    else if (s == "--width") a.width = std::stoi(next());
-    else if (s == "--height") a.height = std::stoi(next());
-    else if (s == "--steps") a.steps = std::stoi(next());
-    else if (s == "--cfg") a.cfg = std::stod(next());
+    else if (s == "--width") { a.width = std::stoi(next()); width_set = true; }
+    else if (s == "--height") { a.height = std::stoi(next()); height_set = true; }
+    else if (s == "--steps") { a.steps = std::stoi(next()); steps_set = true; }
+    else if (s == "--cfg") { a.cfg = std::stod(next()); cfg_set = true; }
     else if (s == "--seed") a.seed = std::stoll(next());
     else if (s == "--side") a.side = std::stoi(next());
     else if (s == "--models-dir") a.models = next();
@@ -32,6 +33,18 @@ GenArgs parse_gen(int argc, char **argv, bool dump_mode) {
     else if (s == "--model") a.model = next();
     else if (s == "--png-prompt-file") a.png_prompt_file = next();
     else throw std::runtime_error("unknown option " + s);
+  }
+  // The struct's plan values are qwen21's defaults; a hidream-o1 gen that left the
+  // flags out picks the official dev graph's constants instead (the usage text
+  // documents them). Resolution runs after the loop so --model may sit anywhere, and
+  // an explicit flag always wins - --cfg 2.5 still reaches the pipeline's own
+  // rejection rather than being silently overridden. dump keeps the struct values:
+  // its targets are qwen21-only (fixed weight paths) and ignore a.model.
+  if (!dump_mode && a.model == "hidream-o1") {
+    if (!width_set) a.width = 2048;
+    if (!height_set) a.height = 2048;
+    if (!steps_set) a.steps = 28;
+    if (!cfg_set) a.cfg = 1.0;
   }
   return a;
 }

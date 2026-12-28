@@ -9,6 +9,8 @@ namespace draw {
 
 struct GenArgs {
   std::string prompt, negative;
+  // The plan's CLI values are qwen21's defaults; parse_gen swaps hidream-o1's official
+  // dev graph constants (2048/2048/28/1.0) in for gen flags the command line left out.
   int width = 1024, height = 1024, steps = 25;
   double cfg = 2.5;
   long long seed = 0;
