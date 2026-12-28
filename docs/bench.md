@@ -140,6 +140,27 @@ B-寄存器设计的 1 CTA/SM（117 寄存器）下的每行延迟链，2 行交
 - 闸门：test_flux3_dit 三件（preprocess_txt 逐位 / 步 0,1,49 batch-2 前向逐位 / 50 步
   batched euler 终态 latent 逐位）+ test_flux3_pipeline e2e PNG 全文件。
 
+### base i2i（CFG batch-2 × ref 条件链，2026-12-28）
+
+- **位级锚**：klein_base_i2i_s7 PNG md5 `3290c41a9bb9d5119f3e1e4ffe788be8` / latent
+  md5 `70f2d6c3d1d4df813d327a4658b0b660`（comfy 服务器两连渲逐位定）。图 = base t2i 图
+  （seed 7 / 50 步 / cfg 4.0 / 1024²）+ ISTTP("area",4MP) + ReferenceMultiLatent
+  ("resize",1MP lanczos + vae.encode)，ref = klein t2i 锚 PNG；节点接 positive+negative
+  两路 → uncond 行 = 空词 + 同 ref（ref_states 两行位级同）。
+- **ref 路由语义（实测）**：base 的 extra_conds 对每条 cond 各跑 preprocess_conds
+  （txt 流 + ref 流），cond_cat 后 batch-2 前向 = [image 4096 | ref 4096 | text 80] ×2 行
+  （uncond 在前），ref_shapes 常量透传；forwards=50 实证每步一次 batch-2 前向。
+  C++ preprocess_ref 一次 + `cat({rs,rs})` 复制行，与 comfy 逐 cond 重算位级等价。
+- **整机基线（RTX 4060 Ti）**：e2e 实测 sample 129.1 s = **2.58 s/it**（te 1.5 s /
+  vae 1.25 s untiled）；comfy 原生 in-process **7.39 s/it**（369.5 s，dump 脚本计时）
+  ——约 2.9 倍。ref 流使序列翻倍：t2i 1.39 → i2i 2.58 s/it（comfy 3.90 → 7.39 同比）。
+- 解码分岔：base 锚走 untiled（sd.py try/catch 的无 fallback 分支）；dev i2i 锚是 OOM
+  fallback 的 tiled 字节（in-process 渲染内存态产物，C++ staged VRAM 下 untiled 能跑
+  过）→ dev 显式钉死 tiled、base 走忠实 try/catch（AGENTS.md base 节）。
+- 闸门：test_flux3_dit 三件（preprocess_ref 逐位 / 步 0,49 batch-2 前向逐位 / 50 步
+  batched euler 终态 latent 逐位）+ test_flux3_i2i e2e PNG 全文件。fixtures
+  tests/fixtures/flux3_base_i2i/（dump_flux3.py --base --i2i）。
+
 ## HiDream-O1 Goal ③ 收官基线（Round B，2026-12-28）
 
 - **位级锚**：t2i PNG md5 `83b38ec70b601c4b2640b5e4b2f43b0e`（comfy 服务器实渲 2048²，

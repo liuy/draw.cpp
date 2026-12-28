@@ -249,7 +249,8 @@ dtype 提升、查表计算设备、标量语义、张量布局。位级锚定�
 - ModelSamplingFlux：官方工作流 max_shift = base_shift = ln16，分辨率插值退化 → shift 恒
   ln16（与分辨率无关）；euler/simple，Flux2 latent process_in/out = 恒等（latent_formats.py:243）。
 - i2i 链 = 官方 i2i 子图语义（Prompt Upsampler 非确定性，锚渲染 bypass 用原 prompt）：
-  ImageScaleToTotalPixels("area", 4MP)（其尺寸即目标 latent 尺寸，`//16`）→
+  ImageScaleToTotalPixels("area", 4MP)（其尺寸即目标 latent 尺寸，`//16`——base 家族
+  例外：目标尺寸来自请求，见 base 变体节）→
   ReferenceMultiLatent("resize", 1MP)：lanczos（torch 2.12+ 的 `interpolate(mode="lanczos")`
   = aten `_upsample_lanczos2d_aa`，CPU fp32，clamp [0,1]）→ flux2 encode → reference_latents
   （bf16 随 forward cast）。i2i PNG md5 = 锚 `77deb480…`
@@ -282,8 +283,34 @@ dtype 提升、查表计算设备、标量语义、张量布局。位级锚定�
   **负词**（conds 字典序 negative 在前）的 preprocess 产物，别被它骗成正词。
 - cfg≈1.0 的 base 请求走 sample() 单分支 batch-1（sampling_function 的 cfg1 优化
   samplers.py:621）——不是 batch-2 路径。CLI 族缺省：parse_gen 尾部 flux3-klein-base
-  → steps=50/cfg=4.0（显式 flag 恒胜）。**base i2i 未移植**（ref 走 preprocess 的
-  ref_states 分支，无锚）→ generate_flux3 显式拒绝。
+  → steps=50/cfg=4.0（显式 flag 恒胜）。
+- **base i2i 的 ref 路由（batch-2 CFG 下，2026-12-28 实测）**：官方 base i2i 子图把
+  ReferenceMultiLatent 接在 positive + **negative** 两路 conditioning 上（输出也是两路
+  各自带着 reference_latents 进 KSampler）——uncond 行 = 空词 + 同一 ref。base 的
+  extra_conds（inference_mode 且无 flow_map）对每条 cond 各跑一次 preprocess_conds：
+  txt 流 + ref 流（image_cond 早期块）各算一次；ref 流与词无关 → 两行位级相同。
+  cond_cat 把 txt_states/ref_states 各自 cat 成 batch-2（行序 uncond 在前），
+  ref_shapes 走 CONDConstant 原样透传（不参与 concat）。C++ `preprocess_ref` 只跑
+  一次（= ref_stream，与 dev 路径 forward 内的 ref 流同代码），denoise_pair 里
+  `cat({rs, rs})` 复制行——comfy 逐 cond 重算同值，位级等价（fixture 的
+  ref_states0 两行逐位相同实证）。
+- base i2i 图 = base t2i 图 + ref 节点：目标尺寸来自请求（EmptyFlux2LatentImage 恒
+  1024²），不随 ref 推导——Output-size 随 ref 的接线只在 dev 家族（ISTTP 输出喂
+  GetImageSize）。ref 链与 dev i2i 相同：ISTTP("area", 4MP) → ReferenceMultiLatent
+  ("resize", 1MP lanczos) → vae.encode；ref = klein t2i 锚 PNG（1024²）时 ISTTP 上采
+  2048² 再 lanczos 回 1024²。
+- i2i 解码的 untiled/tiled 分岔按 sd.py:1424-1466 的 try-untiled/catch-OOM 语义，两条
+  锚各冻住一个分支：dev i2i 锚渲染时（in-process，TE+DiT 常驻）untiled OOM → tiled
+  字节，C++ staged VRAM 下 untiled 能跑过（会得到不同字节）→ dev 显式钉死 tiled；
+  base i2i 锚在服务器 staged VRAM 下无 fallback 日志 → untiled → base 走忠实
+  try/catch（c10::OutOfMemoryError → emptyCache → decode_tiled）。
+- base i2i 位级锚：klein_base_i2i_s7.png `3290c41a9bb9d5119f3e1e4ffe788be8` /
+  latent `70f2d6c3d1d4df813d327a4658b0b660`（comfy 服务器两连渲逐位定；API 图 =
+  /tmp 构图的 base t2i 图 + ISTTP/ReferenceMultiLatent，tEXt prompt chunk 2196 B）。
+  fixtures 在 tests/fixtures/flux3_base_i2i/（`dump_flux3.py --base --i2i`，含首
+  forward 的 txt_states0/ref_states0 与 ref_chain 全链）；forwards=50 实证 batch-2
+  （每步一次双行前向）；dump 脚本 in-process 重渲与服务器锚逐位同（max_abs 0.0）。
+  性能：draw 2.58 s/it / 采样相 129 s vs comfy 原生 7.39 s/it / 369.5 s。
 - base 位级锚：klein_base_ref_s7.png `ceab4e320e7b514f08b98e4cf84ff773` /
   latent `9f8d57bb425506964ad275e60fe4eb0e`（comfy 服务器两连渲逐位定）；fixtures 在
   tests/fixtures/flux3_base/（`dump_flux3.py --base`，脚本内含 inference_mode 语义，
