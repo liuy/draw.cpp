@@ -6,11 +6,13 @@
 #include <vector>
 
 #include <ATen/cuda/CUDAContext.h>
+#include <ATen/cuda/CUDAGeneratorImpl.h>
 #include "test_util.h"
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <doctest/doctest.h>
 
 #include "kernels.h"
+#include "lt.h"
 #include "quant.h"
 #include "safetensors.h"
 
@@ -528,4 +530,119 @@ TEST_CASE("the per-shape algo pin hits exactly the pinned shapes") {
   CHECK(draw_scaled_mm_shape_override(4096, 4095, 24576) == -2);
   CHECK(draw_scaled_mm_shape_override(4096, 4096, 24575) == -2);
   CHECK(draw_scaled_mm_num_configs() > draw_scaled_mm_num_base_configs());
+}
+
+// The de-libtorch vertical slice: lt_linear replaces at::linear with direct
+// cuBLAS/cuBLASLt calls that replicate ATen's dispatch bit for bit. The shapes below
+// are the production ones the TE and vision towers actually run (Qwen3VL8B::kWeightShapes
+// for the 8B/4B text encoders, VisionConfig's block and merger geometry for the tower),
+// so the heuristic and cublas algo selection see the same problem both sides.
+namespace {
+at::Tensor randn_cuda(std::initializer_list<int64_t> shape, at::ScalarType dt, int64_t seed) {
+  at::Generator g = at::make_generator<at::CUDAGeneratorImpl>(c10::Device(at::kCUDA, 0).index());
+  g.set_current_seed(static_cast<uint64_t>(seed));
+  return at::randn(at::IntArrayRef(shape.begin(), shape.end()),
+                   ::std::optional<at::Generator>(g),
+                   ::std::optional<at::ScalarType>(dt), ::std::optional<at::Layout>(),
+                   ::std::optional<at::Device>(at::kCUDA), ::std::optional<bool>());
+}
+}  // namespace
+TEST_CASE("lt_linear is bitwise at::linear at the TE and vision production shapes") {
+  if (!at::cuda::is_available()) return;
+  const int64_t seed = 7;
+  const draw::LtRouteStats before = draw::lt_route_stats();
+  // te.cpp run_layer: 3D contiguous, no bias, fp32 - the plain-mm classic-cublas path.
+  // {K, N}: q/o, k/v, gate/up, down for the 8B and the 4B (2560-wide) TE.
+  for (const auto &[k, n] : {std::make_pair(int64_t(4096), int64_t(4096)),
+                             {int64_t(4096), int64_t(1024)},
+                             {int64_t(4096), int64_t(12288)},
+                             {int64_t(12288), int64_t(4096)},
+                             {int64_t(2560), int64_t(4096)},
+                             {int64_t(2560), int64_t(1024)},
+                             {int64_t(2560), int64_t(9728)},
+                             {int64_t(9728), int64_t(2560)}}) {
+    for (const int64_t m : {int64_t(77), int64_t(226), int64_t(1025)}) {
+      at::Tensor x = randn_cuda({1, m, k}, at::kFloat, seed);
+      at::Tensor w = randn_cuda({n, k}, at::kFloat, seed + 1);
+      at::Tensor want = at::linear(x, w);
+      at::Tensor got = draw::lt_linear(x, w);
+      CAPTURE(k);
+      CAPTURE(n);
+      CAPTURE(m);
+      CHECK(sizes(got) == sizes(want));
+      CHECK(at::equal(got, want));
+    }
+  }
+  // vision.cpp blocks and mergers: 2D contiguous, 1D bias - the cuBLASLt epilogue path,
+  // in both tower dtypes (fp32 for the TE stream, bf16 for the O1 ref stream).
+  for (const auto &[k, n] : {std::make_pair(int64_t(1152), int64_t(3456)),
+                             {int64_t(1152), int64_t(1152)},
+                             {int64_t(1152), int64_t(4304)},
+                             {int64_t(4304), int64_t(1152)},
+                             {int64_t(4608), int64_t(11520)},
+                             {int64_t(11520), int64_t(4096)}}) {
+    for (const at::ScalarType dt : {at::kFloat, at::kBFloat16}) {
+      const int64_t m = 1043;  // the 1024-patch grid + text rows tail, odd on purpose
+      at::Tensor x = randn_cuda({m, k}, dt, seed);
+      at::Tensor w = randn_cuda({n, k}, dt, seed + 1);
+      at::Tensor b = randn_cuda({n}, dt, seed + 2);
+      at::Tensor want = at::linear(x, w, b);
+      at::Tensor got = draw::lt_linear(x, w, b);
+      CAPTURE(k);
+      CAPTURE(n);
+      CAPTURE(drawtest::dtype_str(dt));
+      CHECK(sizes(got) == sizes(want));
+      CHECK(at::equal(got, want));
+    }
+  }
+  // A 3D contiguous input with bias folds through _flatten_nd_linear into the same
+  // addmm; the O1 tower's deepstack merger inputs arrive this way.
+  {
+    at::Tensor x = randn_cuda({1, 519, 4608}, at::kBFloat16, seed);
+    at::Tensor w = randn_cuda({11520, 4608}, at::kBFloat16, seed + 1);
+    at::Tensor b = randn_cuda({11520}, at::kBFloat16, seed + 2);
+    CHECK(at::equal(draw::lt_linear(x, w, b), at::linear(x, w, b)));
+  }
+  // A bf16 bias-less input rides the GemmEx classic path (ATen's mm).
+  {
+    at::Tensor x = randn_cuda({1, 519, 2560}, at::kBFloat16, seed);
+    at::Tensor w = randn_cuda({9728, 2560}, at::kBFloat16, seed + 1);
+    CHECK(at::equal(draw::lt_linear(x, w), at::linear(x, w)));
+  }
+  // Outside the claimed regime the helper must be at::linear verbatim: fp16 (flux2's
+  // dtype is a later family), and the k=1 / n=1 shapes where ATen's own Lt guard
+  // declines and the fallback chain takes over.
+  {
+    at::Tensor x = randn_cuda({64, 128}, at::kHalf, seed);
+    at::Tensor w = randn_cuda({256, 128}, at::kHalf, seed + 1);
+    at::Tensor b = randn_cuda({256}, at::kHalf, seed + 2);
+    CHECK(at::equal(draw::lt_linear(x, w, b), at::linear(x, w, b)));
+    at::Tensor xk1 = randn_cuda({64, 1}, at::kFloat, seed);
+    at::Tensor wk1 = randn_cuda({256, 1}, at::kFloat, seed + 1);
+    at::Tensor bk1 = randn_cuda({256}, at::kFloat, seed + 2);
+    CHECK(at::equal(draw::lt_linear(xk1, wk1, bk1), at::linear(xk1, wk1, bk1)));
+    at::Tensor xn1 = randn_cuda({64, 128}, at::kFloat, seed);
+    at::Tensor wn1 = randn_cuda({1, 128}, at::kFloat, seed + 1);
+    at::Tensor bn1 = randn_cuda({1}, at::kFloat, seed + 2);
+    CHECK(at::equal(draw::lt_linear(xn1, wn1, bn1), at::linear(xn1, wn1, bn1)));
+  }
+  // Routing: every claimed shape must actually take the direct paths - a silent
+  // at::linear fallback would pass each bitwise comparison above vacuously.
+  const draw::LtRouteStats after = draw::lt_route_stats();
+  CHECK_EQ(after.classic - before.classic, 24 + 1);
+  CHECK_EQ(after.lt - before.lt, 12 + 1);
+  CHECK_EQ(after.fallback - before.fallback, 3);
+  // DRAW_LT_LINEAR=0 forces the ATen path for production escape (read per call).
+  {
+    at::Tensor x = randn_cuda({77, 4096}, at::kFloat, seed);
+    at::Tensor w = randn_cuda({4096, 4096}, at::kFloat, seed + 1);
+    draw::lt_linear(x, w);
+    const long classic_before = draw::lt_route_stats().classic;
+    ::setenv("DRAW_LT_LINEAR", "0", 1);
+    CHECK(at::equal(draw::lt_linear(x, w), at::linear(x, w)));
+    ::setenv("DRAW_LT_LINEAR", "1", 1);
+    CHECK_EQ(draw::lt_route_stats().classic, classic_before);
+    draw::lt_linear(x, w);
+    CHECK_EQ(draw::lt_route_stats().classic, classic_before + 1);
+  }
 }

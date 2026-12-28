@@ -109,6 +109,7 @@ add_library(draw_ops STATIC
   src/quant.cpp
   src/kitchen_attn.cpp
   src/kitchen_gn.cpp
+  src/lt.cpp
   src/kernels.cu
   src/cutlass_gemm.cu)
 add_dependencies(draw_ops kitchen_sage)
@@ -120,7 +121,7 @@ target_include_directories(draw_ops PUBLIC
   ${CMAKE_SOURCE_DIR}/third_party/cutlass/include
   ${CMAKE_SOURCE_DIR}/third_party/cutlass_extensions
   ${CUDAToolkit_INCLUDE_DIRS})
-target_link_libraries(draw_ops PUBLIC draw_base ${KITCHEN_ARCHIVE} CUDA::cublasLt)
+target_link_libraries(draw_ops PUBLIC draw_base ${KITCHEN_ARCHIVE} CUDA::cublas CUDA::cublasLt)
 
 # L2: shared model towers - the Qwen3-VL TE (qwen + flux3 families) and the vision
 # tower (qwen i2i + the O1 ref path), plus the prompt-template/tokenization glue both
