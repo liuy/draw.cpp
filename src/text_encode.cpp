@@ -1,6 +1,8 @@
 // Ported from ComfyUI comfy/text_encoders/qwen_image21.py + qwen3vl.py (GPL-3.0).
 #include "text_encode.h"
 
+#include <algorithm>
+
 namespace draw {
 
 const char *const kT2ITemplate =
@@ -91,6 +93,47 @@ Flux3Prompt flux3_tokenize(const Qwen2Tokenizer &tok, const std::string &prompt)
   const size_t pad = (80 - p.ids.size() % 80) % 80;
   p.ids.insert(p.ids.end(), pad, kEndOfText);
   return p;
+}
+
+std::vector<int32_t> o1_tokenize(const Qwen2Tokenizer &tok, const std::string &text) {
+  // hidream_o1.py:69-87: the prompt tokenizes bare (no template), every pad row drops
+  // out, and the chat-template ids wrap it - prefix [<|im_start|>, user, \n], suffix
+  // [<|im_end|>, \n, <|im_start|>, assistant, \n, <|boi|>, <|tms|>].
+  std::vector<int32_t> ids = tok.encode(escape_important(text));
+  ids.erase(std::remove(ids.begin(), ids.end(), 151643), ids.end());
+  static const int32_t kPrefix[3] = {151644, 872, 198};
+  static const int32_t kSuffix[7] = {151645, 198, 151644, 77091, 198, 151669, 151673};
+  ids.insert(ids.begin(), kPrefix, kPrefix + 3);
+  ids.insert(ids.end(), kSuffix, kSuffix + 7);
+  return ids;
+}
+
+at::Tensor o1_position_ids(int64_t txt_len, int64_t h_p, int64_t w_p, at::Device device) {
+  // utils.py get_rope_index_fix_point, the T2I branch: the text run covers indices
+  // [0, txt_len) (ed is the FIRST <|image_pad|> at txt_len + 1, minus the skipped
+  // <|vision_start|>), then the image grid covers [txt_len, txt_len + h_p*w_p) - the
+  // grid's 4096 rows include the <|vision_start|> slot itself; no trailing text (st
+  // == len(input_tokens) exactly).
+  const int64_t image_len = h_p * w_p;
+  const int64_t total = txt_len + image_len;
+  at::Tensor ids = at::empty({3, total}, at::TensorOptions().dtype(at::kLong).device(device));
+  ids.slice(1, 0, txt_len) = at::arange(txt_len, at::TensorOptions().dtype(at::kLong)
+                                                              .device(device))
+                                 .unsqueeze(0)
+                                 .expand({3, txt_len});
+  // The image segment: stack([t, h, w]) + fix_point (4096) + st_idx (0); t sits at 0.
+  at::Tensor h_index = at::arange(h_p, at::TensorOptions().dtype(at::kLong).device(device))
+                           .view({-1, 1})
+                           .expand({h_p, w_p})
+                           .reshape(-1);
+  at::Tensor w_index = at::arange(w_p, at::TensorOptions().dtype(at::kLong).device(device))
+                           .view({1, -1})
+                           .expand({h_p, w_p})
+                           .reshape(-1);
+  ids.slice(1, txt_len, total).select(0, 0).fill_(4096);
+  ids.slice(1, txt_len, total).select(0, 1) = h_index + 4096;
+  ids.slice(1, txt_len, total).select(0, 2) = w_index + 4096;
+  return ids;
 }
 
 at::Tensor flux3_context(const TEOutput &out) {

@@ -90,6 +90,11 @@ TEContext te_slice_context_with_images(const at::Tensor &hidden,
 at::Tensor te_rope_matrix(const at::Tensor &cos, const at::Tensor &sin,
                           const at::Tensor &neg_sin);
 
+/** comfy_kitchen eager/rope.py:40-53 (llama.py:829-845's body), shared by the TE and the
+ *  O1 LM-as-DiT paths: x pairs (x[..., i], x[..., i + half]) rotate by the per-frequency
+ *  2x2 matrix m. */
+at::Tensor te_apply_rope_split_half1(const at::Tensor &x, const at::Tensor &m);
+
 /**
  * The int8 layer weights stay in the page cache (the mmap view); each encode() streams
  * them layer by layer: upload -> un-rotate in fp32 -> compute -> free, which keeps the

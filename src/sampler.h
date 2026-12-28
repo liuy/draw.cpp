@@ -55,4 +55,21 @@ at::Tensor sample(const DenoiseFn &denoise, const at::Tensor &context_pos,
                   const at::Tensor &context_neg, const at::Tensor &noise,
                   const std::vector<double> &sigmas, double cfg);
 
+/** normal_scheduler (samplers.py:682-704) over ModelSamplingDiscreteFlow: everything
+ *  runs on CPU (the BasicScheduler object is fresh and never device-moved, so its sigma
+ *  buffer and the linspace stay there), every value passes through python's float(), and
+ *  the trailing 0 only shows when sigma(sigma_min) escapes math.isclose's 1e-5 band. */
+std::vector<double> normal_sigmas(double shift, int steps);
+
+/** sample_lcm (k_diffusion/sampling.py:1121-1152) with CONST.noise_scaling: each step
+ *  takes the denoised prediction as the new x, redraws seed-streamed CUDA noise (one
+ *  generator for the whole run, default_noise_sampler), optionally clamps it to
+ *  +/- clip_std * noise.std(), and re-noises sigma_next * (noise_scale * noise) +
+ *  (1 - sigma_next) * x. The per-call denoise closure folds CONST.calculate_denoised and
+ *  owns the model's timestep convention (the O1 forward takes sigma*1000 and rescales
+ *  the denoise by sigma itself). */
+at::Tensor sample_lcm(const std::function<at::Tensor(const at::Tensor &x, double sigma)> &denoise,
+                      const at::Tensor &noise, const std::vector<double> &sigmas, uint64_t seed,
+                      double noise_scale, double clip_std, at::Device device);
+
 }  // namespace draw

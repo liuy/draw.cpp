@@ -19,10 +19,14 @@
 namespace draw {
 namespace {
 
-// comfy_kitchen eager/rope.py:40-53: x pairs (x[..., i], x[..., i + half]) rotate by the
-// per-frequency 2x2 matrix m; the diagonal gets the even terms, the off-diagonals the
-// cross terms. TE runs fp32 end to end, so freqs_cis.dtype == x.dtype and no upcast.
-at::Tensor apply_rope_split_half1(const at::Tensor &x, const at::Tensor &m) {
+// comfy.ldm.common_dit.rms_norm: F.rms_norm over the last dim with the weight.
+at::Tensor rms(const at::Tensor &x, const at::Tensor &w, double eps) {
+  return at::rms_norm(x, {x.size(-1)}, w, eps);
+}
+
+}  // namespace
+
+at::Tensor te_apply_rope_split_half1(const at::Tensor &x, const at::Tensor &m) {
   const int64_t half = x.size(-1) / 2;
   // ATen's C++ diagonal takes (offset, dim1, dim2) - offset first, unlike its name order.
   at::Tensor diagonal = m.diagonal(/*offset=*/0, /*dim1=*/-2, /*dim2=*/-1).movedim(-1, -2);  // (..., 2, half)
@@ -32,13 +36,6 @@ at::Tensor apply_rope_split_half1(const at::Tensor &x, const at::Tensor &m) {
   out.select(-2, 1).addcmul_(x.slice(-1, 0, half), m.select(-2, 1).select(-1, 0));
   return out.reshape(x.sizes());
 }
-
-/** comfy.ldm.common_dit.rms_norm: F.rms_norm over the last dim with the weight. */
-at::Tensor rms(const at::Tensor &x, const at::Tensor &w, double eps) {
-  return at::rms_norm(x, {x.size(-1)}, w, eps);
-}
-
-}  // namespace
 
 std::tuple<at::Tensor, at::Tensor, at::Tensor> te_freqs_cis(int64_t seq_len, at::Device device,
                                                             const TEConfig &cfg) {
@@ -388,8 +385,8 @@ void Qwen3VL8B::run_layer(TEPromptRun &run, const at::Tensor (&w)[7], int i) con
       at::linear(h, w[2]).view({1, run.total, cfg_.kv_heads, cfg_.head_dim}).transpose(1, 2);
   q = rms(q, n.qn, cfg_.norm_eps);
   k = rms(k, n.kn, cfg_.norm_eps);
-  q = apply_rope_split_half1(q, run.matrix);
-  k = apply_rope_split_half1(k, run.matrix);
+  q = te_apply_rope_split_half1(q, run.matrix);
+  k = te_apply_rope_split_half1(k, run.matrix);
   at::Tensor o = at::scaled_dot_product_attention(q, k, v, run.attn_mask, 0.0, false, std::nullopt, true);
   o = o.transpose(1, 2).reshape({1, run.total, cfg_.heads * cfg_.head_dim});
   run.x = run.x + at::linear(o, w[3]);

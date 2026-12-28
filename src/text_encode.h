@@ -53,6 +53,18 @@ struct Flux3Prompt {
 
 Flux3Prompt flux3_tokenize(const Qwen2Tokenizer &tok, const std::string &prompt);
 
+/** HiDream-O1 (hidream_o1.py:69-87): the bare prompt's ids (pad rows dropped) wrapped in
+ *  the chat-template constants, ending on <|boi|><|tms|>. The empty negative prompt
+ *  yields just the wrap - 10 ids. */
+std::vector<int32_t> o1_tokenize(const Qwen2Tokenizer &tok, const std::string &prompt);
+
+/** HiDream-O1 conditioning.py:203-223 (T2I branch of build_extra_conds): the (3, T)
+ *  MRoPE ids - text rows 0..txt_len-1 on every axis, then the 32-px grid at +4096
+ *  (t, row, col; row-major like the patchify order). The grid covers the whole image
+ *  segment [txt_len, T): <|vision_start|> sits at its first slot (skip_vision_start_
+ *  token=[1] shortens the TEXT run, not the grid), fix_point=4096. */
+at::Tensor o1_position_ids(int64_t txt_len, int64_t h_p, int64_t w_p, at::Device device);
+
 /** flux.py:236: the 8 tapped prelayer states movedim(1,2).flatten(2) - token-major rows,
  *  the tap index concatenated along the last dim: (1, S, 8 * hidden). */
 at::Tensor flux3_context(const TEOutput &out);
