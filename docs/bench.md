@@ -120,6 +120,24 @@ B-寄存器设计的 1 CTA/SM（117 寄存器）下的每行延迟链，2 行交
 - 环境注记：klein 的 VAE/TE/DiT 全部 fp16-eager 组合由 registry 策略决定（quant_ops.py:23
   禁 cuda 后端），位级锚绑定 venv214 + 此卡 + zlib 1.2.11，与 qwen21 同一份声明。
 
+## HiDream-O1 Goal ③ 收官基线（Round B，2026-12-28）
+
+- **位级锚**：t2i PNG md5 `83b38ec70b601c4b2640b5e4b2f43b0e`（comfy 服务器实渲 2048²，
+  seed 7 / 28 步 LCM / cfg 1.0 / int8 convrot 件）逐字节复现——CLI 两连跑与 e2e 闸门
+  md5 相同；latent 锚（tensor md5 `a8716535…`）Round A 已逐位，本轮闸门 = 终态 latent →
+  `o1_pixels`（bf16 绕行 + (x+1)/2）→ PNG 全文件（test_o1_dit 单元级 + test_o1_pipeline
+  e2e 双闸）。
+- **整机基线（RTX 4060 Ti，与前两族同机）**：`draw gen --model hidream-o1 --seed 7
+  --steps 28 --cfg 1.0` → sample 28.05 / 28.04 s = **1.00 / 1.00 s/it**（两轮一致，含
+  DiT 权重 build），e2e 墙钟 29.7 s，VRAM 峰值 **8604 MiB**（nvidia-smi
+  200 ms 轮询，2048² 大序列）。comfy 对照（Phase 0 实测同机）：int8 convrot **3.17 s/it**
+  （Prompt executed 93.13 s，VRAM staged 8090 MB）——约 **3.2 倍**；comfy fp8 原版
+  1.49 s/it 亦被反超 1.5 倍。O1 无 TE/VAE 相：gen 输出只有 seed/sample/s-it 项。
+- 范围记录：t2i 收官；i2i/ViT 双路未移植（checkpoint 里 visual.* ViT 权重 T2I 不跑，
+  编辑模式子图未接），详见 AGENTS.md「HiDream-O1 管线」节。28 步里首步是冷路径
+  （全序列 forward + 36 层 K/V 快照落盘），其余 27 步走热路径（fresh Q 4097 行对
+  cat([prefix, fresh]) 全 attention），与 comfy 的两段式同构。
+
 ## CUDA Graph 实验 + 5% 机器级差距归因（第二十八轮，2026-12-27）
 
 **实验裁决（用户拍板重试）**：DiT split 路径的 target forward 已按 CFG branch 捕获重放

@@ -302,6 +302,32 @@ dtype 提升、查表计算设备、标量语义、张量布局。位级锚定�
   冷步 forward + 36 层 KV 快照 + 热步 forward 逐位、28 步 LCM 终态 latent 逐位
   （= anchors_o1 位级锚）。
 
+### HiDream-O1 管线（pipeline.cpp generate_o1，Round B 2026-12-28）
+
+- `--model hidream-o1` 显式选择；模型目录只有
+  diffusion_models/hidream_o1_image_dev_int8_convrot.safetensors（LM-as-DiT 无 TE/VAE
+  权重）。conditioning = `o1_tokenize` + `o1_position_ids`；采样 = `normal_sigmas(3.0,
+  steps)` + `sample_lcm(7.6, 2.5)`，cfg 恒 1.0（dev 模板 SamplerCustom 单分支，非 1.0
+  直接拒绝不静默忽略）；宽高 32 对齐（patch）。CLI 打印无 te/vae 项（tokenizer-only +
+  像素重映射，无相级耗时）。
+- **像素解码链的 bf16 绕行是 load-bearing**（VAEDecode 在 pixel-space checkpoint 上）：
+  sd.py 的 pixel_space_vae 分支不改 working_dtypes（留在默认 [bf16, fp32]），Ada 上
+  vae_dtype 选 bf16（model_management.py:1301-1316 + 2072-2117）→ [-1,1] 像素先过 bf16
+  一圈 → identity decode（PixelspaceConversionVAE）→ fp32 → sd.py:540 默认
+  process_output `(x+1)/2 clamp[0,1]`。省掉 bf16 绕行会在大量像素的 uint8 截断上偏。
+  PNG = klein 家族：`encode_png(img, 4, truncate=true, tEXt prompt)`；tEXt 字节源是锚
+  PNG 本身（/tmp 的 api json 渲染后被改过：node 17 SaveLatent vs 锚内 VAESave），
+  dump_o1.py 负责从锚提取成 png_prompt.txt。初始噪声 = `make_noise(seed, {1,3,H,W})`
+  （prepare_noise CPU generator，与 fixture 逐位同）；x0 = 7.6*noise（CONST.noise_scaling
+  在 sigma0=1 上）。
+- Round B 闸门：test_o1_dit 的 28 步 LCM 终态 → `o1_pixels` → PNG 全文件 = 锚
+  `83b38ec70b601c4b2640b5e4b2f43b0e`（单元级，闸住采样态之后的全部字节）；test_o1_pipeline
+  （e2e 标签）走完整 Pipeline 同字节。
+- **i2i/ViT 双路留待后续**：checkpoint 里的 visual.* ViT 权重（108 层 BF16 plain，
+  K%256!=0）T2I 不跑；编辑模式子图（LoadImage → ImageScaleToTotalPixels(lanczos, 4MP)
+  → HiDreamO1ReferenceImages → build_extra_conds 的 ref 分支）未移植——锚 README 有
+  记录；generate_o1 对非空 ref_image 显式报错拒绝（静默退回 t2i 是陷阱）。
+
 ### VAE 编码
 
 - 编码链位级可对齐，分岔源是 SDPA 输入连续性（见 ATen 语义首条）与**因果卷积的执行形态**：
