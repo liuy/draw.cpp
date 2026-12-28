@@ -11,6 +11,7 @@
 #include <nlohmann/json.hpp>
 
 #include "kitchen_attn.h"
+#include "lt.h"
 #include "ops.h"
 
 namespace draw {
@@ -162,14 +163,14 @@ at::Tensor Flux3DiT::rope(const at::Tensor &ids) const {
 std::tuple<at::Tensor, at::Tensor, at::Tensor> Flux3DiT::mod3(const at::Tensor &lin,
                                                               const at::Tensor &vec) const {
   at::Tensor v = vec.dim() == 2 ? vec.unsqueeze(1) : vec;
-  auto parts = at::linear(at::silu(v), lin).chunk(3, -1);
+  auto parts = lt_linear(at::silu(v), lin).chunk(3, -1);
   // ModulationOut(*out[:3]): shift | scale | gate.
   return {parts[0], parts[1], parts[2]};
 }
 
 at::Tensor Flux3DiT::mlp_embed(const at::Tensor &in_w, const at::Tensor &out_w,
                                const at::Tensor &x) const {
-  return at::linear(at::silu(at::linear(x, in_w)), out_w);
+  return lt_linear(at::silu(lt_linear(x, in_w)), out_w);
 }
 
 at::Tensor Flux3DiT::block_forward(
@@ -281,7 +282,7 @@ at::Tensor Flux3DiT::preprocess_txt(const at::Tensor &context) const {
 
 at::Tensor Flux3DiT::txt_stream(const at::Tensor &context, const at::Tensor &vec0) const {
   // model.py:187-202: txt_in GEMM then the 5 txt blocks under the stream's modulation.
-  at::Tensor txt = at::linear(context, txt_in_w_);
+  at::Tensor txt = lt_linear(context, txt_in_w_);
   dbg("dbg_txt_in", txt);
   const auto [t_shift, t_scale, t_gate] = mod3(early_txt_, vec0);
   at::Tensor ids = text_ids(txt.size(1));
@@ -306,7 +307,7 @@ std::pair<at::Tensor, at::Tensor> Flux3DiT::ref_stream(
   for (const at::Tensor &ref : ref_latents) {
     flat.push_back(ref.flatten(2).transpose(1, 2));
   }
-  at::Tensor refs = at::linear(at::cat(flat, 1), emb_in_cond_);
+  at::Tensor refs = lt_linear(at::cat(flat, 1), emb_in_cond_);
   std::vector<at::Tensor> rids;
   rids.reserve(ref_latents.size());
   for (size_t i = 0; i < ref_latents.size(); i++) {
@@ -417,7 +418,7 @@ at::Tensor Flux3DiT::forward(const at::Tensor &x, const at::Tensor &t,
   dbg("dbg_early_scale", i_scale);
   dbg("dbg_early_gate", i_gate);
 
-  at::Tensor img = at::linear(x.flatten(2).transpose(1, 2), emb_in_image_);
+  at::Tensor img = lt_linear(x.flatten(2).transpose(1, 2), emb_in_image_);
   dbg("dbg_img_in", img);
   {
     at::Tensor pe = rope(image_ids(H, W, 0));
@@ -473,9 +474,9 @@ at::Tensor Flux3DiT::forward(const at::Tensor &x, const at::Tensor &t,
   // shift is the first chunk, scale the second. The head dim comes back here (B,1,C) -
   // a (B,C) target right-aligns against (B,N,C) and would collide with N at B>1.
   at::Tensor vec_final = vec_img.dim() == 2 ? vec_img.unsqueeze(1) : vec_img;
-  auto target = at::linear(at::silu(vec_final), final_ada_).chunk(2, -1);
+  auto target = lt_linear(at::silu(vec_final), final_ada_).chunk(2, -1);
   at::Tensor out = adaln(joint.slice(1, 0, H * W), target[1], target[0], config_.eps);
-  out = at::linear(out, final_lin_);
+  out = lt_linear(out, final_lin_);
   return out.transpose(1, 2).reshape({B, config_.in_channels, H, W});
 }
 

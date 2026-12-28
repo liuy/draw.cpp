@@ -15,6 +15,7 @@
 
 #include <nlohmann/json.hpp>
 
+#include "lt.h"
 #include "ops.h"
 
 
@@ -203,7 +204,7 @@ DiT::Sequence DiT::build_sequence(const at::Tensor &x, const at::Tensor &context
     // TextProjection.forward (model.py:37-38).
     at::Tensor c = context.to(x.options());
     at::Tensor normed = zero_centered_rms(c, txt_norm_w_, config_.eps);
-    return at::linear(at::gelu(at::linear(normed, txt_in_w_), "tanh"), txt_out_w_);
+    return lt_linear(at::gelu(lt_linear(normed, txt_in_w_), "tanh"), txt_out_w_);
   }();
 
   // model.py:268-269: slots past the end of the text fall off the end of the sequence.
@@ -235,7 +236,7 @@ DiT::Sequence DiT::build_sequence(const at::Tensor &x, const at::Tensor &context
       length += n;
     }
     const int64_t h = img.size(-2), w = img.size(-1);
-    parts.push_back(at::linear(img.flatten(2).transpose(1, 2), img_in_w_));
+    parts.push_back(lt_linear(img.flatten(2).transpose(1, 2), img_in_w_));
     ids.push_back(image_ids(pos, h, w, x.size(-2), x.size(-1), x.device()));
     segments.push_back({length, length + h * w, at::Tensor()});
     // model.py:288-289: the position advances by the longer side, the length by the area.
@@ -462,9 +463,9 @@ at::Tensor DiT::forward_impl(const at::Tensor &x, const at::Tensor &t, const at:
   at::Tensor temb_in = timestep_embedding(at::cat({tt, at::zeros({1}, tt.options())}).to(at::kFloat),
                                           256)
                            .to(dtype);
-  at::Tensor temb = at::linear(at::silu(at::linear(temb_in, time_lin1_w_)), time_lin2_w_);
+  at::Tensor temb = lt_linear(at::silu(lt_linear(temb_in, time_lin1_w_)), time_lin2_w_);
 
-  const auto mods = at::linear(at::silu(temb), modulation_w_).chunk(4, -1);
+  const auto mods = lt_linear(at::silu(temb), modulation_w_).chunk(4, -1);
   const auto split_rows = [](const at::Tensor &p) {
     // model.py:108-110: the last row is the t = 0 modulation, the rest the sampled t.
     return std::make_pair(p.slice(0, p.size(0) - 1, p.size(0)).unsqueeze(1),
@@ -568,11 +569,11 @@ at::Tensor DiT::forward_impl(const at::Tensor &x, const at::Tensor &t, const at:
   auto t_tail = tick();
   // LastLayer.forward (model.py:157-161): scale only, and only for the target rows; the
   // shift is zeros_like(scale[:1]) there — [1, 1, D], same rank as x, never a 4-D broadcast.
-  at::Tensor scale = at::linear(at::silu(temb.slice(0, 0, temb.size(0) - 1)), norm_out_w_)
+  at::Tensor scale = lt_linear(at::silu(temb.slice(0, 0, temb.size(0) - 1)), norm_out_w_)
                          .unsqueeze(1);
   hidden = adaln(hidden.slice(1, out_prefix, hidden.size(1)), scale, at::zeros_like(scale),
                  config_.eps);
-  hidden = at::linear(hidden, proj_out_w_);
+  hidden = lt_linear(hidden, proj_out_w_);
   sync();
   if (prof) {
     std::fprintf(stderr, "[dit] build_seq %.0f ms | 32 blocks: attn %.0f + mlp %.0f = %.0f ms | tail %.0f ms\n",
