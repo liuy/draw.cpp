@@ -199,6 +199,12 @@ at::Tensor flux3_lanczos(const at::Tensor &samples, int64_t width, int64_t heigh
 }
 
 GenResult Pipeline::generate_flux3(const SampleParams &params) {
+  // The base variant is t2i-only this round: its i2i chain (ref_latents riding
+  // preprocess_conds) has no anchor to gate against, so it is refused rather than
+  // silently rendering unanchored bytes.
+  if (model_ == "flux3-klein-base" && params.ref_image.defined() && params.ref_image.numel() > 0) {
+    throw std::runtime_error("flux3-klein-base i2i is not implemented (t2i only)");
+  }
   // The i2i target dims come from the scaled reference (the Output size subgraph feeds
   // GetImageSize into EmptyFlux2LatentImage), not from the request, so only t2i
   // validates width/height - but both of them, or a 16-aligned height would ride
@@ -269,13 +275,56 @@ GenResult Pipeline::generate_flux3(const SampleParams &params) {
   // dtype and device before the forward.
   std::vector<at::Tensor> ref_latents;
   if (has_ref) ref_latents.push_back(ref_latent);
-  auto denoise = [&](const at::Tensor &x, double sigma, const at::Tensor &ctx) {
-    at::Tensor t = at::tensor({sigma}, x.options());
-    at::Tensor out =
-        flux3_dit_->forward(x.to(at::kBFloat16), t, ctx.to(at::kBFloat16), sigmas, ref_latents);
-    return x - out.to(at::kFloat) * sigma;  // CONST.calculate_denoised
-  };
-  res.latent_raw = sample(denoise, ctx_pos, ctx_neg, noise, sigmas, params.cfg);
+  // model_base.py:1153-1164: without the flow map, the early text stream is preprocessed
+  // once per conditioning (the server runs sampling under torch.inference_mode,
+  // execution.py:822) and rides the conds; the distilled variant re-runs it inside every
+  // forward with the step's target time folded in.
+  const bool flow_map = flux3_dit_->flow_map();
+  at::Tensor ts_pos, ts_neg;
+  if (!flow_map) {
+    ts_pos = flux3_dit_->preprocess_txt(ctx_pos);
+    ts_neg = flux3_dit_->preprocess_txt(ctx_neg);
+  }
+  if (flow_map) {
+    auto denoise = [&](const at::Tensor &x, double sigma, const at::Tensor &ctx) {
+      at::Tensor t = at::tensor({sigma}, x.options());
+      at::Tensor out =
+          flux3_dit_->forward(x.to(at::kBFloat16), t, ctx.to(at::kBFloat16), sigmas, ref_latents);
+      return x - out.to(at::kFloat) * sigma;  // CONST.calculate_denoised
+    };
+    res.latent_raw = sample(denoise, ctx_pos, ctx_neg, noise, sigmas, params.cfg);
+  } else if (isclose_one(params.cfg)) {
+    // sampling_function drops the uncond branch at cfg 1.0 (samplers.py:621), so the
+    // surviving cond runs batch 1 through the same euler loop.
+    auto denoise = [&](const at::Tensor &x, double sigma, const at::Tensor &ts) {
+      at::Tensor t = at::tensor({sigma}, x.options());
+      at::Tensor out =
+          flux3_dit_->forward(x.to(at::kBFloat16), t, at::Tensor(), sigmas, ref_latents, ts);
+      return x - out.to(at::kFloat) * sigma;
+    };
+    res.latent_raw = sample(denoise, ts_pos, ts_neg, noise, sigmas, params.cfg);
+  } else {
+    // calc_cond_batch concatenates cond and uncond into ONE forward when the memory fit
+    // allows it, and the base anchor renders at exactly that shape - the doubled batch
+    // is not a bitwise-neutral transform of two separate forwards (kernel reductions
+    // differ), so the batched shape is the only one that can hit the anchor.
+    //
+    // The row order is uncond first: hooked_to_run collects [cond, uncond] but the
+    // concat candidates get reversed before the batch is popped (samplers.py:270-304),
+    // so row 0 carries the negative conditioning.
+    auto denoise_pair = [&](const at::Tensor &x, double sigma) {
+      at::Tensor x2 = at::cat({x, x});
+      at::Tensor t2 = at::tensor({sigma, sigma}, x.options());
+      at::Tensor ts2 = at::cat({ts_neg, ts_pos});
+      at::Tensor out =
+          flux3_dit_->forward(x2.to(at::kBFloat16), t2, at::Tensor(), sigmas, ref_latents, ts2);
+      // apply_model folds CONST.calculate_denoised over the whole batch before the
+      // chunk split (model_base.py:271,335).
+      at::Tensor den2 = x2 - out.to(at::kFloat) * sigma;
+      return std::make_pair(den2.slice(0, 1, 2), den2.slice(0, 0, 1));
+    };
+    res.latent_raw = sample_batched(denoise_pair, noise, sigmas, params.cfg);
+  }
   // Flux2's latent format is pass-through (latent_formats.py:243-244).
   res.latent = res.latent_raw;
   res.sample_ms = ms_since(t0);
@@ -512,9 +561,14 @@ Pipeline::Pipeline(const std::string &models_dir, const std::string &tokenizer_d
     te_file_ = std::make_unique<SafeFile>(root + "/text_encoders/qwen3vl_8b_int8_convrot.safetensors");
     dit_file_ = std::make_unique<SafeFile>(root + "/diffusion_models/qwen_image_2.1_int8_convrot.safetensors");
     vae_file_ = std::make_unique<SafeFile>(root + "/vae/qwen_image_2.1_vae_bf16.safetensors");
-  } else if (model_ == "flux3-klein") {
+  } else if (model_ == "flux3-klein" || model_ == "flux3-klein-base") {
+    // The base variant shares the TE and the VAE byte for byte (Phase 0); only the
+    // diffusion checkpoint differs, and with it the sampling shape (50 steps, cfg 4.0).
+    const std::string dit = model_ == "flux3-klein-base"
+                                ? "flux3-image-klein-base-int8-convrot.safetensors"
+                                : "flux3-image-klein-int8-convrot.safetensors";
     te_file_ = std::make_unique<SafeFile>(root + "/text_encoders/qwen3vl_4b_int8_convrot.safetensors");
-    dit_file_ = std::make_unique<SafeFile>(root + "/diffusion_models/flux3-image-klein-int8-convrot.safetensors");
+    dit_file_ = std::make_unique<SafeFile>(root + "/diffusion_models/" + dit);
     vae_file_ = std::make_unique<SafeFile>(root + "/vae/flux2-vae.safetensors");
   } else if (model_ == "hidream-o1") {
     // LM-as-DiT: the diffusion checkpoint is the whole model (no TE, no VAE weights).
@@ -522,7 +576,7 @@ Pipeline::Pipeline(const std::string &models_dir, const std::string &tokenizer_d
         root + "/diffusion_models/hidream_o1_image_dev_int8_convrot.safetensors");
   } else {
     throw std::runtime_error("unknown model family " + model_ +
-                             " (qwen21, flux3-klein or hidream-o1)");
+                             " (qwen21, flux3-klein, flux3-klein-base or hidream-o1)");
   }
 }
 
@@ -536,9 +590,10 @@ void Pipeline::enter(Stage stage) {
   flux2_vae_.reset();
   o1_dit_.reset();
   if (device_.is_cuda()) c10::cuda::CUDACachingAllocator::emptyCache();
+  const bool flux3 = model_ == "flux3-klein" || model_ == "flux3-klein-base";
   switch (stage) {
     case Stage::TE:
-      if (model_ == "flux3-klein") {
+      if (flux3) {
         // llama.py Qwen3VL_4BConfig: the 8B's attention geometry over a 2560-wide body,
         // stored under model.language_model.*.
         TEConfig cfg;
@@ -551,7 +606,7 @@ void Pipeline::enter(Stage stage) {
       }
       break;
     case Stage::DIT:
-      if (model_ == "flux3-klein") {
+      if (flux3) {
         flux3_dit_ = std::make_unique<Flux3DiT>(Flux3Config{}, device_, *dit_file_);
       } else if (model_ == "hidream-o1") {
         o1_dit_ = std::make_unique<HiDreamO1DiT>(O1Config{}, device_, *dit_file_);
@@ -560,7 +615,7 @@ void Pipeline::enter(Stage stage) {
       }
       break;
     case Stage::VAE:
-      if (model_ == "flux3-klein") {
+      if (flux3) {
         flux2_vae_ = std::make_unique<Flux2VAE>(device_, *vae_file_);
       } else {
         vae_ = std::make_unique<VAE>(VAEConfig{}, device_, *vae_file_);
@@ -580,7 +635,7 @@ void Pipeline::release_all() {
 }
 
 GenResult Pipeline::generate(const SampleParams &params) {
-  if (model_ == "flux3-klein") return generate_flux3(params);
+  if (model_ == "flux3-klein" || model_ == "flux3-klein-base") return generate_flux3(params);
   if (model_ == "hidream-o1") return generate_o1(params);
   if (params.width % 16 != 0 || params.height % 16 != 0) {
     throw std::runtime_error("width and height must be multiples of 16 (latent /16)");

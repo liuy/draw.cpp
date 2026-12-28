@@ -46,6 +46,12 @@ GenArgs parse_gen(int argc, char **argv, bool dump_mode) {
     if (!steps_set) a.steps = 28;
     if (!cfg_set) a.cfg = 1.0;
   }
+  // The official base workflow's diffusion subgraph: KSampler 50 steps at cfg 4.0 (real
+  // CFG - the distilled 16/1.0 stays on the shared struct defaults above).
+  if (!dump_mode && a.model == "flux3-klein-base") {
+    if (!steps_set) a.steps = 50;
+    if (!cfg_set) a.cfg = 4.0;
+  }
   return a;
 }
 
