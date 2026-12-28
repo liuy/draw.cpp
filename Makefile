@@ -55,7 +55,9 @@ fixtures:
 	tools/align/dump_dit_ref.py
 	tools/align/dump_vae_decode_stages.py
 	tools/align/dump_flux2_vae.py
+	tools/align/dump_flux3.py
 	tools/align/dump_flux3_i2i.py
+	tools/align/dump_o1.py
 
 # The acceptance comparison: draw's e2e output (produced by make check-e2e) vs ComfyUI's
 # reference PNG. compare.py has no defaults by design (--ref/--got are required), so the
