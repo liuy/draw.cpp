@@ -32,6 +32,7 @@ GenArgs parse_gen(int argc, char **argv, bool dump_mode) {
     else if (s == "--cuda-graph") a.cuda_graph = true;
     else if (s == "--model") a.model = next();
     else if (s == "--png-prompt-file") a.png_prompt_file = next();
+    else if (s == "--vae-decode") a.vae_decode = next();
     else throw std::runtime_error("unknown option " + s);
   }
   // The struct's plan values are qwen21's defaults; a hidream-o1 gen that left the

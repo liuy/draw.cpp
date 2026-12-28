@@ -39,6 +39,11 @@ TEST_CASE("flux3-klein i2i end to end reproduces the anchor PNG bytes") {
   p.steps = meta["steps"].get<int>();
   p.cfg = 1.0;
   p.seed = meta["seed"].get<int64_t>();
+  // The anchor is the tiled decode: dump_flux3.py --i2i reproduces these bytes
+  // deterministically (in-process VRAM pressure routes comfy through decode_tiled_,
+  // and our tiled leg matches it bitwise), so the gate pins the leg explicitly
+  // instead of letting Auto's environment-dependent fallback decide.
+  p.vae_decode = draw::VaeDecodeMode::Tiled;
   // LoadImage's output (PIL RGB, EXIF-transposed, /255) is frozen in the fixture so the
   // gate never depends on a JPEG decoder.
   p.ref_image = fx.load("loadimage");

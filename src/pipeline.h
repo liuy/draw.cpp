@@ -37,6 +37,7 @@ std::pair<int64_t, int64_t> ref_target_size(int64_t width, int64_t height);
  *  identical to PIL's (nodes.py rounding + PngImagePlugin/ZipEncode.c compression).
  *  Exported so the fixture tests can gate on md5 equality, not just SSIM. */
 std::vector<uint8_t> encode_png(const at::Tensor &img01);
+
 /** The full SaveImage form: compress_level (SaveImage passes 4), truncate (the current
  *  nodes.py does 255*image -> clip -> astype(uint8), no round), and tEXt chunks (the
  *  prompt metadata PngInfo). The 1-arg call is the qwen21 fixture form (level 6, round,
@@ -51,6 +52,9 @@ std::vector<uint8_t> encode_png(const at::Tensor &img01, int compress_level, boo
  *  through bf16 before landing back in fp32 for sd.py:540's (x+1)/2 clamp. Exported
  *  because that bf16 detour is load-bearing for the PNG md5 gate. */
 at::Tensor o1_pixels(const at::Tensor &latent_raw);
+
+/** sampler.h's VaeDecodeMode from the --vae-decode word; throws listing the vocabulary. */
+VaeDecodeMode parse_vae_decode(const std::string &mode);
 
 /** The HiDream-O1 edit-mode reference chain (conditioning.py prepare_ref_images over the
  *  official edit subgraph): the raw decoded ref (1, H, W, 3) fp32 0-1 plus the

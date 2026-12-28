@@ -12,6 +12,15 @@
 
 namespace draw {
 
+/** Which decode leg produces the klein VAE's bytes (sd.py:1417-1474). Auto mirrors
+ *  comfy's runtime contract - untiled first, decode_tiled_ only on a real OOM - so its
+ *  bytes are environment-dependent whenever the fallback fires; the anchor lines pin
+ *  Untiled explicitly instead of freezing one environment's accident. */
+enum class VaeDecodeMode { Untiled, Tiled, Auto };
+
+/** The --vae-decode value grammar: the three mode words, nothing else. */
+VaeDecodeMode parse_vae_decode(const std::string &mode);
+
 struct SampleParams {
   std::string prompt, negative;
   // Sentinels only: the real defaults are set by the CLI / HTTP layer before this is
@@ -25,6 +34,8 @@ struct SampleParams {
   at::Tensor ref_image;
   // tEXt chunks for the output PNG (SaveImage's PngInfo prompt metadata).
   std::vector<std::pair<std::string, std::string>> png_text;
+  // The klein VAE's decode leg (qwen21/o1 have a single leg and reject Tiled).
+  VaeDecodeMode vae_decode = VaeDecodeMode::Auto;
 };
 
 /**

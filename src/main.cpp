@@ -73,12 +73,13 @@ void usage() {
       "  draw gen -p PROMPT [-n NEG] [-o out.png] [--width N] [--height N]\n"
       "             [--steps N] [--cfg F] [--seed N] [--ref-image PATH]\n"
       "             [--model qwen21|flux3-klein|flux3-klein-base|hidream-o1] [--png-prompt-file PATH]\n"
-      "             [--models-dir DIR] [--device D] [--cuda-graph]\n"
+      "             [--vae-decode untiled|tiled|auto] [--models-dir DIR] [--device D] [--cuda-graph]\n"
       "  draw info [--models-dir DIR]\n"
       "  draw dump {tokens,te,dit,vae,sample} --out-dir DIR [same gen options]\n"
       "  draw serve [--host H --port N] [--models-dir DIR] [--cuda-graph]\n"
       "hidream-o1: official dev defaults --width 2048 --height 2048 --steps 28 --cfg 1.0\n"
-      "flux3-klein-base: official base defaults --steps 50 --cfg 4.0\n",
+      "flux3-klein-base: official base defaults --steps 50 --cfg 4.0\n"
+      "--vae-decode (klein VAE): untiled|tiled|auto, default auto = untiled first, decode_tiled on OOM\n",
       draw::kVersion);
 }
 
@@ -115,6 +116,7 @@ void cmd_gen(GenArgs a) {
   p.steps = a.steps;
   p.cfg = a.cfg;
   p.seed = a.seed;
+  p.vae_decode = draw::parse_vae_decode(a.vae_decode);
   if (!a.png_prompt_file.empty()) {
     // The exact bytes ride the PNG as one tEXt chunk; the klein anchor's md5 covers it.
     p.png_text = {{"prompt", read_text_arg(a.png_prompt_file)}};

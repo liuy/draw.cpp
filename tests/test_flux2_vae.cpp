@@ -81,6 +81,31 @@ TEST_CASE("the flux2 encode chain matches ComfyUI's vae.encode bitwise") {
   CHECK(latent.cpu().equal(fx.load("ref_latent_raw")));
 }
 
+TEST_CASE("the tiled decode reproduces the klein i2i anchor's tile math bitwise") {
+  // The retired dev i2i anchor (77deb480) froze the OOM fallback's bytes: its pixels in
+  // the i2i fixture are decode_tiled_ of the i2i latent, so they gate the tile fusion
+  // (three pass shapes, feather ramp, fp32 average /3) without a new dump. The untiled
+  // leg of the same latent must differ - the two modes are distinct semantics.
+  std::ifstream probe(drawtest::fixture_path("flux3/i2i.safetensors"));
+  REQUIRE_MESSAGE(probe, "missing fixture: flux3/i2i.safetensors (run "
+                         "tools/align/dump_flux3_i2i.py)");
+  draw::SafeFile fx(drawtest::fixture_path("flux3/i2i.safetensors"));
+  draw::SafeFile wf(VAE_PATH);
+  draw::Flux2VAE vae(at::Device(at::kCUDA), wf);
+  at::Tensor latent = fx.load("latent_raw");
+  REQUIRE(latent.sizes() == std::vector<int64_t>({1, 128, 104, 156}));
+
+  at::Tensor tiled = vae.decode_tiled(latent).add_(1.0).div_(2.0).clamp_(0.0, 1.0);
+  at::Tensor u8_tiled = tiled.mul(255.0).clamp(0.0, 255.0).floor().to(at::kByte);
+  at::Tensor want = fx.load("png_u8");
+  REQUIRE(want.sizes() == std::vector<int64_t>({1664, 2496, 3}));
+  CHECK(u8_tiled.squeeze(0).permute({1, 2, 0}).contiguous().equal(want));
+
+  at::Tensor untiled = vae.decode(latent).add_(1.0).div_(2.0).clamp_(0.0, 1.0);
+  at::Tensor u8_untiled = untiled.mul(255.0).clamp(0.0, 255.0).floor().to(at::kByte);
+  CHECK_FALSE(u8_untiled.equal(u8_tiled));
+}
+
 TEST_CASE("the flux2 decode reproduces the anchor PNG bytes") {
   const std::string fixture = drawtest::fixture_path(FIXTURE);
   std::ifstream probe(fixture);

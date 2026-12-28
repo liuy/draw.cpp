@@ -677,3 +677,12 @@ AGPL-3.0。参考代码 ComfyUI（GPL-3.0）与 Draw Things（GPL-3.0）可合�
      重叠实测加性（quant CTA 与 CUTLASS CTA 无法共驻）。打平需把 rotate→quant 融进
      GEMM 的 CUTLASS mainloop（native 同款路线，工程量另立一轮）。
   3. DiT 采样器其余融合核已接近访存下限。
+
+## 锚对齐方法论（2026-12-28 判例）
+
+锚对齐对象 = comfy 的**确定性代码语义**；凡对齐对象是环境偶然（OOM 触发的 tiled 兜底、当时的
+widget 值、缓存状态），必须显式 pin 语义或拒绝支持该形态。判例：①dev i2i 锚曾冻结 comfy 渲染时
+刻的 OOM→tiled 产物并按 family 分派复刻——已重构为 `--vae-decode untiled|tiled|auto` 显式模式
+（锚线 pin 模式，Auto 仅交付线且兜底触发时字节声明为环境相关）；②O1 ISTTP 缩放曾冻结 dev 渲染的
+`area/1` widget 态——非 4MP 恒等形态显式报错（lanczos/16 正语义进 backlog）。ViT 整塔 BF16 是
+comfy 官方政策（整塔保留，非 K 约束），非偶然，合法对齐。

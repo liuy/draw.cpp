@@ -342,28 +342,30 @@ GenResult Pipeline::generate_flux3(const SampleParams &params) {
   // Flux2's latent format is pass-through (latent_formats.py:243-244).
   res.latent = res.latent_raw;
   res.sample_ms = ms_since(t0);
-  // VAE phase: decode already leaves the image on the CPU in fp32.
+  // VAE phase: decode already leaves the image on the CPU in fp32. The mode is an
+  // explicit statement, not a family property: Auto keeps comfy's sd.py:1424-1466
+  // contract (untiled, decode_tiled_ on a real OOM), whose bytes change when the
+  // fallback fires - an environment outcome, declared non-deterministic in AGENTS.md.
+  // The anchor lines pin Untiled so no anchor depends on which leg a tight VRAM state
+  // happened to take.
   t0 = std::chrono::steady_clock::now();
   enter(Stage::VAE);
   at::Tensor img;
-  if (has_ref && !flow_map) {
-    // Base i2i mirrors sd.py:1424-1466: comfy attempts the untiled decode first and
-    // only an OOM falls back to decode_tiled_ (after a soft empty_cache) - its server
-    // log for the anchor shows no fallback, so the untiled bytes are the anchor's.
-    try {
+  switch (params.vae_decode) {
+    case VaeDecodeMode::Untiled:
       img = flux2_vae_->decode(res.latent_raw);
-    } catch (const c10::OutOfMemoryError &) {
-      c10::cuda::CUDACachingAllocator::emptyCache();
+      break;
+    case VaeDecodeMode::Tiled:
       img = flux2_vae_->decode_tiled(res.latent_raw);
-    }
-  } else if (has_ref) {
-    // The dev i2i anchor froze the OTHER outcome: its in-process render (TE + DiT still
-    // resident) OOM'd the 104x156 latent into decode_tiled_. C++ with staged VRAM fits
-    // untiled - which would render different bytes - so the tiled path is pinned to the
-    // anchor rather than rediscovered at runtime.
-    img = flux2_vae_->decode_tiled(res.latent_raw);
-  } else {
-    img = flux2_vae_->decode(res.latent_raw);
+      break;
+    case VaeDecodeMode::Auto:
+      try {
+        img = flux2_vae_->decode(res.latent_raw);
+      } catch (const c10::OutOfMemoryError &) {
+        c10::cuda::CUDACachingAllocator::emptyCache();
+        img = flux2_vae_->decode_tiled(res.latent_raw);
+      }
+      break;
   }
   res.vae_ms = ms_since(t0);
   release_all();
@@ -379,6 +381,13 @@ at::Tensor o1_pixels(const at::Tensor &latent_raw) {
   // then sd.py:540's process_output. The bf16 leg is the load-bearing rounding.
   at::Tensor img = latent_raw.cpu().to(at::kBFloat16).to(at::kFloat);
   return img.add_(1.0).div_(2.0).clamp_(0.0, 1.0);
+}
+
+VaeDecodeMode parse_vae_decode(const std::string &mode) {
+  if (mode == "untiled") return VaeDecodeMode::Untiled;
+  if (mode == "tiled") return VaeDecodeMode::Tiled;
+  if (mode == "auto") return VaeDecodeMode::Auto;
+  throw std::runtime_error("unknown --vae-decode mode " + mode + " (untiled|tiled|auto)");
 }
 
 namespace {
@@ -455,6 +464,13 @@ O1Ref o1_prepare_ref(const at::Tensor &ref_image, at::Device device) {
       std::sqrt(4.0 * 1024 * 1024 / (static_cast<double>(w0) * h0));
   const int64_t sw = py_round(static_cast<double>(w0) * scale_by);
   const int64_t sh = py_round(static_cast<double>(h0) * scale_by);
+  // The guard rides the ISTTP scale math before any tensor work: only the identity form
+  // is implemented (the anchors are exactly-4MP refs), so a ref the node would actually
+  // resample is rejected instead of silently pinning scale math as the whole semantic.
+  if (sw != w0 || sh != h0) {
+    throw std::runtime_error(
+        "lanczos/16 正语义未实现，请提供 4MP（2048²）参考图或使用恒等形态");
+  }
   O1Ref out;
   out.target_w = static_cast<int64_t>(std::floor(static_cast<double>(sw) / 32)) * 32;
   out.target_h = static_cast<int64_t>(std::floor(static_cast<double>(sh) / 32)) * 32;
@@ -508,6 +524,9 @@ GenResult Pipeline::generate_o1(const SampleParams &params) {
   if (params.steps < 1) throw std::runtime_error("steps must be positive");
   if (!isclose_one(params.cfg)) {
     throw std::runtime_error("hidream-o1 runs the official dev graph at cfg=1.0 (SamplerCustom, no negative branch)");
+  }
+  if (params.vae_decode == VaeDecodeMode::Tiled) {
+    throw std::runtime_error("--vae-decode tiled has no meaning for hidream-o1: the pixel-space decode has a single leg");
   }
   GenResult res;
   res.seed = params.seed;
@@ -668,6 +687,9 @@ GenResult Pipeline::generate(const SampleParams &params) {
   if (model_ == "hidream-o1") return generate_o1(params);
   if (params.width % 16 != 0 || params.height % 16 != 0) {
     throw std::runtime_error("width and height must be multiples of 16 (latent /16)");
+  }
+  if (params.vae_decode == VaeDecodeMode::Tiled) {
+    throw std::runtime_error("--vae-decode tiled has no meaning for qwen21: the VAE has a single decode leg");
   }
   const bool has_ref = params.ref_image.defined() && params.ref_image.numel() > 0;
   GenResult res;

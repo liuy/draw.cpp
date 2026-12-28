@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "cli.h"
+#include "sampler.h"
 
 namespace {
 
@@ -66,6 +67,24 @@ TEST_CASE("--cuda-graph defaults off and parses as a valueless flag") {
   char **argv = argv_of({"draw", "gen", "-p", "cat", "--cuda-graph"});
   const draw::GenArgs a = draw::parse_gen(3, argv + 2);
   CHECK(a.cuda_graph);
+}
+
+TEST_CASE("--vae-decode defaults to auto and parses its three modes") {
+  char **argv = argv_of({"draw", "gen", "-p", "cat"});
+  CHECK_EQ(draw::parse_gen(2, argv + 2).vae_decode, "auto");
+
+  for (const char *mode : {"untiled", "tiled", "auto"}) {
+    char **one = argv_of({"draw", "gen", "-p", "cat", "--vae-decode", mode});
+    CHECK_EQ(draw::parse_gen(4, one + 2).vae_decode, std::string(mode));
+  }
+}
+
+TEST_CASE("parse_vae_decode maps the three modes and rejects everything else") {
+  CHECK(draw::parse_vae_decode("untiled") == draw::VaeDecodeMode::Untiled);
+  CHECK(draw::parse_vae_decode("tiled") == draw::VaeDecodeMode::Tiled);
+  CHECK(draw::parse_vae_decode("auto") == draw::VaeDecodeMode::Auto);
+  CHECK_THROWS_AS(draw::parse_vae_decode("fast"), std::runtime_error);
+  CHECK_THROWS_AS(draw::parse_vae_decode(""), std::runtime_error);
 }
 
 TEST_CASE("a hidream-o1 gen resolves unset flags to the official dev graph defaults") {

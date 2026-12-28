@@ -24,6 +24,9 @@ struct GenArgs {
   // --png-prompt-file: a file whose exact bytes ride the PNG as one tEXt "prompt" chunk
   // (SaveImage embeds the workflow json; the klein anchor's md5 includes it).
   std::string png_prompt_file;
+  // --vae-decode untiled|tiled|auto: the klein VAE's decode leg (sampler.h's
+  // VaeDecodeMode). The string stays raw here; parse_vae_decode owns the vocabulary.
+  std::string vae_decode = "auto";
 };
 
 /** Parses the option tail of `gen` (or of `dump`, with dump_mode). In dump mode -o/--out
