@@ -4,24 +4,48 @@
 
 #include <array>
 #include <cmath>
+#include <filesystem>
 #include <stdexcept>
 
 namespace draw {
 namespace {
 
-at::Tensor fp32(const SafeFile &f, const std::string &key) {
-  if (!f.has(key)) throw std::runtime_error(f.path() + ": missing vision weight " + key);
-  return f.load(key).to(at::kFloat);
+// DRAW_O1_BISECT=<dir>: dump the FIRST tower forward's stage tensors, named after the
+// hooks tools/align/dump_o1_i2i.py registers on the comfy side (vit_patch_embed,
+// vit_pos_embeds, vit_block{i}, vit_merger_in/out) so a divergence bisects stage by
+// stage offline. Off in normal runs; shared with o1_dit.cpp's probe env.
+const char *vision_bisect_dir() {
+  static const char *d = std::getenv("DRAW_O1_BISECT");
+  return d;
+}
+
+void vision_dbg(const std::string &name, const at::Tensor &t) {
+  static int forwards = -1;
+  if (vision_bisect_dir() == nullptr) return;
+  if (name == "vision_forward_start") forwards++;
+  if (forwards != 0) return;
+  static const bool dir_ok = [] {
+    std::filesystem::create_directories(vision_bisect_dir());
+    return true;
+  }();
+  (void)dir_ok;
+  save_safetensors(std::string(vision_bisect_dir()) + "/" + name + ".safetensors",
+                   {{name, t.cpu().contiguous()}});
 }
 
 }  // namespace
 
 std::pair<at::Tensor, at::Tensor> vision_preprocess(const at::Tensor &image,
                                                     const VisionConfig &cfg) {
+  return vision_preprocess(image, cfg, 3136, 12845056);
+}
+
+std::pair<at::Tensor, at::Tensor> vision_preprocess(const at::Tensor &image,
+                                                    const VisionConfig &cfg, int64_t min_pixels,
+                                                    int64_t max_pixels) {
   // qwen_vl.py:25: batch, height, width, channels.
   const int64_t height = image.size(1), width = image.size(2);
   const int64_t factor = static_cast<int64_t>(cfg.patch_size) * cfg.spatial_merge;
-  const int64_t min_pixels = 3136, max_pixels = 12845056;
   const float mean = 0.5f, std = 0.5f;  // qwen3vl.py:65: Qwen3-VL normalizes to [-1, 1]
 
   // :36-46: round each side to the nearest multiple of 32 (banker's rounding), then
@@ -98,48 +122,64 @@ at::Tensor vision_mrope_position_ids(int64_t seq, int64_t start, int64_t size, c
 }
 
 Qwen3VLVisionModel::Qwen3VLVisionModel(const VisionConfig &cfg, at::Device device,
-                                       const SafeFile &weights)
+                                       const SafeFile &weights, VisionLoad load,
+                                       QuantMode qmode)
     : cfg_(cfg), device_(device) {
   const std::string v = "model.visual.";
-  patch_w_ = fp32(weights, v + "patch_embed.proj.weight").to(device_);
-  patch_b_ = fp32(weights, v + "patch_embed.proj.bias").to(device_);
+  // The plain tower weights: fp32-cast for the TE stream (CastWeightBiasOp follows the
+  // input dtype) or the checkpoint's own bf16 for the O1 ref path, where the pixel
+  // values arrive already bf16 and every layer keeps that dtype.
+  const auto plain = [&](const std::string &key) {
+    at::Tensor t = weights.load(key).to(device_);
+    return load == VisionLoad::FP32Cast ? t.to(at::kFloat) : t;
+  };
+  patch_w_ = plain(v + "patch_embed.proj.weight");
+  patch_b_ = plain(v + "patch_embed.proj.bias");
   // bf16 on purpose: the interpolated position table takes the module weight's dtype
   // (qwen35.py:652), unlike every other tower weight, which the reference casts to the
-  // fp32 input before use.
+  // input dtype before use.
   pos_embed_ = weights.load(v + "pos_embed.weight").to(device_);
   blocks_.reserve(cfg_.depth);
   for (int i = 0; i < cfg_.depth; i++) {
     const std::string p = v + "blocks." + std::to_string(i) + ".";
     Block b;
-    b.norm1_w = fp32(weights, p + "norm1.weight").to(device_);
-    b.norm1_b = fp32(weights, p + "norm1.bias").to(device_);
-    b.norm2_w = fp32(weights, p + "norm2.weight").to(device_);
-    b.norm2_b = fp32(weights, p + "norm2.bias").to(device_);
-    b.qkv_w = fp32(weights, p + "attn.qkv.weight").to(device_);
-    b.qkv_b = fp32(weights, p + "attn.qkv.bias").to(device_);
-    b.proj_w = fp32(weights, p + "attn.proj.weight").to(device_);
-    b.proj_b = fp32(weights, p + "attn.proj.bias").to(device_);
-    b.fc1_w = fp32(weights, p + "mlp.linear_fc1.weight").to(device_);
-    b.fc1_b = fp32(weights, p + "mlp.linear_fc1.bias").to(device_);
-    b.fc2_w = fp32(weights, p + "mlp.linear_fc2.weight").to(device_);
-    b.fc2_b = fp32(weights, p + "mlp.linear_fc2.bias").to(device_);
+    b.norm1_w = plain(p + "norm1.weight");
+    b.norm1_b = plain(p + "norm1.bias");
+    b.norm2_w = plain(p + "norm2.weight");
+    b.norm2_b = plain(p + "norm2.bias");
+    b.qkv_w = plain(p + "attn.qkv.weight");
+    b.qkv_b = plain(p + "attn.qkv.bias");
+    b.proj_w = plain(p + "attn.proj.weight");
+    b.proj_b = plain(p + "attn.proj.bias");
+    b.fc1_w = plain(p + "mlp.linear_fc1.weight");
+    b.fc1_b = plain(p + "mlp.linear_fc1.bias");
+    b.fc2_w = plain(p + "mlp.linear_fc2.weight");
+    b.fc2_b = plain(p + "mlp.linear_fc2.bias");
     blocks_.push_back(std::move(b));
   }
-  merger_.norm_w = fp32(weights, v + "merger.norm.weight").to(device_);
-  merger_.norm_b = fp32(weights, v + "merger.norm.bias").to(device_);
-  merger_.fc1_w = fp32(weights, v + "merger.linear_fc1.weight").to(device_);
-  merger_.fc1_b = fp32(weights, v + "merger.linear_fc1.bias").to(device_);
-  merger_.fc2_w = fp32(weights, v + "merger.linear_fc2.weight").to(device_);
-  merger_.fc2_b = fp32(weights, v + "merger.linear_fc2.bias").to(device_);
+  merger_.norm_w = plain(v + "merger.norm.weight");
+  merger_.norm_b = plain(v + "merger.norm.bias");
+  if (load == VisionLoad::NativeBf16) {
+    // The O1 checkpoint stores the merger pair as int8 convrot (the only quantized
+    // tower layers); with bf16 inputs the reference's cast gate keeps them quantized,
+    // so they run the int8 linear instead of a dequantized F.linear.
+    merger_fc1_ = load_quant_linear(weights, v + "merger.linear_fc1", device_, qmode);
+    merger_fc2_ = load_quant_linear(weights, v + "merger.linear_fc2", device_, qmode);
+  } else {
+    merger_.fc1_w = plain(v + "merger.linear_fc1.weight");
+    merger_.fc1_b = plain(v + "merger.linear_fc1.bias");
+    merger_.fc2_w = plain(v + "merger.linear_fc2.weight");
+    merger_.fc2_b = plain(v + "merger.linear_fc2.bias");
+  }
   for (size_t i = 0; i < cfg_.deepstack_indexes.size(); i++) {
     const std::string p = v + "deepstack_merger_list." + std::to_string(i) + ".";
     Merger m;
-    m.norm_w = fp32(weights, p + "norm.weight").to(device_);
-    m.norm_b = fp32(weights, p + "norm.bias").to(device_);
-    m.fc1_w = fp32(weights, p + "linear_fc1.weight").to(device_);
-    m.fc1_b = fp32(weights, p + "linear_fc1.bias").to(device_);
-    m.fc2_w = fp32(weights, p + "linear_fc2.weight").to(device_);
-    m.fc2_b = fp32(weights, p + "linear_fc2.bias").to(device_);
+    m.norm_w = plain(p + "norm.weight");
+    m.norm_b = plain(p + "norm.bias");
+    m.fc1_w = plain(p + "linear_fc1.weight");
+    m.fc1_b = plain(p + "linear_fc1.bias");
+    m.fc2_w = plain(p + "linear_fc2.weight");
+    m.fc2_b = plain(p + "linear_fc2.bias");
     deepstack_mergers_.push_back(std::move(m));
   }
 }
@@ -157,10 +197,12 @@ at::Tensor Qwen3VLVisionModel::deepstack_merger(int i, const at::Tensor &x) cons
 
 VisionOutput Qwen3VLVisionModel::forward(const at::Tensor &patches, const at::Tensor &grid) const {
   const int64_t ps = cfg_.patch_size, tps = cfg_.temporal_patch_size, ch = cfg_.in_channels;
+  vision_dbg("vision_forward_start", patches);
   // PatchEmbed (qwen35.py:470-472): strided conv3d, then the patch axis is flat.
   at::Tensor x = at::conv3d(patches.view({-1, ch, tps, ps, ps}), patch_w_, patch_b_,
                             /*stride=*/{tps, ps, ps});
   x = x.view({-1, cfg_.hidden});
+  vision_dbg("vit_patch_embed", x);
 
   // fast_pos_embed_interpolate (qwen35.py:616-666): bilinear resample of the learned
   // 48x48 grid onto the patch grid. The lookup and the four-corner sum run in the
@@ -198,6 +240,7 @@ VisionOutput Qwen3VLVisionModel::forward(const at::Tensor &patches, const at::Te
                 cfg_.spatial_merge, -1})
            .permute({0, 1, 3, 2, 4, 5})
            .flatten(0, 4);
+  vision_dbg("vit_pos_embeds", pe);
   x = x + pe;
 
   // rot_pos_emb (qwen35.py:586-614): the same patch order over (row, col) coordinates,
@@ -247,7 +290,10 @@ VisionOutput Qwen3VLVisionModel::forward(const at::Tensor &patches, const at::Te
                          .reshape({total, 3, cfg_.heads, cfg_.head_dim()})
                          .permute({1, 0, 2, 3});
     at::Tensor q = qkv.select(0, 0), k = qkv.select(0, 1), v = qkv.select(0, 2);
-    // apply_rope_split_half (llama.py:570-586) with the head axis broadcast by the (T,1,D/2,2,2) matrix.
+    // apply_rope_split_half (llama.py:570-586 via comfy_kitchen's eager rope.py): the
+    // mixed-dtype contract is `type_as(x)` - the math promotes to the fp32 table, then
+    // the result rounds back to the q/k dtype. The TE tower runs all-fp32 so the cast is
+    // a no-op there; the O1 tower runs bf16 q/k against the fp32 table.
     auto split_half = [&](const at::Tensor &t) {
       at::Tensor tt = t.unflatten(-1, {2, sin_half});                       // (T, H, 2, D/2)
       at::Tensor diag = matrix.diagonal(0, -2, -1).movedim(-1, -2);        // (T, 1, D/2, 2)
@@ -256,7 +302,7 @@ VisionOutput Qwen3VLVisionModel::forward(const at::Tensor &patches, const at::Te
                                 matrix.select(-2, 0).select(-1, 1));
       o2.select(-2, 1).addcmul_(t.slice(-1, 0, sin_half),
                                 matrix.select(-2, 1).select(-1, 0));
-      return o2.reshape(t.sizes());
+      return o2.reshape(t.sizes()).to(t.scalar_type());
     };
     q = split_half(q);
     k = split_half(k);
@@ -273,6 +319,7 @@ VisionOutput Qwen3VLVisionModel::forward(const at::Tensor &patches, const at::Te
     h = at::layer_norm(x, {cfg_.hidden}, b.norm2_w, b.norm2_b, 1e-6);
     h = at::linear(at::gelu(at::linear(h, b.fc1_w, b.fc1_b), "tanh"), b.fc2_w, b.fc2_b);
     x = x + h;
+    vision_dbg("vit_block" + std::to_string(i), x);
 
     // qwen35.py:689-690: deepstack taps after blocks 8/16/24 (Qwen3-VL indexes).
     for (size_t d = 0; d < cfg_.deepstack_indexes.size(); d++) {
@@ -282,11 +329,18 @@ VisionOutput Qwen3VLVisionModel::forward(const at::Tensor &patches, const at::Te
   // Main merger (qwen35.py:548-560): LayerNorm over hidden BEFORE the 2x2 reshape, so the
   // norm sees single-patch rows; the deepstack mergers norm the reshaped 4608 instead.
   // F.gelu default (erf) here too - only the block MLPs opt into tanh (qwen35.py:479).
-  out.merged = at::linear(
-      at::gelu(at::linear(at::layer_norm(x, {cfg_.hidden}, merger_.norm_w, merger_.norm_b, 1e-6)
-                              .view({-1, cfg_.hidden * ms * ms}),
-                          merger_.fc1_w, merger_.fc1_b)),
-      merger_.fc2_w, merger_.fc2_b);
+  // NativeBf16: the pair runs the int8 convrot linear (the O1 checkpoint's own storage).
+  at::Tensor normed = at::layer_norm(x, {cfg_.hidden}, merger_.norm_w, merger_.norm_b, 1e-6)
+                          .view({-1, cfg_.hidden * ms * ms});
+  vision_dbg("vit_merger_in", x);
+  if (merger_fc1_) {
+    // NativeBf16's int8 convrot pair: the O1 checkpoint's own storage for the merger.
+    out.merged = merger_fc2_->forward(at::gelu(merger_fc1_->forward(normed)));
+  } else {
+    out.merged = at::linear(at::gelu(at::linear(normed, merger_.fc1_w, merger_.fc1_b)),
+                            merger_.fc2_w, merger_.fc2_b);
+  }
+  vision_dbg("vit_merger_out", out.merged);
   return out;
 }
 
