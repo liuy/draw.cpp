@@ -127,6 +127,7 @@ mv_out 搜索前缀跟图内容走、落盘名带 `_2step`。
 | stb_image_write | master | nothings/stb (MIT/PD) | 5d89edc8bffd848f |
 | stb_image | v2.28 | nothings/stb (MIT/PD) | 38e08c1c5ab8869a |
 | comfy-kitchen SAGE attention | v0.2.45 | Comfy-Org/comfy-kitchen (Apache-2.0) | tag v0.2.45（tag 校验，勿混 main）|
+| cudnn-frontend | v1.26.0 | NVIDIA/cudnn-frontend (Apache-2.0) | 35fd7b0（= pytorch 2.14 submodule pin；头库，cudnn_sdpa.cpp 专用） |
 
 comfy-kitchen vendor 说明：只拷了 SAGE attention 的 `.cu/.cuh`（`sage_attention/` 全量 +
 `dtype_dispatch.cuh`/`float_utils.cuh`/`turing_mma.cuh`/`utils.cuh`/`cublaslt_runtime.h` +
@@ -653,7 +654,17 @@ GEMM 序列不变故位级安全），峰值 <3GB；DiT 相 int8 6.9GB 常驻；
   请求 1 个结果直接用（ATen 无 autotune）。Lt handle = cublas handle 的 cast。
 - flag 约定：`DRAW_<家族>_<OP>=0` 强制回 ATen 路径（生产逃生口；env 逐次读）。
   当前在役：`DRAW_LT_LINEAR`（round-1 linear 形态）与 `DRAW_LT_GEMM`（转置视图
-  linear + lt_matmul 的 mm/bmm 形态），均默认直连。
+  linear + lt_matmul 的 mm/bmm 形态），均默认直连；`DRAW_CUDNN_SDPA`（SDPA 第三轮
+  的 cudnn-attention 直连，qwen DiT 长文本段，规格与普查表见 docs/de-libtorch.md
+  §八-§十），默认直连。
+- **直连 cuDNN SDPA 必须复刻图构造与 plan 缓存**（判例 cudnn_sdpa.cpp）：同一
+  cudnn-frontend 版本（third_party vendored v1.26.0 = pytorch 2.14 pin）+ 同 libcudnn
+  （libtorch 捆绑 stub + 系统 9.26 子库）+ MHA.cpp build_graph 逐句（io/中间/计算
+  dtype、SCALE pass-by-value、fixSizeOneDimStrideSDPA、HeurMode A）+ MHAParams 式
+  缓存键（含 q/k/v/bias/o 的 dim/stride）；claim 门槛 = can_use_cudnn_attention
+  逐条复刻（不得吃进 ATen 会拒收的形状）。cudnn.h 是 NVIDIA 许可头，从参照 venv
+  （nvidia-cudnn-cu12 9.10.2 = torch 2.14.0+cu126 编译头集）取用、不 vendor，
+  `CUDNN_HOME` env 可覆盖（CMake find_path）。
 
 ## 环境与耦合
 

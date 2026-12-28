@@ -20,7 +20,7 @@ ATen 表面实测（`grep at::` 自由函数，v2.14.0）：**56 个算子**（�
 | 族 | 算子（调用数） | 档 | 实现路径 | 位保真策略 | 预估轮数 |
 |---|---|---|---|---|---|
 | **GEMM/linear** | linear(33) matmul(4) mm/bmm(隐含) | **A** | cuBLASLt/cuBLAS 直连 | 复刻 ATen 调用参数（§三、§七） | 2（fp32 TE 切片 + 全量）**已完成** |
-| SDPA | scaled_dot_product_attention(12) | A/B/C 拆 | cudnn 后端=直连；flash/mem_eff=vendor；math=自写 | 见 §五调查 | 3-4 |
+| SDPA | scaled_dot_product_attention(12) | A/B/C 拆 | cudnn 后端=直连（**已落地**，§十）；flash/mem_eff=vendor（普查表 §九 定清单）；math=自写 | 见 §五/§八-§十 | 2-3（余 flash/mem_eff vendor） |
 | conv 族 | conv2d(7) conv3d(1) | **A** | cuDNN v9 graph API 直连 | 复刻 ATen 图构造 + engine heuristic | 2 |
 | norm 族 | rms_norm(10) layer_norm(5) group_norm(2) var_mean(1) batch_norm(1) | **C** | 自写核（rms/LN 契约已逐位钉死，见 AGENTS.md）；batch_norm 待查（cudnn or native） | 归约序复刻（vectorized_layer_norm_kernel 契约） | 2 |
 | elementwise | silu(17) gelu(5) sin/cos/pow/exp/sqrt/rsqrt/abs(11) where(2) addcmul(4) div(2) clamp_min(2) rsub/add/mul(9) | **C** | 自写核（raw ptr 签名，与现有 kernels.cu 同模式） | 探针对拍（probe_native_eager.py 设施） | 2 |
@@ -132,7 +132,8 @@ cuda/CublasHandlePool.cpp）+ venv214 默认值实证（TF32 off、无 workspace
 5. norm 族（rms/LN 契约已钉，group_norm/batch_norm 考古）。
 6. conv 族（cuDNN 直连，VAE encode/decode + flux2 strip 语义，独立调查先行）。
 7. upsample/pooling/RNG/杂项。
-8. SDPA 族（§五）——最后攻硬骨头，前序所有族就位后 math 后端退路已自有。
+8. SDPA 族（§五/§八-§十）——cudnn 段已直连（第三轮）；余 flash（下一轮 vendor）与
+   mem_efficient（再下一轮 vendor）；math 后端零生产调用（普查 §九），无需自写。
 9. 收官：删 ATen 路径与 libtorch 链接、签名一次性切换、全量 make check + bench。
 
 ## 五、attention 专项调查（本轮只调查不实现）
@@ -157,11 +158,11 @@ ATen SDPA）、TE、vision 塔、VAE、O1 两段式。AGENTS.md 已钉死语义�
   heuristic。**结论：A 档库直连可行**，位保真 = 复刻图构造与 plan 选择（含 ATen 的
   sm/carveout 属性设置）。预估 1 轮 + 调试。
 - **math 后端**：纯 ATen 算子链（bmm+softmax+mask），前序族全就位后自然自有（C）。
-- **关键前置（下轮第一步）**：**逐段后端普查**——每个生产 SDPA 调用形状在干净进程里
-  实际落到哪个后端（comfy 优先级序 {flash,cudnn,efficient,math} vs 全局默认序
-  {flash,efficient,math,cudnn}，按 <128K 分岔；用 nsys 内核名或 SDP debug 设施）。
-  普查结果决定 vendor 哪几颗核是必须的（可能远少于全集——sm89 + head_dim 128 +
-  无 bool mask 的段基本全落 flash）。
+- **关键前置（第三轮已完成，见 §九普查表）**：**逐段后端普查**——每个生产 SDPA 调用形状
+  实际落到哪个后端。方法：nsys 抓 draw.cpp 六锚 e2e 的内核名归因 + comfy 侧干净进程逐段
+  复刻（comfy.ops 分支语义）双向确认，两侧内核名逐一相同。普查结论：**唯一落 cudnn 的
+  生产段 = qwen DiT 长文本段（≥128K 元素 + bool mask）**——第三轮已直连（§八/§九）；
+  其余段落 flash（大多数）/mem_efficient（TE、fp32 塔、VAE）。
 - SAGE int8（klein image 块）已自有，不占本调查。
 
 ## 六、本轮切片结论
@@ -240,3 +241,81 @@ v2.14 分派考古（LinearAlgebra.cpp `_matmul_impl`/`should_fold`、Blas.cpp
 
 flag：`DRAW_LT_GEMM`（本轮形态：lt_matmul + 转置视图 linear），`DRAW_LT_LINEAR`
 （round-1 形态），均默认直连、逐次读 env。
+
+## 八、SDPA 第三轮：段×后端普查 + cuDNN 直连（2026-12-29）
+
+普查方法：`nsys profile` 抓 draw.cpp 六锚 e2e（qwen t2i/i2i、flux3 dev t2i/i2i、base
+t2i/i2i、o1 t2i/i2i）按内核名归因（flash = `pytorch_flash::flash_fwd_kernel` 族、
+cudnn = `cudnn_generated_fort_native_sdpa_*`、efficient = `fmha_cutlassF_*`、math =
+`cunn_SoftMax` 非融合链）；comfy 侧用干净进程逐段复刻（comfy.ops 的 <128K 分支 +
+≥128K 优先级序，同形状同 mask 同 flag）以 torch.profiler 抓内核名——**两侧逐一相同**，
+与位级锚互证。归因排除项：flux3 `block_forward` 里 `dbg_image_b0` 的 per-backend
+bisect 探针（4 次 SDPA/forward，无 env 门控）在 flux3 trace 里制造假 cudnn/math/
+efficient 出现——flux3 生产 cudnn 调用数为 **0**，该探针是 ~27 ms/步的预存在性能税
+（本轮不动，记录在案）。
+
+### 九、段×后端普查表（sm89 = RTX 4060 Ti，cudnn 9.26 运行时）
+
+| 段 | dtype | 形状 B×H×S×D | mask/causal | <128K 分岔 | 后端（内核） |
+|---|---|---|---|---|---|
+| qwen TE 8B 层 attention（两 prompt） | fp32 | 1×32×{52,58,32}×128，GQA 32/8 | float 因果+pad 偏置 | ≥128K → comfy 序 | **mem_efficient**（`fmha_cutlassF_f32_aligned_64x128_rf_sm80`） |
+| qwen i2i 视觉塔 27 层 | fp32 | 1×16×~1028×80 | 无 | ≥128K → comfy 序 | **mem_efficient**（f32 rf 同上） |
+| qwen DiT 长文本段（t2i pos=52 / i2i pos txt2=50） | bf16 | 1×32×~50×128 | bool tril | ≥128K → comfy 序 | **cudnn**（`cudnn_generated_fort_native_sdpa_sm80_flash_fprop_wmma_f16_knob_1_64x64x128_4x1x1_cga1x1x1`）——**唯一 cudnn 生产段，已直连（§八）** |
+| qwen DiT 短文本段（neg=18 / i2i slot 前 8 行 + neg txt2=24） | bf16 | 1×32×≤31×128 | bool tril | <128K → 全局序 | **mem_efficient**（`fmha_cutlassF_bf16_aligned_64x128_rf_sm80`） |
+| qwen DiT 图像段 + prefix-KV 缓存段 | bf16 | 1×32×4096×128 | 无 | ≥128K → comfy 序 | **flash**（`flash_fwd_kernel` 128,128,32,4） |
+| qwen VAE enc/dec 中部 attention | bf16 | 1×1×hw×{768,1152} | 无 | ≥128K → comfy 序 | **mem_efficient**（`fmha_cutlassF_bf16_aligned_32x128_gmem_sm80`；gmem 变体 kMaxK=65536 吃大 head_dim——qwen_vae.cpp 里"head_dim 768 只有 math"的旧注释不实，位级连续性契约不受影响） |
+| flux3 TE 4B 层 attention（两 prompt） | fp32 | 1×32×80×128，GQA | float 偏置 | ≥128K → comfy 序 | **mem_efficient**（f32 rf） |
+| flux3 txt 块（5×2 步 dev / 5×2 cond base 预处理） | bf16 | 1×24×80×128 | 无 | ≥128K → comfy 序 | **flash** |
+| flux3 image_cond 块（ref 流） | bf16 | 1×24×4096×128 | 无 | ≥128K → comfy 序 | **flash** |
+| flux3 image 块 + single 块 | int8 | —（SAGE） | — | — | SAGE（自有，不占 SDPA） |
+| flux2 VAE attn_block（t2i 1 次 / i2i tiled 多次） | fp16 | 1×1×hw×512 | 无 | ≥128K → comfy 序 | **mem_efficient**（`fmha_cutlassF_f16_aligned_32x128_gmem_sm80`） |
+| o1 冷步 AR 段（t2i 30 行 / i2i 176 行，因果方形） | bf16 | 1×32×{30,176}×128，GQA 32/8 | is_causal | t2i <128K 全局序 / i2i ≥128K comfy 序 | **flash**（128,64,64,4 短序列变体） |
+| o1 gen 段 + 热步 KV 段 | bf16 | 1×32×{1024,4096}×128，GQA | 无 | ≥128K → comfy 序 | **flash** |
+| o1 i2i 视觉塔（ViT，bf16 整塔） | bf16 | 1×16×580×72 | 无 | ≥128K → comfy 序 | **flash** |
+| o1 TE | —（tokenizer-only 桩） | — | — | — | 无 SDPA |
+| qwen VAE decode（o1 像素管线无 VAE attention） | — | — | — | — | — |
+
+普查对 vendor 清单的含义：flash 是最大头（qwen DiT 图像/缓存段、flux3 全 fp32 段、
+o1 全部段）——下一轮 vendor `flash_attn/` 源（BSD-3）；mem_efficient 次之（TE/塔/VAE
+三类，f32 rf + bf16/f16 gmem 三个例化形态）——再下一轮 vendor `mem_eff_attention/`；
+cudnn 段只有一族，本轮直连完成；math 后端零生产调用（无需自写）。
+
+## 十、本轮直连落点（§八续）
+
+`src/cudnn_sdpa.{h,cpp}`（draw_ops 层）：`draw::sdpa_cudnn(q, k, v, attn_mask,
+dropout, is_causal, scale, enable_gqa)`——comfy.ops 的 <128K 分支 + ≥128K 优先级序
+语义内建（SdpPriority 由调用点持有不变）；claim 条件 = **有 mask（flash 恒拒收）+
+≥128K + can_use_cudnn_attention 门槛逐条复刻（sdp_utils.cpp:968 的 dense 推理域：
+dtype/形状/mask 形状/头维 ≤128 且 %8/s_k≠1/确定性关/硬件 sm80-121）+ dropout=0 +
+ragged env 未设**；命中即走 cudnn-frontend v1.26.0（third_party/cudnn-frontend，
+pytorch 2.14 同 pin）构建的图（MHA.cpp build_graph dense 分支逐句：io=BF16/
+中间=FLOAT/计算=FLOAT、SCALE 1×1×1×1 pass-by-value、generate_stats=false、
+causal_mask、bias 张量带 dim/stride、fixSizeOneDimStrideSDPA、validate→
+build_operation_graph→create_execution_plans({A})→check_support→build_plans），
+MHAParams 式 plan 缓存（thread_local 泄漏式）+ variant pack + caching allocator
+workspace + 逐调用 cudnnSetStream——与 ATen 同一 libcudnn（third_party/libtorch/lib
+的 stub + 系统 9.26 子库）、同 heuristic 输入 → 同 plan 同 kernel。未命中逐字回落
+`at::scaled_dot_product_attention`。cudnn.h 从参照 venv 的 nvidia-cudnn-cu12 9.10.2
+取用（torch 2.14.0+cu126 wheel 的编译头集；NVIDIA 许可头不 vendor，CUDNN_HOME/env
+可覆盖）；libcudnn.so.9 以 full-path 链入 draw_ops。
+
+调用点：qwen_dit.cpp attention() 的分 segment SDPA（普查唯一 cudnn 段）。
+attention_cached（无 mask → flash）与其余全部 SDPA 调用点不动。
+
+验收（三件套 + 性能）：
+
+- 单测（test_quant「sdpa_cudnn is bitwise at::SDPA's cudnn branch at the qwen
+  text-segment shapes」）：**21/21 位级断言全绿**——生产形状 226/218/1025 ×（permute
+  视图 + bool tril mask）、float mask 透传、图缓存二次命中、<128K 短段/无 mask fp32/
+  head_dim 136/DRAW_CUDNN_SDPA=0 四类回落逐位一致、mask+causal 拒收与 ATen 同错、
+  路由计数 direct 6+1 / fallback 5 钉死。
+- e2e：`make check` 四线全绿（unit 21 跑过 / e2e 6 锚 / memcheck 0 error / lint 0 告警）；
+  qwen t2i `DRAW_CUDNN_SDPA=0` 与直连两跑 PNG 同 md5 `cb513759…`；直连后 nsys 归因
+  与直连前**逐内核逐 grid 相同**（cudnn 32 次 (1,32,1) 同名同 grid——同 kernel 的
+  直接证明）。
+- 性能（25 步生产跑 vs docs/bench.md 基线）：qwen txt2img **1.43–1.44 s/it**（基线
+  1.44，flags on/off 同会话 1.44/1.44）；flux3 dev **0.67 s/it**（基线 0.67）；o1
+  **0.94 s/it**（基线 0.95–1.00）；op 表 12 行基线 ±1% 内。直连图构建一次 ~百 ms 级
+  由 plan 缓存摊销（与 ATen 同构）。
+
+flag：`DRAW_CUDNN_SDPA=0` 强制回 ATen 路径（生产逃生口，逐次读 env）。
