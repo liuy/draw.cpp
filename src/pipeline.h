@@ -9,7 +9,7 @@
 
 #include <torch/torch.h>
 
-#include "dit.h"
+#include "qwen_dit.h"
 #include "flux2_vae.h"
 #include "flux3_dit.h"
 #include "o1_dit.h"
@@ -17,7 +17,7 @@
 #include "safetensors.h"
 #include "te.h"
 #include "tokenizer.h"
-#include "vae.h"
+#include "qwen_vae.h"
 #include "vision.h"
 
 namespace draw {

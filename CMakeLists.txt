@@ -135,9 +135,9 @@ target_link_libraries(draw_models PUBLIC draw_ops)
 # format; draw_flux3: the Klein DiT + the FLUX.2 VAE; draw_o1: the LM-as-DiT (needs
 # the shared TE/vision towers, hence draw_models).
 add_library(draw_qwen STATIC
-  src/dit.cpp
-  src/vae.cpp
-  src/latent.cpp)
+  src/qwen_dit.cpp
+  src/qwen_vae.cpp
+  src/qwen_latent.cpp)
 target_link_libraries(draw_qwen PUBLIC draw_ops)
 
 add_library(draw_flux3 STATIC

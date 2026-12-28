@@ -1,6 +1,6 @@
 // Ported from ComfyUI comfy/ldm/qwen_image21/model.py (GPL-3.0). Line references in the
 // body point at that file.
-#include "dit.h"
+#include "qwen_dit.h"
 
 #include <algorithm>
 #include <atomic>

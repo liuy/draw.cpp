@@ -8,7 +8,7 @@
 #include "test_util.h"
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <doctest/doctest.h>
-#include "vae.h"
+#include "qwen_vae.h"
 #include "safetensors.h"
 
 namespace {

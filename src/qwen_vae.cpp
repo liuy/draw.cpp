@@ -1,5 +1,5 @@
 // Ported from ComfyUI comfy/ldm/wan/vae2_2.py + comfy/ldm/wan/vae.py (GPL-3.0).
-#include "vae.h"
+#include "qwen_vae.h"
 
 #include <algorithm>
 #include <stdexcept>

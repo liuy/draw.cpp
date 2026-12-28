@@ -1,7 +1,7 @@
 // Ported from ComfyUI comfy/latent_formats.py:955-982 (QwenImage21, GPL-3.0). The
 // constants are the float32 values ComfyUI stores, transcribed at full precision so the
 // rounding matches rather than the 4-decimal source text.
-#include "latent.h"
+#include "qwen_latent.h"
 
 namespace draw {
 namespace {

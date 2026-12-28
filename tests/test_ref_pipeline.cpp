@@ -12,7 +12,7 @@
 #include <stb_image_write.h>
 
 #include "image.h"
-#include "latent.h"
+#include "qwen_latent.h"
 #include "pipeline.h"
 #include "safetensors.h"
 

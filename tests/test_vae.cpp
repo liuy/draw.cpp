@@ -15,7 +15,7 @@
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <doctest/doctest.h>
 
-#include "vae.h"
+#include "qwen_vae.h"
 #include "ops.h"
 #include "pipeline.h"
 #include "safetensors.h"

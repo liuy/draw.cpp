@@ -1,6 +1,6 @@
 #include "pipeline.h"
 
-#include "latent.h"
+#include "qwen_latent.h"
 #include "safetensors.h"
 #include "text_encode.h"
 

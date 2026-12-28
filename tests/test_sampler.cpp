@@ -8,9 +8,9 @@
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <doctest/doctest.h>
 
-#include "latent.h"
+#include "qwen_latent.h"
 #include "sampler.h"
-#include "dit.h"
+#include "qwen_dit.h"
 #include "safetensors.h"
 
 namespace {
