@@ -1,0 +1,183 @@
+# 去 libtorch（de-libtorch）
+
+**目标**：把 draw.cpp 的算子执行面从 libtorch/ATen 迁到自有实现（库直连 + vendor 核 + 自写核），
+最终二进制不再链接 `libtorch_cuda.so`。**红线**（用户裁决，违反即返工）：
+
+1. **md5 锚全程不破**：迁移按算子逐个走，每个替换实现与 ATen 路径**位级一致**；
+   现有 e2e 2 步锚是每步的验收闸门。策略分三类：
+   - 库直连（A 档）：复刻 ATen 的调用参数与 algo 选择策略（同一 cuBLASLt/cuDNN、同一
+     descriptor、同一 heuristic 输入 → 同一内核与归约序）；
+   - vendor 同源码（B 档）：拷 ATen 同源上游核（kitchen_sage 判例）；
+   - 自写核（C 档）：归约序考古，逐位复刻（rms_rope/adaln/swiglu 融合核判例）。
+2. **性能不倒退**：`make bench` 对照 docs/bench.md 基线（txt2img 1.44 s/it 等）。
+3. **小步提交，每步锚绿**；双路径并存 + flag 切换，ATen 路径保留到全量迁移完成才删。
+
+## 一、算子分类账
+
+ATen 表面实测（`grep at::` 自由函数，v2.14.0）：**56 个算子**（另有 ~40 个方法式调用，
+其中 view/reshape/transpose/permute/slice 等纯元数据操作归底座）。按迁移单位（族）分四档：
+
+| 族 | 算子（调用数） | 档 | 实现路径 | 位保真策略 | 预估轮数 |
+|---|---|---|---|---|---|
+| **GEMM/linear** | linear(33) matmul(4) mm/bmm(隐含) | **A** | cuBLASLt/cuBLAS 直连 | 复刻 ATen 调用参数（§三） | 1（fp32 TE 子族，本轮）+1（全量） |
+| SDPA | scaled_dot_product_attention(12) | A/B/C 拆 | cudnn 后端=直连；flash/mem_eff=vendor；math=自写 | 见 §五调查 | 3-4 |
+| conv 族 | conv2d(7) conv3d(1) | **A** | cuDNN v9 graph API 直连 | 复刻 ATen 图构造 + engine heuristic | 2 |
+| norm 族 | rms_norm(10) layer_norm(5) group_norm(2) var_mean(1) batch_norm(1) | **C** | 自写核（rms/LN 契约已逐位钉死，见 AGENTS.md）；batch_norm 待查（cudnn or native） | 归约序复刻（vectorized_layer_norm_kernel 契约） | 2 |
+| elementwise | silu(17) gelu(5) sin/cos/pow/exp/sqrt/rsqrt/abs(11) where(2) addcmul(4) div(2) clamp_min(2) rsub/add/mul(9) | **C** | 自写核（raw ptr 签名，与现有 kernels.cu 同模式） | 探针对拍（probe_native_eager.py 设施） | 2 |
+| RNG | randn(4) Generator/manual_seed(3) | **C** | Philox4_32-10 + normal_distribution 内核复刻 | 种子/offset 递增序 + Box-Muller 序复刻 | 1 |
+| upsample 族 | nearest2d exact2d bilinear bicubic lanczos_aa(5) | **C** | 自写采样核 | 边界/aa 权重与 ATen 逐位（lanczos_aa 最重） | 1-2 |
+| pooling | avg_pool2d(1) adaptive(1) | **C** | 自写 | 窗口求和序 | 0.5 |
+| 内存/布局 | cat(34) stack(8) constant_pad_nd(4) embedding(2) nonzero(2) index_select(7) chunk(8) contiguous/clone | **C** | 自写 gather/scatter/memcpy 核 | 逐位平凡（无算术） | 1 |
+| creation | empty(26) zeros(16) ones(3) full(3) arange(32) linspace(4) tensor(16) …like(5) from_blob(2) | 底座 | 底座 Tensor 自带（CPU+CUDA） | 逐位平凡；arange/linspace 遵守"CPU 查表后上卡"铁律 | 归底座轮 |
+| int8 GEMM | _int_mm(5) | **D** | 已有（cutlass_gemm.cu + int8_gemm_lt） | 已位级（int32 精确） | 0（换管道即可） |
+| SAGE attn | klein int8 块 | **D** | 已有（kitchen_sage vendor） | 已位级 | 0 |
+| 融合核 | swiglu/rotate+quant/rms_rope/adaln | **D** | 已有（kernels.cu） | 已位级（test_ops 钉死） | 0 |
+| 杂项 | aminmax(1) outer(1) kron(1) scalar_tensor(2) | **C** | 自写（CPU 常驻居多：freq 表/Hadamard 构造） | 归约序（aminmax）或 CPU 平凡 | 0.5 |
+
+四档算子数（按族计 16 族）：A 3 族（GEMM、SDPA-cudnn、conv）、B 2（SDPA-flash/mem_eff）、
+C 9、D 3。调用密度大头：GEMM 族（37 次）+ elementwise（50+ 次）+ cat/layout（60+ 次）。
+
+**CPU 面不迁移的部分**：tokenizer/unicode/safetensors 本就无 ATen；`at::tensor` 系 host 构造
+在底座里保留 CPU 实现；"查表先 CPU 算完再上卡"的既定铁律（inv_freq、sigma 表、vision 坐标表）
+意味着相当一部分 arange/linspace/cos/sin 调用留在 CPU 路径，底座的 CPU Tensor 一并覆盖。
+
+## 二、张量底座设计
+
+参考实现取舍（调研结论）：
+
+- **ggml**：`ggml_tensor{type, ne[4], nb[4], data, backend}`，无 allocator（ggml_allocr 另立）、
+  图执行。优点是极简；缺点：4-D 上限（我们 rope 矩阵 6-D）、视图=指针算术无所有权、
+  流模型薄弱（本项目 TE 侧流预取是 load-bearing）。
+- **candle**：Rust `Tensor{storage: Arc<RwLock<Storage>>, layout: shape+stride}`，strided 布局、
+  按 tensor 独立分配（无 caching allocator——candle 靠显存托管）。流经 cudarc 的每流队列。
+- **tinygrad**：lazy AST + LRU buffer 池，realize 时分配。不适合我们：eager 位级复刻与
+  lazy 化简的融合序不兼容。
+- **取 candle 的形状**（storage + strided layout，无维数上限），**取 torch/ggml 的内存模型**
+  （caching allocator——candle 的逐分配在我们的 1.44 s/it 基线下不可行），流模型自建。
+
+设计（实现轮落 `src/tensor.{h,cpp}` + `src/allocator.cpp`）：
+
+- `Tensor`：`dtype ∈ {fp32, bf16, fp16, i8, i32, i64, bool, u8}`、`Shape`（int64 向量）、
+  `strides`（元素单位）、`storage_offset`、`std::shared_ptr<Storage>`。`Storage{data, nbytes,
+  device, deleter}`。视图操作（transpose/reshape/slice）纯元数据，与 at::Tensor 同语义
+  （`is_contiguous`/`is_non_overlapping_and_dense` 判定照抄 ATen 语义——GEMM 族直连的
+  cublasCommonArgs 折叠依赖这些判定）。
+- `Device{CPU | CUDA(index)}`；单一 GPU 纪律。
+- **allocator**：自有 caching allocator——段式 cudaMalloc + 尺寸桶空闲表 + **流标签**
+  （块记录分配时所在流；跨流释放走事件栅栏，语义对齐 c10 的 record_stream，原因：TE 权重
+  预取的侧流别名陷阱（AGENTS.md「跨流裸 cudaMemcpy」条目）在生产中已咬过一次）。
+  CUDA Graph 池（`--cuda-graph` 的 capture 语义）后置到 SDPA 族轮——届时 allocator 需要
+  graph pool 通道，接口预留不实现。
+- **streams**：`CudaStream` 薄封装（默认流 + 命名侧流）；`StreamGuard`。迁移期底座侧的
+  "当前流"= `at::cuda::getCurrentCUDAStream()`（shim 层桥接，见下）。
+- **ATen 互转 shim**（迁移期的关键结构，保证"算子逐个迁移而全局签名不炸"）：
+  - `from_aten(at::Tensor) -> Tensor`：零拷贝（包 data_ptr + shape/stride，ATen 侧持引用）。
+  - `to_aten(Tensor) -> at::Tensor`：`from_blob` + shared_ptr keep-alive 闭包。
+  - **新算子签名保持 at::Tensor 进出**（本轮 lt_linear 即如此：内部直连库，边界零改）。
+    底座类型在算子实现内部生长；全量迁移完成后再做一次性签名切换（最后一轮）。
+- RNG：`PhiloxState`（seed + offset），`randn` 的 offset 递增率复刻
+  distribution_kernel.cu（每个 launch 消耗 `(grid*block/4)*unroll` 个 counter——精确值
+  待 RNG 轮探针定案）。
+
+## 三、GEMM 族位保真规格（A 档判例，本轮切片落地）
+
+ATen v2.14.0 源码（aten/src/ATen/native/Linear.cpp、native/cuda/Blas.cpp、cuda/CUDABlas.cpp、
+cuda/CublasHandlePool.cpp）+ venv214 默认值实证（TF32 off、无 workspace env、bf16 splitk 允许）：
+
+- **linear 无 bias** → `matmul` → 3D@2D 折叠成 2D mm（`M'=S`，convrot 判例已证折叠）→
+  `addmm_out_cuda_impl(beta=0)`：**beta=0 永不进 Lt 路径**（`isInputCompliesAddmmCudaLt`
+  要求 beta==1）→ 经典 cuBLAS：
+  - fp32：`cublasSgemm(h, CUBLAS_OP_T, CUBLAS_OP_N, m=N, n=M, k=K, &1, w, K, x, K, &0, out, N)`
+    （m/n 是 cublas 列主序：C 列主 N×M = out 行主 M×N 的转置视图；w 以存储布局直传，
+    TRANSA=T 抵消）。
+  - bf16：`cublasGemmEx(h, T, N, N, M, K, &falpha, w, CUDA_R_16BF, K, x, CUDA_R_16BF, K,
+    &fbeta, out, CUDA_R_16BF, N, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP)`，
+    调用期间 math mode = CUBLAS_DEFAULT_MATH（bf16 reduction 默认允许 splitk，不加
+    DISALLOW mask）。
+  - **handle 状态必须复刻**（否则 cublas 内部 algo 选择漂移 → 归约序变）：
+    `cublasSetStream(当前流)` 每次调用前设置；`cublasSetWorkspace(h, ws, 8519680)`
+    （`CUBLAS_WORKSPACE_CONFIG` 缺省 `:4096:2:16:8`，sm_89 非 Hopper/Blackwell）；
+    `cublasSetMathMode(CUBLAS_DEFAULT_MATH)`（TF32 off 实证）。
+- **linear 带 1D bias**（输入 2D 或 nD 连续）→ `at::addmm(bias, x2d, w.t())` →
+  beta=1 + bias 可熔 → **cuBLASLt gemm_and_bias 路径**：
+  - descriptor：compute=`CUBLAS_COMPUTE_32F`（fp32）/同（bf16），scale=`CUDA_R_32F`，
+    TRANSA=T、TRANSB=N，`CUBLASLT_EPILOGUE_BIAS` + BIAS_POINTER；
+  - 布局（CuBlasLtMatrixLayout 的 t-swap 语义）：A=(ab, K, N, ld=K)（w 直传）、
+    B=(ab, K, M, ld=K)、C=D=(c, N, M, ld=N)；
+  - preference：`MAX_WORKSPACE_BYTES=1048576`（CUBLASLT_WORKSPACE_SIZE 缺省 1024 KiB；
+    统一工作区不改尺寸）+ `MIN_ALIGNMENT_{A,B,C,D}` = 指针实际对齐
+    （`getAlignment`：≤256 的最大 2 的幂整除地址——caching allocator 512 对齐 → 256）；
+    fp32 不设 REDUCTION_SCHEME mask，bf16 默认（AllowReducedPrecisionWithSplitK）不设；
+  - **heuristic 请求 1 个结果，直接用 heur[0]，无 autotune**；`cublasLtMatmul(h, desc,
+    &alpha(1), w, Ad, x, Bd, &beta(0), out, Cd, out, Cd, &algo, ws_ptr, 1048576, stream)`；
+  - heuristic 返回 0 或调用失败 → 回退经典 gemm + bias 显式广播加（复刻该回退分支）。
+  - alpha/beta 按值放栈上取地址传（opmath fp32）。
+- **algo 选择的位级论证**：同一 cublasLt/cublas 库、同一 descriptor/preference/workspace
+  尺寸、同一 GPU → heuristic 返回同一 algo → 同一内核与归约序。形状（含 M' 折叠后的
+  尺寸）两侧一致（调用侧不改形状语义），故 cublas 内部按形状换 algo 的行为（convrot
+  down-proj M'≈2496-2788 判例）自动同轨。
+
+## 四、迁移路线图（价值/风险排序）
+
+1. **GEMM 族 fp32/bf16 linear 子族**（本轮切片）：TE 全 fp32 linear（te.cpp run_layer 7 处）、
+   vision 塔线性（fp32/bf16 带 bias）、DEQUANT 分支。验收 = 位级 A/B 单测 + e2e 锚。
+2. GEMM 族全量：DiT modulation/末层 linear（qwen/flux3/o1）、VAE 线性、convrot 反量化的
+   matmul（3D 折叠 + bmm 路径）、`rotate_act` bmm。flag 铺开 + 形状探针
+   （tools/bench/probe_scaled.cpp 设施复用）。
+3. elementwise C 族（raw-ptr 核，无底座依赖，与既有 kernels.cu 并轨）。
+4. **底座轮**：tensor/allocator/streams 落地 + creation 族 + from_aten/to_aten shim；
+   内存/布局族（cat/pad/embedding/nonzero）随之。
+5. norm 族（rms/LN 契约已钉，group_norm/batch_norm 考古）。
+6. conv 族（cuDNN 直连，VAE encode/decode + flux2 strip 语义，独立调查先行）。
+7. upsample/pooling/RNG/杂项。
+8. SDPA 族（§五）——最后攻硬骨头，前序所有族就位后 math 后端退路已自有。
+9. 收官：删 ATen 路径与 libtorch 链接、签名一次性切换、全量 make check + bench。
+
+## 五、attention 专项调查（本轮只调查不实现）
+
+现状：SDPA 12 个调用点分四处——DiT（qwen/flux3 int8 块走 SAGE 已自有；fp32 块走
+ATen SDPA）、TE、vision 塔、VAE、O1 两段式。AGENTS.md 已钉死语义约束（连续性、
+后端优先级按段、<128K 绕过）。
+
+- **flash（FA2）**：ATen 源 = `aten/src/ATen/native/transformers/cuda/flash_attn/`
+  （vendor 自 Dao-AILab/flash-attention，**BSD-3**；含 flash_api/flash_fwd_kvsplit 等约
+  20 文件）。依赖：CUTLASS 头（我们已有 fetch-cutlass.sh 设施）+ C++17；无 Python/torch
+  运行时依赖（核本体自包含）。编译偶：需复刻 ATen 的 flash_attn 编译 flags（
+  `__CUDA_NO_HALF_OPERATORS__` 等一组 -D，缺一个就不是同一颗 SASS）。
+  **结论：vendor 可行**，路径与 kitchen_sage 判例同构。预估 1-2 轮。
+- **mem_efficient**：ATen 源 = `aten/src/ATen/native/transformers/cuda/mem_eff_attention/`
+  （vendor 自 xformers，**MIT** + CUTLASS **BSD-3**；kernel_forward.h 按 arch 模板展开）。
+  依赖面同 flash（CUTLASS 头）。编译例化量大（需要限制 arch=sm89 缩编译时间）。
+  **结论：vendor 可行**。预估 1-2 轮。
+- **cudnn 后端**：ATen 走 cuDNN 9 graph API（frontend 头库，**Apache-2.0**，header-only；
+  本项目 third_party/libtorch/lib 已带 `libcudnn.so.9`——去 libtorch 后可直接链接该 .so
+  或系统 cudnn，需钉版本防漂移）。ATen 侧 = `cudnn_attention.cpp` 图构造 + engine
+  heuristic。**结论：A 档库直连可行**，位保真 = 复刻图构造与 plan 选择（含 ATen 的
+  sm/carveout 属性设置）。预估 1 轮 + 调试。
+- **math 后端**：纯 ATen 算子链（bmm+softmax+mask），前序族全就位后自然自有（C）。
+- **关键前置（下轮第一步）**：**逐段后端普查**——每个生产 SDPA 调用形状在干净进程里
+  实际落到哪个后端（comfy 优先级序 {flash,cudnn,efficient,math} vs 全局默认序
+  {flash,efficient,math,cudnn}，按 <128K 分岔；用 nsys 内核名或 SDP debug 设施）。
+  普查结果决定 vendor 哪几颗核是必须的（可能远少于全集——sm89 + head_dim 128 +
+  无 bool mask 的段基本全落 flash）。
+- SAGE int8（klein image 块）已自有，不占本调查。
+
+## 六、本轮切片结论
+
+落点：`src/lt.{h,cpp}`（draw_ops 层，链 CUDA::cublas + CUDA::cublasLt）的
+`draw::lt_linear(x, w, bias)`，按 §三规格直连。调用点：te.cpp run_layer 的 7 个
+linear（fp32 无 bias，经典 cublas 路径）、vision.cpp 的 8 个 linear（fp32/bf16 带
+bias，Lt EPILOGUE 路径）、quant.cpp DEQUANT 分支。范围外（fp16、非连续、k/n≤1）
+回退 at::linear 原路。`DRAW_LT_LINEAR=0` 强制回 ATen（生产逃生口，逐次读 env）。
+
+验收：
+- 单测（test_quant「lt_linear is bitwise at::linear…」）：TE 8B/4B 全部 7×2 形状 ×
+  M∈{77,226,1025}、vision 六形状 × fp32/bf16、3D 带 bias、bf16 无 bias、三个回退
+  形态——**83/83 位级断言全绿**；路由计数（classic 25 / lt 13 / fallback 3）钉死
+  直连路径真实被执行（静默回退会让位级断言空转变绿，计数是防呆）。
+- e2e：check-e2e 6 套件全绿（flux3 t2i/i2i、o1、qwen21、ref、serve——TE 8B/4B +
+  vision fp32/bf16 全部经 lt_linear），PNG 锚逐字节不变。
+- 性能与基线对照见 docs/bench.md（本轮无回退；Lt heuristic 每调用重查与 ATen 同价）。
+
+后续族迁移沿用本切片的三件套：**位级 A/B 单测 + 路由计数 + e2e 锚**，flag 命名
+沿用 `DRAW_<FAMILY>_*`。

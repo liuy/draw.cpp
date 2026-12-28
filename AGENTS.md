@@ -636,6 +636,24 @@ GEMM 序列不变故位级安全），峰值 <3GB；DiT 相 int8 6.9GB 常驻；
   `\)` → NUL+0x01 → **`)`**（反斜杠被吃掉）。所以 prompt 里的 `\(` / `\)` 进 tokenizer 前少一个
   反斜杠，跳过这步 id 就不一样。
 
+## 去 libtorch（de-libtorch）
+
+迁移计划、算子分类账（A 库直连/B vendor/C 自写/D 已有）、张量底座设计与路线图见
+**docs/de-libtorch.md**——按算子族逐个迁移，全量完成前 ATen 路径不删。规则：
+
+- **替换算子的验收三件套**：① 位级 A/B 单测（生产形状，got vs 同输入的 ATen 路径，
+  `at::equal`）；② **路由计数**（如 `lt_route_stats()`）——静默回退会让位级断言空转
+  变绿，计数是唯一防呆；③ 受影响 e2e 锚逐字节不变。三者缺一 = 未完成。
+- **直连 cuBLAS 必须复刻 handle 状态**（判例 lt.cpp）：每次调用前
+  `cublasSetStream` + `cublasSetWorkspace`（默认 8519680 B，sm_89 非 Hopper）+
+  `cublasSetMathMode(CUBLAS_DEFAULT_MATH)`（TF32 关）。workspace **尺寸**（非指针）
+  进 cublas 内部 algo 选择，尺寸不同 = 归约序漂移 = 位级红。
+- **直连 cuBLASLt 必须复刻 heuristic 输入**：descriptor（compute/scale/TRANSA/B/
+  EPILOGUE）、preference（MAX_WORKSPACE=1048576、MIN_ALIGNMENT=指针实际对齐）、
+  请求 1 个结果直接用（ATen 无 autotune）。Lt handle = cublas handle 的 cast。
+- flag 约定：`DRAW_<家族>_<OP>=0` 强制回 ATen 路径（生产逃生口；env 逐次读）。
+  当前在役：`DRAW_LT_LINEAR`（fp32/bf16 linear 族，默认直连）。
+
 ## 环境与耦合
 
 - **C++20 强制**（g++ 11.4）：libtorch 2.14.0 的头文件在 C++17 下
