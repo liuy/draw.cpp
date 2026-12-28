@@ -59,7 +59,7 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> te_freqs_cis(const at::Tensor &po
                                                                  .device(position_ids.device())),
                     numerator / cfg.head_dim);  // (head_dim/2,)
   at::Tensor freqs =
-      at::matmul(inv_freq.expand({axes, -1}).unsqueeze(2), position_ids.unsqueeze(1))
+      lt_matmul(inv_freq.expand({axes, -1}).unsqueeze(2), position_ids.unsqueeze(1))
           .transpose(1, 2);  // (axes, S, head_dim/2)
   at::Tensor emb, cos, sin;
   if (axes == 1) {

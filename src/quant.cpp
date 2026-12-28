@@ -155,7 +155,7 @@ at::Tensor rotate_act(const at::Tensor &x, const at::Tensor &h) {
   }
   // int8_utils.py:56-74: reshape to (-1, groups, g) and matmul by h, in x's dtype.
   at::Tensor grouped = x.reshape({-1, features / g, g});
-  return at::matmul(grouped, h.to(grouped.dtype())).reshape(x.sizes());
+  return lt_matmul(grouped, h.to(grouped.dtype())).reshape(x.sizes());
 }
 
 std::pair<at::Tensor, at::Tensor> quant_rowwise(const at::Tensor &x) {
@@ -506,7 +506,7 @@ at::Tensor dequant_convrot_weight(const at::Tensor &q, const at::Tensor &scale, 
                              std::to_string(group));
   }
   at::Tensor h = hadamard(group, w.device(), at::kFloat);
-  w = at::matmul(w.reshape({n, k / group, group}), h.t()).reshape({n, k});
+  w = lt_matmul(w.reshape({n, k / group, group}), h.t()).reshape({n, k});
   return w.to(out);
 }
 
@@ -527,7 +527,7 @@ at::Tensor dequant_embedding(const at::Tensor &q, const at::Tensor &scale, const
                                " not divisible by group size " + std::to_string(group));
     }
     at::Tensor h = hadamard(group, x.device(), at::kFloat);
-    x = at::matmul(x.reshape({-1, dim / group, group}), h.t()).reshape(x.sizes());
+    x = lt_matmul(x.reshape({-1, dim / group, group}), h.t()).reshape(x.sizes());
   }
   return x;
 }
