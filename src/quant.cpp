@@ -25,6 +25,8 @@
 #include <stdexcept>
 #include <tuple>
 
+#include <nlohmann/json.hpp>
+
 namespace draw {
 namespace {
 
@@ -649,5 +651,33 @@ at::Tensor QuantLinear::forward_swiglu(const at::Tensor &x) const {
   std::vector<int64_t> out_shape = x.sizes().vec();
   out_shape.back() = n;
   return out.reshape(out_shape);
+}
+
+QuantLinear load_quant_linear(const SafeFile &file, const std::string &layer, at::Device device,
+                              QuantMode mode) {
+  const std::optional<std::string> blob = file.comfy_quant(layer);
+  if (!blob) throw std::runtime_error(layer + ": expected an int8 convrot layer, found none");
+  const nlohmann::json conf = nlohmann::json::parse(*blob);
+  if (conf.value("format", "") != "int8_tensorwise") {
+    throw std::runtime_error(layer + ": unsupported quant format " + conf.value("format", "?"));
+  }
+  if (!conf.value("convrot", false)) {
+    throw std::runtime_error(layer + ": int8 weights without convrot are not supported");
+  }
+  QuantLinear out;
+  out.group = conf.value("convrot_groupsize", 256);
+  out.mode = mode;
+  if (file.has(layer + ".bias")) {
+    out.bias = file.load(layer + ".bias").to(at::kBFloat16).contiguous().to(device);
+  }
+  at::Tensor w = file.load(layer + ".weight");
+  at::Tensor s = file.load(layer + ".weight_scale").to(at::kFloat);
+  if (mode == QuantMode::INT8_MM) {
+    out.w = w.contiguous().to(device);
+    out.w_scale = s.to(device);
+  } else {
+    out.w_deq = dequant_convrot_weight(w, s, out.group, at::kBFloat16).to(device);
+  }
+  return out;
 }
 }  // namespace draw

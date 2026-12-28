@@ -9,6 +9,8 @@
 
 #include <torch/torch.h>
 
+#include "safetensors.h"
+
 namespace draw {
 
 enum class QuantMode { INT8_MM, DEQUANT };
@@ -63,6 +65,14 @@ at::Tensor int8_gemm_lt(const at::Tensor &a, const at::Tensor &w);
 /** q [N, K] int8 * scale [N, 1] then un-rotate: the TE / --no-int8 path. */
 at::Tensor dequant_convrot_weight(const at::Tensor &q, const at::Tensor &scale, int group,
                                   at::ScalarType out);
+
+/** One `{layer}.{weight,weight_scale,comfy_quant[,bias]}` triple from a checkpoint as a
+ *  QuantLinear: validates the blob's format/convrot fields the way comfy's loader does
+ *  (ops.py load_linear), materializes the int8 weight on `device`, and carries the bias
+ *  in bf16 for the post-rescale tail add. Shared by the DiT linears and the O1 ViT
+ *  merger (the only quantized modules of the vision tower). */
+QuantLinear load_quant_linear(const SafeFile &file, const std::string &layer, at::Device device,
+                              QuantMode mode);
 /** Count of compiled CUTLASS tile configs behind scaled_mm_bf16. */
 int scaled_mm_num_configs();
 /** a [M, K] int8 @ w [N, K]^T with the per-row a_scale [M, 1] and per-column
