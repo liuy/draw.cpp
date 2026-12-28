@@ -199,14 +199,16 @@ at::Tensor flux3_lanczos(const at::Tensor &samples, int64_t width, int64_t heigh
 }
 
 GenResult Pipeline::generate_flux3(const SampleParams &params) {
-  if (params.width % 16 != 0 && !(params.ref_image.defined() && params.ref_image.numel() > 0)) {
+  // The i2i target dims come from the scaled reference (the Output size subgraph feeds
+  // GetImageSize into EmptyFlux2LatentImage), not from the request, so only t2i
+  // validates width/height - but both of them, or a 16-aligned height would ride
+  // through unchecked behind a checked width.
+  const bool has_ref = params.ref_image.defined() && params.ref_image.numel() > 0;
+  if (!has_ref && (params.width % 16 != 0 || params.height % 16 != 0)) {
     throw std::runtime_error("width and height must be multiples of 16 (latent /16)");
   }
-  const bool has_ref = params.ref_image.defined() && params.ref_image.numel() > 0;
   GenResult res;
   res.seed = params.seed;
-  // The i2i target dims come from the scaled reference (the Output size subgraph feeds
-  // GetImageSize into EmptyFlux2LatentImage), not from the request.
   int64_t req_w = params.width, req_h = params.height;
   // TE phase: the Qwen3-VL-4B chat template, pad-to-80, tap [4,8,12,16,20,24,28,32]
   // layer inputs, movedim(1,2).flatten(2) contexts (flux.py:205-247).
