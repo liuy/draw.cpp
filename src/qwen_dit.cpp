@@ -18,6 +18,7 @@
 #include "cudnn_sdpa.h"
 #include "lt.h"
 #include "ops.h"
+#include "sdpa_flash.h"
 
 
 namespace draw {
@@ -291,10 +292,13 @@ at::Tensor DiT::attention(const Block &block, const at::Tensor &x, const at::Ten
       mask = seg.mask.reshape({1, 1, seg.mask.size(0), seg.mask.size(1)});
     }
     // The census's one cudnn-backend family: the masked (txt) segments at >=128K
-    // elements ride the direct cudnn-frontend call; img segments (no mask) and the
-    // small-text branch stay on at::SDPA where flash/mem-efficient win. The comfy
-    // ops branch (SdpPriority) lives inside the wrapper.
-    at::Tensor o = draw::sdpa_cudnn(qs, ks, vs, mask, 0.0, false, std::nullopt, false);
+    // elements ride the direct cudnn-frontend call; the img segments (no mask)
+    // ride the vendored flash kernels (the census's flash family), with the
+    // short masked segments falling back to at::SDPA where mem-efficient wins.
+    // Each wrapper owns its comfy.ops branch (SdpPriority) internally.
+    at::Tensor o = mask.has_value()
+                       ? draw::sdpa_cudnn(qs, ks, vs, mask, 0.0, false, std::nullopt, false)
+                       : draw::sdpa_flash(qs, ks, vs, 0.0, false, std::nullopt, false);
     outs.push_back(o.permute({0, 2, 1, 3}).reshape({B, seg.end - seg.start, int64_t{heads} * hd}));
   }
   at::Tensor merged = outs.size() == 1 ? outs[0] : at::cat(outs, 1);
@@ -317,12 +321,12 @@ at::Tensor DiT::attention_cached(const Block &block, const at::Tensor &x, const 
   // prefix_cached_attention (model.py:239-246): target-only queries, so block-causal
   // collapses to one full SDPA over [cached prefix K/V, target K/V]. cat materialises
   // the (B, N, H, D) rows so the transposed SDPA view has the reference's strides.
+  // The census's flash family: the vendored kernels claim it (the wrapper owns the
+  // comfy.ops branch, i.e. the SdpPriority the call site used to hold).
   at::Tensor ks = at::cat({prefix_kv.select(1, 0), k}, 1).permute({0, 2, 1, 3});
   at::Tensor vs = at::cat({prefix_kv.select(1, 1), v}, 1).permute({0, 2, 1, 3});
   at::Tensor qs = q.permute({0, 2, 1, 3});
-  SdpPriority comfy_order(qs.numel());
-  at::Tensor o = at::scaled_dot_product_attention(qs, ks, vs, std::nullopt, 0.0, false,
-                                                  std::nullopt, false);
+  at::Tensor o = draw::sdpa_flash(qs, ks, vs, 0.0, false, std::nullopt, false);
   at::Tensor merged = o.permute({0, 2, 1, 3}).reshape({B, N, int64_t{heads} * hd});
   return block.to_out.forward(merged);
 }

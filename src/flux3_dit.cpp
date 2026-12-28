@@ -13,6 +13,7 @@
 #include "kitchen_attn.h"
 #include "lt.h"
 #include "ops.h"
+#include "sdpa_flash.h"
 
 namespace draw {
 namespace {
@@ -220,13 +221,13 @@ at::Tensor Flux3DiT::block_forward(
     merged = o.transpose(1, 2).reshape({B, N, int64_t{heads} * hd});
   } else {
     // model.py:70: optimized_attention over the whole joint sequence, comfy.ops backend
-    // order (SdpPriority) since these calls are far above the 128K small-input branch.
+    // order since these calls are far above the 128K small-input branch. The census's
+    // flash family: the vendored kernels claim it (the wrapper owns the SdpPriority
+    // this call site used to hold).
     at::Tensor qs = q.permute({0, 2, 1, 3});
     at::Tensor ks = k.permute({0, 2, 1, 3});
     at::Tensor vs = v.permute({0, 2, 1, 3});
-    SdpPriority comfy_order(qs.numel());
-    at::Tensor o = at::scaled_dot_product_attention(qs, ks, vs, std::nullopt, 0.0, false,
-                                                    std::nullopt, false);
+    at::Tensor o = draw::sdpa_flash(qs, ks, vs, 0.0, false, std::nullopt, false);
     merged = o.permute({0, 2, 1, 3}).reshape({B, N, int64_t{heads} * hd});
   }
   at::Tensor out = block.attn_out.forward(merged);

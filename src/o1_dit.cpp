@@ -10,6 +10,7 @@
 #include <stdexcept>
 
 #include "ops.h"
+#include "sdpa_flash.h"
 #include "te.h"
 
 namespace draw {
@@ -110,22 +111,15 @@ at::Tensor HiDreamO1DiT::vision_embeds(const at::Tensor &pixel_values,
 at::Tensor HiDreamO1DiT::two_pass_attention(const at::Tensor &q, const at::Tensor &k,
                                             const at::Tensor &v, int64_t ar_len, int64_t q_len,
                                             int64_t total) const {
-  // attention.py:18-42, up to the head-merge the caller does (the AR pass rides
-  // comfy.ops.scaled_dot_product_attention too, so both halves obey the 128K-element
-  // bypass (ops.py:94: small calls keep ATen's global backend order) and the comfy
-  // priority above it (SdpPriority)).
+  // attention.py:18-42, up to the head-merge the caller does. Both halves are
+  // comfy.ops.scaled_dot_product_attention calls, so the 128K-element bypass
+  // (ops.py:94: small calls keep ATen's global backend order) and the comfy
+  // priority above it live inside sdpa_flash - the census's flash family, the
+  // AR pass as the causal <128,64,64,4> variant and the gen/hot pass as
+  // <128,128,32,4>.
   const auto ops_sdpa = [](const at::Tensor &qs, const at::Tensor &ks, const at::Tensor &vs,
                            bool causal) {
-    at::Tensor out;
-    if (qs.numel() < int64_t{128} * 1024) {
-      out = at::scaled_dot_product_attention(qs, ks, vs, std::nullopt, 0.0, causal, std::nullopt,
-                                             true);
-    } else {
-      SdpPriority comfy_order(qs.numel());
-      out = at::scaled_dot_product_attention(qs, ks, vs, std::nullopt, 0.0, causal, std::nullopt,
-                                             true);
-    }
-    return out;
+    return draw::sdpa_flash(qs, ks, vs, 0.0, causal, std::nullopt, true);
   };
 
   if (q_len < total) {
