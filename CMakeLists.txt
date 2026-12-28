@@ -46,6 +46,14 @@ file(GLOB KITCHEN_SAGE_SRC CONFIGURE_DEPENDS ${KITCHEN_DIR}/sage_attention/*.cu)
 # turing_dense.cu reaches into the shared cublas int8 gemm helper.
 list(APPEND KITCHEN_SAGE_SRC ${KITCHEN_DIR}/ops/cublas_gemm_int8.cu)
 set(KITCHEN_NVCC "$ENV{HOME}/apps/cuda-12.8/bin/nvcc")
+if(NOT EXISTS "${KITCHEN_NVCC}")
+  message(FATAL_ERROR
+    "kitchen_sage needs the CUDA 12.8+ toolkit's nvcc at ~/apps/cuda-12.8/bin/nvcc "
+    "(upstream float_utils.cuh gates its vectorized loads on CUDA_VERSION >= 12080, and "
+    "this nvcc must not mix with the system 12.6 one that builds kernels.cu). On a new "
+    "machine install the CUDA 12.8 toolkit into ~/apps/cuda-12.8 first; the compiled SASS "
+    "still runs on the existing driver, no driver upgrade needed.")
+endif()
 set(KITCHEN_FLAGS
   -O3 --use_fast_math -std=c++17 -arch=sm_89 -include assert.h
   -U__CUDA_NO_HALF_OPERATORS__ -U__CUDA_NO_HALF_CONVERSIONS__

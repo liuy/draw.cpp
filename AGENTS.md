@@ -500,7 +500,9 @@ GEMM 序列不变故位级安全），峰值 <3GB；DiT 相 int8 6.9GB 常驻；
     （不编 CUDA 源码）。
 - **位级锚声明**：逐位一致锚定 libtorch 2.14.0+cu126（C++ 与 venv214 同版同核）+ 此 venv +
   此 GPU（eager rms_rope / ATen SDPA / cuBLAS、cudnn kernel 选择）+ zlib 1.2.11（python 与
-  系统同版）。换卡、换 torch/libtorch 版本、换 zlib、ComfyUI 更新（comfy_kitchen 版本变化
+  系统同版）+ kitchen_sage 的编译偶（~/apps/cuda-12.8 的 nvcc + 上游 flags 含
+  --use_fast_math，一个都不能动，见 CMakeLists.txt KITCHEN_NVCC）。换卡、换 torch/libtorch
+  版本、换 zlib、换该 nvcc 或 flags、ComfyUI 更新（comfy_kitchen 版本变化
   可能启用 native/triton 路径）都会破坏逐位性——重跑 dump + 锚点测试 + `make bench` 重验。
 - **锚现状（第二十三轮，2026-12-27）**：位级锚已随 ComfyUI 升级（42fcf290，ck 0.2.45 / aimdo
   0.6.2）整体迁移——**语义 = 新栈**：DiT 走 1d61dcc3 的 prefix-KV 拆分（首步前缀单独前向 + 跨步
