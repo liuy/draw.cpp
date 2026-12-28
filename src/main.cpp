@@ -68,15 +68,16 @@ nlohmann::json workflow_prompts() {
 
 void usage() {
   std::printf(
-      "draw %s - Qwen-Image-2.1 / FLUX.3 Klein image generation\n"
+      "draw %s - Qwen-Image-2.1 / FLUX.3 Klein / HiDream-O1 image generation\n"
       "usage:\n"
       "  draw gen -p PROMPT [-n NEG] [-o out.png] [--width N] [--height N]\n"
       "             [--steps N] [--cfg F] [--seed N] [--ref-image PATH]\n"
-      "             [--model flux3-klein] [--png-prompt-file PATH]\n"
+      "             [--model qwen21|flux3-klein|hidream-o1] [--png-prompt-file PATH]\n"
       "             [--models-dir DIR] [--device D] [--cuda-graph]\n"
       "  draw info [--models-dir DIR]\n"
       "  draw dump {tokens,te,dit,vae,sample} --out-dir DIR [same gen options]\n"
-      "  draw serve [--host H --port N] [--models-dir DIR] [--cuda-graph]\n",
+      "  draw serve [--host H --port N] [--models-dir DIR] [--cuda-graph]\n"
+      "hidream-o1: official dev defaults --width 2048 --height 2048 --steps 28 --cfg 1.0\n",
       draw::kVersion);
 }
 
@@ -131,6 +132,14 @@ void cmd_gen(GenArgs a) {
   f.write(reinterpret_cast<const char *>(r.png.data()),
           static_cast<std::streamsize>(r.png.size()));
   if (!f) throw std::runtime_error("short write on " + a.out);
+  if (a.model == "hidream-o1") {
+    // No TE/VAE weights in this family: the conditioning is tokenizer-only and the
+    // decode is the pixel remap, so only the sampling phase carries wall time.
+    std::printf("seed %lld  sample %.0f ms (%.2f s/it)  -> %s\n",
+                static_cast<long long>(r.seed), r.sample_ms,
+                r.sample_ms / 1000.0 / std::max(1, a.steps), a.out.c_str());
+    return;
+  }
   std::printf("seed %lld  te %.0f ms  sample %.0f ms (%.2f s/it)  vae %.0f ms  -> %s\n",
               static_cast<long long>(r.seed), r.te_ms, r.sample_ms,
               r.sample_ms / 1000.0 / std::max(1, a.steps), r.vae_ms, a.out.c_str());

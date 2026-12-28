@@ -293,6 +293,73 @@ GenResult Pipeline::generate_flux3(const SampleParams &params) {
   return res;
 }
 
+at::Tensor o1_pixels(const at::Tensor &latent_raw) {
+  // VAE.decode (sd.py:1424-1466) on the identity PixelspaceConversionVAE: per-batch
+  // .to(vae_dtype) on the vae_device, identity decode, .to(output_device, fp32, copy),
+  // then sd.py:540's process_output. The bf16 leg is the load-bearing rounding.
+  at::Tensor img = latent_raw.cpu().to(at::kBFloat16).to(at::kFloat);
+  return img.add_(1.0).div_(2.0).clamp_(0.0, 1.0);
+}
+
+GenResult Pipeline::generate_o1(const SampleParams &params) {
+  // EmptyHiDreamO1LatentImage's grid sits on the 32 patch; cfg rides SamplerCustom=1.0
+  // in the official dev graph and sample_lcm is the single-branch sampler, so anything
+  // else is rejected rather than silently ignored.
+  if (params.width % 32 != 0 || params.height % 32 != 0) {
+    throw std::runtime_error("hidream-o1 width and height must be multiples of 32 (patch size)");
+  }
+  if (params.steps < 1) throw std::runtime_error("steps must be positive");
+  if (!isclose_one(params.cfg)) {
+    throw std::runtime_error("hidream-o1 runs the official dev graph at cfg=1.0 (SamplerCustom, no negative branch)");
+  }
+  // The edit-mode subgraph (LoadImage -> ImageScaleToTotalPixels ->
+  // HiDreamO1ReferenceImages) is not ported; a silent t2i at the ref dimensions would
+  // be the failure mode if the reference just rode along unused.
+  if (params.ref_image.defined() && params.ref_image.numel() > 0) {
+    throw std::runtime_error("hidream-o1 reference-image (i2i) is not implemented");
+  }
+  GenResult res;
+  res.seed = params.seed;
+  // Conditioning phase: the TE is a tokenizer-only stub (no text-encoder weights in the
+  // checkpoint) - chat-template ids plus the MRoPE position ids, both fixture-gated in
+  // test_o1_dit. Nothing to time against the TE phase of the other families.
+  const std::vector<int32_t> tokens = o1_tokenize(tok_, params.prompt);
+  const int64_t txt_len = static_cast<int64_t>(tokens.size());
+  // DiT + sampling phase: 28-step LCM over the dev template's pinned constants
+  // (ModelSamplingDiscreteFlow shift 3.0 / ModelNoiseScale 7.6 / SamplerLCM clip 2.5),
+  // the prefix-KV cache riding one cold + 27 hot forwards.
+  auto t0 = std::chrono::steady_clock::now();
+  enter(Stage::DIT);
+  at::Tensor position_ids =
+      o1_position_ids(txt_len, params.height / 32, params.width / 32, device_);
+  at::Tensor noise =
+      make_noise(params.seed, {1, 3, params.height, params.width}).to(device_);
+  const std::vector<double> sigmas = normal_sigmas(3.0, params.steps);
+  O1Cache cache;
+  const auto denoise = [&](const at::Tensor &x, double sigma) {
+    // _apply_model feeds the timestep sigma*1000 (a CUDA mul.Scalar) while
+    // calculate_denoised rescales by sigma itself; the two conversions stay separate -
+    // tensor({sigma*1000}) would round differently.
+    at::Tensor ts = at::tensor({sigma}, x.options());
+    at::Tensor t = ts.mul(1000.0);
+    at::Tensor out = o1_dit_->forward(x.to(at::kBFloat16), t, tokens, position_ids,
+                                      txt_len - 1, &cache);
+    return x - out.to(at::kFloat) * ts.view({1, 1, 1, 1});
+  };
+  res.latent_raw = sample_lcm(denoise, noise, sigmas, params.seed, 7.6, 2.5, device_);
+  // HiDreamO1Pixel.process_out is identity: the sampler state IS the [-1,1] pixel latent.
+  res.latent = res.latent_raw;
+  res.sample_ms = ms_since(t0);
+  release_all();
+  // The decode phase is the CPU-only bf16->fp32 detour plus [0,1] mapping; PNG encode
+  // happens after it, outside the timing, like every family.
+  auto t1 = std::chrono::steady_clock::now();
+  at::Tensor img = o1_pixels(res.latent_raw);
+  res.vae_ms = ms_since(t1);
+  res.png = encode_png(img, 4, /*truncate=*/true, params.png_text);
+  return res;
+}
+
 std::string weights_root(const std::string &models_dir) {
   struct stat st = {};
   if (::stat((models_dir + "/diffusion_models").c_str(), &st) == 0 && S_ISDIR(st.st_mode))
@@ -322,9 +389,13 @@ Pipeline::Pipeline(const std::string &models_dir, const std::string &tokenizer_d
     te_file_ = std::make_unique<SafeFile>(root + "/text_encoders/qwen3vl_4b_int8_convrot.safetensors");
     dit_file_ = std::make_unique<SafeFile>(root + "/diffusion_models/flux3-image-klein-int8-convrot.safetensors");
     vae_file_ = std::make_unique<SafeFile>(root + "/vae/flux2-vae.safetensors");
+  } else if (model_ == "hidream-o1") {
+    // LM-as-DiT: the diffusion checkpoint is the whole model (no TE, no VAE weights).
+    dit_file_ = std::make_unique<SafeFile>(
+        root + "/diffusion_models/hidream_o1_image_dev_int8_convrot.safetensors");
   } else {
     throw std::runtime_error("unknown model family " + model_ +
-                             " (qwen21 or flux3-klein)");
+                             " (qwen21, flux3-klein or hidream-o1)");
   }
 }
 
@@ -336,6 +407,7 @@ void Pipeline::enter(Stage stage) {
   vae_.reset();
   flux3_dit_.reset();
   flux2_vae_.reset();
+  o1_dit_.reset();
   if (device_.is_cuda()) c10::cuda::CUDACachingAllocator::emptyCache();
   switch (stage) {
     case Stage::TE:
@@ -354,6 +426,8 @@ void Pipeline::enter(Stage stage) {
     case Stage::DIT:
       if (model_ == "flux3-klein") {
         flux3_dit_ = std::make_unique<Flux3DiT>(Flux3Config{}, device_, *dit_file_);
+      } else if (model_ == "hidream-o1") {
+        o1_dit_ = std::make_unique<HiDreamO1DiT>(O1Config{}, device_, *dit_file_);
       } else {
         dit_ = std::make_unique<DiT>(DiTConfig{}, device_, *dit_file_);
       }
@@ -374,11 +448,13 @@ void Pipeline::release_all() {
   vae_.reset();
   flux3_dit_.reset();
   flux2_vae_.reset();
+  o1_dit_.reset();
   if (device_.is_cuda()) c10::cuda::CUDACachingAllocator::emptyCache();
 }
 
 GenResult Pipeline::generate(const SampleParams &params) {
   if (model_ == "flux3-klein") return generate_flux3(params);
+  if (model_ == "hidream-o1") return generate_o1(params);
   if (params.width % 16 != 0 || params.height % 16 != 0) {
     throw std::runtime_error("width and height must be multiples of 16 (latent /16)");
   }
