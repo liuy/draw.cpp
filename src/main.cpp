@@ -78,7 +78,7 @@ void usage() {
       "  draw dump {tokens,te,dit,vae,sample} --out-dir DIR [same gen options]\n"
       "  draw serve [--host H --port N] [--models-dir DIR] [--cuda-graph]\n"
       "hidream-o1: official dev defaults --width 2048 --height 2048 --steps 28 --cfg 1.0\n"
-      "flux3-klein-base: official base defaults --steps 50 --cfg 4.0 (t2i only)\n",
+      "flux3-klein-base: official base defaults --steps 50 --cfg 4.0\n",
       draw::kVersion);
 }
 

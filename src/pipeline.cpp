@@ -7,6 +7,7 @@
 #include <sys/stat.h>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -199,18 +200,17 @@ at::Tensor flux3_lanczos(const at::Tensor &samples, int64_t width, int64_t heigh
 }
 
 GenResult Pipeline::generate_flux3(const SampleParams &params) {
-  // The base variant is t2i-only this round: its i2i chain (ref_latents riding
-  // preprocess_conds) has no anchor to gate against, so it is refused rather than
-  // silently rendering unanchored bytes.
-  if (model_ == "flux3-klein-base" && params.ref_image.defined() && params.ref_image.numel() > 0) {
-    throw std::runtime_error("flux3-klein-base i2i is not implemented (t2i only)");
-  }
-  // The i2i target dims come from the scaled reference (the Output size subgraph feeds
-  // GetImageSize into EmptyFlux2LatentImage), not from the request, so only t2i
-  // validates width/height - but both of them, or a 16-aligned height would ride
-  // through unchecked behind a checked width.
   const bool has_ref = params.ref_image.defined() && params.ref_image.numel() > 0;
-  if (!has_ref && (params.width % 16 != 0 || params.height % 16 != 0)) {
+  // The base family's i2i is the official base t2i graph plus the ref nodes: the target
+  // stays at the request size (EmptyFlux2LatentImage), only the reference chain is
+  // added - unlike the distilled family, whose Output-size subgraph derives the target
+  // from the scaled reference.
+  const bool base_i2i = has_ref && model_ == "flux3-klein-base";
+  // The i2i target dims come from the scaled reference (the Output size subgraph feeds
+  // GetImageSize into EmptyFlux2LatentImage), not from the request, so only t2i and the
+  // base i2i validate width/height - but both of them, or a 16-aligned height would ride
+  // through unchecked behind a checked width.
+  if ((!has_ref || base_i2i) && (params.width % 16 != 0 || params.height % 16 != 0)) {
     throw std::runtime_error("width and height must be multiples of 16 (latent /16)");
   }
   GenResult res;
@@ -256,8 +256,12 @@ GenResult Pipeline::generate_flux3(const SampleParams &params) {
     const double r_scale = std::sqrt(1.0 * 1024.0 * 1024.0 / (static_cast<double>(tw) * th));
     const int64_t r_w = std::max<int64_t>(1, py_round(static_cast<double>(tw) * r_scale));
     const int64_t r_h = std::max<int64_t>(1, py_round(static_cast<double>(th) * r_scale));
-    req_w = tw;
-    req_h = th;
+    // The distilled family's target rides the scaled reference; the base family keeps
+    // the request size (its graph sizes EmptyFlux2LatentImage directly).
+    if (!base_i2i) {
+      req_w = tw;
+      req_h = th;
+    }
     // common_upscale/lanczos work channel-first; nodes_edit_model moves HWC->CHW and back.
     at::Tensor ref = flux3_lanczos(area.movedim(-1, 1), r_w, r_h).movedim(1, -1);
     Flux2VAE enc_vae(device_, *vae_file_);
@@ -278,12 +282,19 @@ GenResult Pipeline::generate_flux3(const SampleParams &params) {
   // model_base.py:1153-1164: without the flow map, the early text stream is preprocessed
   // once per conditioning (the server runs sampling under torch.inference_mode,
   // execution.py:822) and rides the conds; the distilled variant re-runs it inside every
-  // forward with the step's target time folded in.
+  // forward with the step's target time folded in. The reference stream of the same
+  // preprocess_conds call is a pure function of the ref latents - comfy recomputes it
+  // per cond, we run it once and let cond_cat repeat the row over the batch.
   const bool flow_map = flux3_dit_->flow_map();
-  at::Tensor ts_pos, ts_neg;
+  at::Tensor ts_pos, ts_neg, ref_states;
+  std::vector<std::array<int64_t, 2>> ref_shapes;
   if (!flow_map) {
     ts_pos = flux3_dit_->preprocess_txt(ctx_pos);
     ts_neg = flux3_dit_->preprocess_txt(ctx_neg);
+    if (has_ref) {
+      ref_states = flux3_dit_->preprocess_ref({ref_latent});
+      ref_shapes.push_back({ref_latent.size(-2), ref_latent.size(-1)});
+    }
   }
   if (flow_map) {
     auto denoise = [&](const at::Tensor &x, double sigma, const at::Tensor &ctx) {
@@ -298,8 +309,8 @@ GenResult Pipeline::generate_flux3(const SampleParams &params) {
     // surviving cond runs batch 1 through the same euler loop.
     auto denoise = [&](const at::Tensor &x, double sigma, const at::Tensor &ts) {
       at::Tensor t = at::tensor({sigma}, x.options());
-      at::Tensor out =
-          flux3_dit_->forward(x.to(at::kBFloat16), t, at::Tensor(), sigmas, ref_latents, ts);
+      at::Tensor out = flux3_dit_->forward(x.to(at::kBFloat16), t, at::Tensor(), sigmas,
+                                           ref_latents, ts, ref_states, ref_shapes);
       return x - out.to(at::kFloat) * sigma;
     };
     res.latent_raw = sample(denoise, ts_pos, ts_neg, noise, sigmas, params.cfg);
@@ -311,13 +322,16 @@ GenResult Pipeline::generate_flux3(const SampleParams &params) {
     //
     // The row order is uncond first: hooked_to_run collects [cond, uncond] but the
     // concat candidates get reversed before the batch is popped (samplers.py:270-304),
-    // so row 0 carries the negative conditioning.
+    // so row 0 carries the negative conditioning. The reference rides BOTH rows: the
+    // official i2i graph wires ReferenceMultiLatent over positive and negative, so
+    // cond_cat sees two identical ref_states entries and stacks them as-is.
     auto denoise_pair = [&](const at::Tensor &x, double sigma) {
       at::Tensor x2 = at::cat({x, x});
       at::Tensor t2 = at::tensor({sigma, sigma}, x.options());
       at::Tensor ts2 = at::cat({ts_neg, ts_pos});
-      at::Tensor out =
-          flux3_dit_->forward(x2.to(at::kBFloat16), t2, at::Tensor(), sigmas, ref_latents, ts2);
+      at::Tensor rs2 = ref_states.defined() ? at::cat({ref_states, ref_states}) : ref_states;
+      at::Tensor out = flux3_dit_->forward(x2.to(at::kBFloat16), t2, at::Tensor(), sigmas,
+                                           {}, ts2, rs2, ref_shapes);
       // apply_model folds CONST.calculate_denoised over the whole batch before the
       // chunk split (model_base.py:271,335).
       at::Tensor den2 = x2 - out.to(at::kFloat) * sigma;
@@ -331,11 +345,26 @@ GenResult Pipeline::generate_flux3(const SampleParams &params) {
   // VAE phase: decode already leaves the image on the CPU in fp32.
   t0 = std::chrono::steady_clock::now();
   enter(Stage::VAE);
-  // The klein i2i anchor's decode hit the OOM fallback (sd.py:1459): comfy's untiled
-  // decode of the 104x156 latent ran out of VRAM in that render, so the reference bytes
-  // come from decode_tiled_. The i2i path always decodes tiled to match it.
-  at::Tensor img = has_ref ? flux2_vae_->decode_tiled(res.latent_raw)
-                           : flux2_vae_->decode(res.latent_raw);
+  at::Tensor img;
+  if (has_ref && !flow_map) {
+    // Base i2i mirrors sd.py:1424-1466: comfy attempts the untiled decode first and
+    // only an OOM falls back to decode_tiled_ (after a soft empty_cache) - its server
+    // log for the anchor shows no fallback, so the untiled bytes are the anchor's.
+    try {
+      img = flux2_vae_->decode(res.latent_raw);
+    } catch (const c10::OutOfMemoryError &) {
+      c10::cuda::CUDACachingAllocator::emptyCache();
+      img = flux2_vae_->decode_tiled(res.latent_raw);
+    }
+  } else if (has_ref) {
+    // The dev i2i anchor froze the OTHER outcome: its in-process render (TE + DiT still
+    // resident) OOM'd the 104x156 latent into decode_tiled_. C++ with staged VRAM fits
+    // untiled - which would render different bytes - so the tiled path is pinned to the
+    // anchor rather than rediscovered at runtime.
+    img = flux2_vae_->decode_tiled(res.latent_raw);
+  } else {
+    img = flux2_vae_->decode(res.latent_raw);
+  }
   res.vae_ms = ms_since(t0);
   release_all();
   img = img.add_(1.0).div_(2.0).clamp_(0.0, 1.0);  // sd.py:540 process_output, in place
