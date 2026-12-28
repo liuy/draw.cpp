@@ -10,6 +10,7 @@
 #include "test_util.h"
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <doctest/doctest.h>
+#include "image.h"
 #include "o1_dit.h"
 #include "pipeline.h"
 #include "sampler.h"
@@ -33,6 +34,13 @@ draw::SafeFile &fixture(const std::string &name) {
   static std::map<std::string, std::unique_ptr<draw::SafeFile>> files;
   auto &f = files[name];
   if (!f) f = std::make_unique<draw::SafeFile>(drawtest::fixture_path("hidream_o1/" + name));
+  return *f;
+}
+
+draw::SafeFile &i2i_fixture(const std::string &name) {
+  static std::map<std::string, std::unique_ptr<draw::SafeFile>> files;
+  auto &f = files[name];
+  if (!f) f = std::make_unique<draw::SafeFile>(drawtest::fixture_path("hidream_o1_i2i/" + name));
   return *f;
 }
 
@@ -61,6 +69,45 @@ const Cond &cond() {
                            .to(at::kLong)
                            .cuda()
                            .squeeze(0);
+    return out;
+  }();
+  return c;
+}
+
+/** The i2i edit-mode conditioning (fixtures/hidream_o1_i2i, tools/align/dump_o1_i2i.py):
+ *  the spliced ids with the ref's ViT tokens, the (3, 8369) MRoPE ids, and the ref
+ *  dual-path tensors the model boundary sees. */
+struct I2iCond {
+  std::vector<int32_t> tokens;
+  at::Tensor position_ids;  // (3, T) long CUDA
+  at::Tensor ref_patches;   // (1, 4096, 3072) bf16 CUDA
+  at::Tensor pixel_values;  // (576, 1536) bf16 CUDA
+  at::Tensor grid;          // (1, 3) long CUDA
+  int64_t ar_len;
+  int64_t txt_len;
+  int64_t vit_tokens;
+  int64_t vit_gh, vit_gw;
+};
+
+const I2iCond &i2i_cond() {
+  static const I2iCond c = [] {
+    const nlohmann::json meta = drawtest::load_json("hidream_o1_i2i/tokens.json");
+    I2iCond out;
+    out.txt_len = meta["txt_len"].get<int64_t>();
+    out.ar_len = meta["ar_len"].get<int64_t>();
+    out.vit_tokens = meta["vit_tokens"].get<int64_t>();
+    at::Tensor ids = i2i_fixture("cond.safetensors").load("input_ids").to(at::kLong).flatten();
+    out.tokens.reserve(static_cast<size_t>(ids.numel()));
+    for (int64_t i = 0; i < ids.numel(); i++) out.tokens.push_back(ids[i].item<int32_t>());
+    out.position_ids =
+        i2i_fixture("cond.safetensors").load("position_ids").to(at::kLong).cuda().squeeze(0);
+    out.ref_patches = i2i_fixture("cond.safetensors").load("ref_patches").cuda();
+    out.pixel_values = i2i_fixture("cond.safetensors").load("ref_pixel_values").cuda().squeeze(0);
+    at::Tensor grid = i2i_fixture("cond.safetensors").load("ref_image_grid_thw").to(at::kLong);
+    // The extra leading batch dim is extra_conds' wrap; the tower reads row 0.
+    out.grid = grid.reshape({-1, 3}).cuda();
+    out.vit_gh = out.grid[0][1].item<int64_t>() / 2;
+    out.vit_gw = out.grid[0][2].item<int64_t>() / 2;
     return out;
   }();
   return c;
@@ -222,5 +269,195 @@ TEST_CASE("the 28-step LCM loop from the fixture noise lands on the reference la
   }
   MESSAGE("png first divergence at " << png_bad << " of " << want_png.size()
                                      << " (anchor md5 83b38ec70b601c4b2640b5e4b2f43b0e)");
+  CHECK(png_bad == want_png.size());
+}
+
+// ---------------------------------------------------------------------------
+// Edit mode (i2i): the ref dual path. Fixtures from tools/align/dump_o1_i2i.py,
+// anchor = anchors_o1/o1_i2i_int8_s7.{png,latent} (seed 7, ref = the t2i anchor PNG,
+// official edit subgraph with ImageScaleToTotalPixels(lanczos, 4MP)).
+// ---------------------------------------------------------------------------
+
+TEST_CASE("the i2i spliced token ids match the reference build_ref_input_ids") {
+  const nlohmann::json meta = drawtest::load_json("hidream_o1_i2i/tokens.json");
+  const draw::Qwen2Tokenizer tok(TOK_DIR);
+  const std::vector<int32_t> got =
+      draw::o1_tokenize_ref(tok, meta["pos_text"].get<std::string>(),
+                            meta["vit_tokens"].get<int64_t>());
+  at::Tensor want = i2i_fixture("cond.safetensors").load("input_ids").to(at::kLong).flatten();
+  REQUIRE(static_cast<int64_t>(got.size()) == want.numel());
+  bool same = true;
+  for (size_t i = 0; i < got.size(); i++) {
+    if (got[i] != want[i].item<int32_t>()) {
+      same = false;
+      break;
+    }
+  }
+  CHECK_MESSAGE(same, "spliced ids diverge (vstart@3 / pad block / vend / suffix)");
+}
+
+TEST_CASE("the i2i MRoPE position ids match the reference conditioning bitwise") {
+  const I2iCond &c = i2i_cond();
+  at::Tensor got = draw::o1_position_ids_ref(c.txt_len, c.vit_gh, c.vit_gw, 64, 64, 64, 64,
+                                             c.position_ids.device());
+  REQUIRE(got.sizes() == std::vector<int64_t>({3, 8369}));
+  CHECK(got.equal(c.position_ids));
+}
+
+TEST_CASE("the edit-subgraph ref chain reproduces the model-boundary tensors bitwise") {
+  const nlohmann::json meta = drawtest::load_json("hidream_o1_i2i/tokens.json");
+  draw::SafeFile &fx = i2i_fixture("cond.safetensors");
+  at::Tensor ref_image =
+      draw::load_png_rgb("/home/yliu/repos/ComfyUI-ref/anchors_o1/o1_int8_s7.png");
+  draw::O1Ref ref = draw::o1_prepare_ref(ref_image, at::Device(at::kCUDA));
+
+  // ImageScaleToTotalPixels(4MP) on the exactly-4MP anchor: the scale is the identity,
+  // so floor32 lands back on 2048^2 - the target the anchor latent carries.
+  CHECK_EQ(ref.target_w, 2048);
+  CHECK_EQ(ref.target_h, 2048);
+  CHECK_EQ(ref.vit_tokens, meta["vit_tokens"].get<int64_t>());
+  CHECK_EQ(ref.ref_hp, 64);
+  CHECK_EQ(ref.ref_wp, 64);
+
+  // The conds' bf16 cast happened before the model boundary, so the fixture rows are
+  // the fp32 chain's single rounding through bf16 - exactly what o1_prepare_ref keeps.
+  at::Tensor patches_want = fx.load("ref_patches").cuda();
+  REQUIRE(ref.patches.sizes() == patches_want.sizes());
+  CHECK(ref.patches.equal(patches_want));
+
+  at::Tensor pv_want = fx.load("ref_pixel_values").cuda().squeeze(0);
+  REQUIRE(ref.pixel_values.sizes() == pv_want.sizes());
+  CHECK(ref.pixel_values.equal(pv_want));
+  at::Tensor grid_want = fx.load("ref_image_grid_thw").to(at::kLong).reshape({-1, 3}).cuda();
+  CHECK(ref.grid.equal(grid_want));
+}
+
+TEST_CASE("the O1 ViT tower matches ComfyUI's stage captures bitwise") {
+  draw::SafeFile &fx = i2i_fixture("vit.safetensors");
+  const I2iCond &c = i2i_cond();
+  at::Tensor embeds = dit().vision_embeds(c.pixel_values, c.grid);
+  REQUIRE(embeds.sizes() == std::vector<int64_t>({144, 4096}));
+  REQUIRE(drawtest::dtype_str(embeds.scalar_type()) == "BFloat16");
+  // vit_merger_out is the hook on the reference merger's output (bf16 there, saved as
+  // fp32): the fp32 view of the same bf16 bits. Stage bisection below the merger rides
+  // the DRAW_O1_BISECT probes vs this same fixture's vit_patch_embed / vit_block{i}.
+  CHECK(embeds.cpu().to(at::kFloat).equal(fx.load("vit_merger_out")));
+}
+
+TEST_CASE("one i2i cold forward matches ComfyUI's step capture bitwise and fills the KV cache") {
+  draw::SafeFile &fx = i2i_fixture("dit_steps.safetensors");
+  const I2iCond &c = i2i_cond();
+  at::Tensor x = fx.load("x0").to(at::kBFloat16).cuda();
+  at::Tensor t = fx.load("t0").cuda();
+  REQUIRE(x.sizes() == std::vector<int64_t>({1, 3, 2048, 2048}));
+
+  draw::O1Cache cache;
+  at::Tensor out = dit().forward(x, t, c.tokens, c.position_ids, c.ar_len, &cache,
+                                 c.ref_patches, dit().vision_embeds(c.pixel_values, c.grid));
+  REQUIRE(out.sizes() == std::vector<int64_t>({1, 3, 2048, 2048}));
+  REQUIRE(cache.valid);
+  REQUIRE(cache.cache_len == c.ar_len);
+  CHECK(out.cpu().to(at::kFloat).equal(fx.load("out0")));
+
+  draw::SafeFile &kv = i2i_fixture("kv.safetensors");
+  int first_bad_layer = -1;
+  const char *bad_side = "";
+  for (int i = 0; i < 36 && first_bad_layer < 0; i++) {
+    if (!cache.kv[static_cast<size_t>(i)].first.cpu().to(at::kFloat)
+             .equal(kv.load("k" + std::to_string(i)))) {
+      first_bad_layer = i;
+      bad_side = "K";
+    } else if (!cache.kv[static_cast<size_t>(i)].second.cpu().to(at::kFloat)
+                       .equal(kv.load("v" + std::to_string(i)))) {
+      first_bad_layer = i;
+      bad_side = "V";
+    }
+  }
+  if (first_bad_layer >= 0) {
+    MESSAGE("i2i cache first diverges at layer " << first_bad_layer << " (" << bad_side << ")");
+  }
+  CHECK(first_bad_layer == -1);
+
+  // Step 1 rides the cache: fresh Q rows only (tms + target + ref patch stream).
+  at::Tensor x1 = fx.load("x1").to(at::kBFloat16).cuda();
+  at::Tensor t1 = fx.load("t1").cuda();
+  at::Tensor out1 = dit().forward(x1, t1, c.tokens, c.position_ids, c.ar_len, &cache,
+                                  c.ref_patches, dit().vision_embeds(c.pixel_values, c.grid));
+  CHECK(out1.cpu().to(at::kFloat).equal(fx.load("out1")));
+}
+
+TEST_CASE("the i2i 28-step LCM loop lands on the edit-mode anchor latent and PNG bitwise") {
+  const nlohmann::json meta = drawtest::load_json("hidream_o1_i2i/tokens.json");
+  const std::vector<double> sigmas = json_sigmas(meta);
+  draw::SafeFile &fx = i2i_fixture("dit_steps.safetensors");
+  const I2iCond &c = i2i_cond();
+  at::Tensor noise = fx.load("noise").cuda();
+  // Same seed and target shape as t2i: the draw must be the identical tensor.
+  CHECK(noise.equal(fixture("dit_steps.safetensors").load("noise").cuda()));
+
+  at::Tensor image_embeds = dit().vision_embeds(c.pixel_values, c.grid);
+  draw::O1Cache cache;
+  int calls = 0;
+  std::vector<at::Tensor> step_x;
+  const auto denoise = [&](const at::Tensor &x, double sigma) {
+    calls++;
+    step_x.push_back(x.cpu());
+    at::Tensor ts = at::tensor({sigma}, x.options());
+    at::Tensor t = ts.mul(1000.0);
+    at::Tensor out = dit().forward(x.to(at::kBFloat16), t, c.tokens, c.position_ids,
+                                   c.ar_len, &cache, c.ref_patches, image_embeds);
+    return x - out.to(at::kFloat) * ts.view({1, 1, 1, 1});
+  };
+  at::Tensor latent = draw::sample_lcm(denoise, noise, sigmas, 7,
+                                       meta["noise_scale"].get<double>(),
+                                       meta["clip_std"].get<double>(), at::Device(at::kCUDA));
+  REQUIRE(calls == 28);
+  REQUIRE(latent.sizes() == std::vector<int64_t>({1, 3, 2048, 2048}));
+
+  int first_bad = -1;
+  double first_err = 0.0;
+  for (const int s : {0, 1, 2, 27}) {
+    at::Tensor want = fx.load("step_x" + std::to_string(s));
+    if (!step_x[static_cast<size_t>(s)].equal(want)) {
+      if (first_bad < 0) {
+        first_bad = s;
+        first_err = drawtest::rel_err(step_x[static_cast<size_t>(s)], want);
+      }
+    }
+  }
+  if (first_bad >= 0) {
+    MESSAGE("i2i loop state first diverges at step " << first_bad << ", rel err " << first_err);
+  }
+  CHECK(first_bad == -1);
+  MESSAGE("i2i latent rel err = " << drawtest::rel_err(latent.cpu(), fx.load("latent_raw")));
+  CHECK(latent.cpu().equal(fx.load("latent_raw")));
+
+  // SaveImage's bytes for the edit-mode anchor (md5 0f62ee6aabe92f4e07f112f5f6f5791d):
+  // the same pixel decode + PNG encode as t2i, gated on the anchor file byte for byte.
+  at::Tensor img = draw::o1_pixels(latent.cpu());
+  std::ifstream prompt_txt(drawtest::fixture_path("hidream_o1_i2i/png_prompt.txt"),
+                           std::ios::binary);
+  REQUIRE_MESSAGE(prompt_txt, "missing fixture hidream_o1_i2i/png_prompt.txt");
+  std::string prompt_meta((std::istreambuf_iterator<char>(prompt_txt)),
+                          std::istreambuf_iterator<char>());
+  std::vector<uint8_t> png = draw::encode_png(
+      img, 4, /*truncate=*/true, {{"prompt", prompt_meta}});
+  MESSAGE("png bytes " << png.size());
+  std::ifstream anchor("/home/yliu/repos/ComfyUI-ref/anchors_o1/o1_i2i_int8_s7.png",
+                       std::ios::binary);
+  REQUIRE_MESSAGE(anchor, "anchor PNG missing: anchors_o1/o1_i2i_int8_s7.png");
+  std::vector<uint8_t> want_png((std::istreambuf_iterator<char>(anchor)),
+                                std::istreambuf_iterator<char>());
+  size_t png_bad = want_png.size();
+  if (png.size() == want_png.size()) {
+    for (size_t i = 0; i < want_png.size(); i++) {
+      if (png[i] != want_png[i]) {
+        png_bad = i;
+        break;
+      }
+    }
+  }
+  MESSAGE("png first divergence at " << png_bad << " of " << want_png.size()
+                                     << " (anchor md5 0f62ee6aabe92f4e07f112f5f6f5791d)");
   CHECK(png_bad == want_png.size());
 }
