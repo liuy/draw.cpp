@@ -551,10 +551,16 @@ at::Tensor swiglu(const at::Tensor &x) {
 at::Tensor QuantLinear::forward(const at::Tensor &x) const {
   const int64_t n = w.size(0);
   const int64_t k = w.size(1);
+  // The bias enters after the bf16 rescale in the reference's own dtype (int8_linear's
+  // tail add), so every branch below funnels through this one call site.
+  const auto finish = [this, n](at::Tensor out) {
+    if (bias.defined()) out = out + bias.reshape({1, -1});
+    return out;
+  };
 
   if (mode == QuantMode::DEQUANT) {
     at::Tensor w_d = w_deq.to(x.dtype());
-    return at::linear(x, w_d);
+    return finish(at::linear(x, w_d, bias.defined() ? bias : at::Tensor()));
   }
   // The fused CUDA kernels read bf16 payloads; anything else stays on the ATen chain,
   // same guard as forward_swiglu.
@@ -566,7 +572,7 @@ at::Tensor QuantLinear::forward(const at::Tensor &x) const {
     at::Tensor out = (result.to(at::kFloat) * (x_scale * w_scale.reshape({1, -1}))).to(x.dtype());
     std::vector<int64_t> out_shape = x.sizes().vec();
     out_shape.back() = n;
-    return out.reshape(out_shape);
+    return finish(out.reshape(out_shape));
   }
 
   // int8_linear (quantization.py:1036-1042): rotate the activation into the weight's basis.
@@ -597,7 +603,7 @@ at::Tensor QuantLinear::forward(const at::Tensor &x) const {
 
   std::vector<int64_t> out_shape = x.sizes().vec();
   out_shape.back() = n;
-  return out.reshape(out_shape);
+  return finish(out.reshape(out_shape));
 }
 
 at::Tensor QuantLinear::forward_swiglu(const at::Tensor &x) const {

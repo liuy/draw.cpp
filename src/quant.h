@@ -24,6 +24,9 @@ struct QuantLinear {
   at::Tensor w;        // [N, K] int8, the layout safetensors already stores
   at::Tensor w_scale;  // [N, 1] float32
   at::Tensor w_deq;    // DEQUANT mode only: [N, K] in the compute dtype, un-rotated
+  at::Tensor bias;     // optional [N] in the compute dtype; added after the bf16 rescale
+                       // exactly like comfy_kitchen's int8_linear tail (eager/
+                       // quantization.py:1085-1087: result + bias.reshape(1, -1))
   int group = 256;
   QuantMode mode = QuantMode::INT8_MM;
 
