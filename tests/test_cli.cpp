@@ -88,6 +88,25 @@ TEST_CASE("explicit gen flags beat the hidream-o1 family defaults") {
   CHECK_EQ(a.cfg, doctest::Approx(2.5));
 }
 
+TEST_CASE("a flux3-klein-base gen resolves unset flags to the official base defaults") {
+  // The official base workflow's KSampler widget row: 50 steps at cfg 4.0 (real CFG,
+  // unlike the distilled 16/1.0); the shared diffusion subgraph keeps 1024^2.
+  char **argv = argv_of({"draw", "gen", "--model", "flux3-klein-base"});
+  const draw::GenArgs a = draw::parse_gen(2, argv + 2);
+  CHECK_EQ(a.width, 1024);
+  CHECK_EQ(a.height, 1024);
+  CHECK_EQ(a.steps, 50);
+  CHECK_EQ(a.cfg, doctest::Approx(4.0));
+}
+
+TEST_CASE("explicit gen flags beat the flux3-klein-base family defaults") {
+  char **argv = argv_of({"draw", "gen", "--model", "flux3-klein-base", "--steps", "20",
+                         "--cfg", "1.0"});
+  const draw::GenArgs a = draw::parse_gen(6, argv + 2);
+  CHECK_EQ(a.steps, 20);
+  CHECK_EQ(a.cfg, doctest::Approx(1.0));
+}
+
 TEST_CASE("dump mode keeps the qwen21 struct defaults even with --model hidream-o1") {
   char **argv = argv_of({"draw", "dump", "sample", "--model", "hidream-o1"});
   const draw::GenArgs a = draw::parse_gen(2, argv + 3, true);

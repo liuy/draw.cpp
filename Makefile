@@ -56,6 +56,7 @@ fixtures:
 	tools/align/dump_vae_decode_stages.py
 	tools/align/dump_flux2_vae.py
 	tools/align/dump_flux3.py
+	tools/align/dump_flux3.py --base
 	tools/align/dump_flux3_i2i.py
 	tools/align/dump_o1.py
 	tools/align/dump_o1_i2i.py

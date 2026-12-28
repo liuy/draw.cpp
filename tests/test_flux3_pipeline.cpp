@@ -20,6 +20,15 @@ const char *TOK_DIR = "/home/yliu/apps/ComfyUI/comfy/text_encoders/qwen25_tokeni
 const char *ANCHOR = "/home/yliu/repos/ComfyUI-ref/anchors/klein_ref_s7.png";
 }  // namespace
 
+TEST_CASE("the flux3-klein-base family registers with the base checkpoint set") {
+  // Cheap registration gate for the plain suite: the ctor only mmaps headers, and
+  // rejecting the family name (unknown model) is exactly the failure mode this pins.
+  // The base-vs-dev checkpoint selection itself is proven byte-level by the anchor
+  // test below - the base weights render differently.
+  draw::Pipeline pipeline(MODELS_DIR, TOK_DIR, at::kCUDA, "flux3-klein-base");
+  MESSAGE("flux3-klein-base pipeline constructed");
+}
+
 TEST_CASE("flux3-klein end to end reproduces the anchor PNG bytes") {
   if (std::getenv("DRAW_E2E") == nullptr) {
     MESSAGE("DRAW_E2E not set; skipping");
@@ -49,6 +58,56 @@ TEST_CASE("flux3-klein end to end reproduces the anchor PNG bytes") {
                              std::chrono::steady_clock::now() - t0)
                              .count();
   std::printf("flux3-klein e2e: seed %lld te %.0f ms sample %.0f ms (%.2f s/it) vae %.0f ms "
+              "wall %.0f ms\n",
+              static_cast<long long>(r.seed), r.te_ms, r.sample_ms,
+              r.sample_ms / 1000.0 / std::max(1, p.steps), r.vae_ms, wall_ms);
+
+  REQUIRE(r.png.size() == want.size());
+  size_t first_bad = want.size();
+  for (size_t i = 0; i < want.size(); i++) {
+    if (r.png[i] != static_cast<uint8_t>(want[i])) {
+      first_bad = i;
+      break;
+    }
+  }
+  MESSAGE("png bytes " << r.png.size() << ", first divergence at " << first_bad);
+  CHECK(first_bad == want.size());
+}
+
+TEST_CASE("flux3-klein-base end to end reproduces the anchor PNG bytes") {
+  if (std::getenv("DRAW_E2E") == nullptr) {
+    MESSAGE("DRAW_E2E not set; skipping");
+    return;
+  }
+  std::ifstream ref("/home/yliu/repos/ComfyUI-ref/anchors/klein_base_ref_s7.png",
+                    std::ios::binary);
+  REQUIRE_MESSAGE(ref, "anchor PNG missing: klein_base_ref_s7.png");
+  std::vector<char> want((std::istreambuf_iterator<char>(ref)), std::istreambuf_iterator<char>());
+
+  const nlohmann::json meta = drawtest::load_json("flux3_base/tokens.json");
+  // The anchor PNG's tEXt prompt chunk, byte for byte (SaveImage embeds the API graph).
+  std::ifstream pf(drawtest::fixture_path("flux3_base/png_prompt.txt"), std::ios::binary);
+  REQUIRE_MESSAGE(pf, "png_prompt.txt fixture missing");
+  const std::string prompt_text((std::istreambuf_iterator<char>(pf)),
+                                std::istreambuf_iterator<char>());
+
+  draw::SampleParams p;
+  p.prompt = meta["pos_text"].get<std::string>();
+  p.negative = meta["neg_text"].get<std::string>();
+  p.width = 1024;
+  p.height = 1024;
+  p.steps = meta["steps"].get<int>();
+  p.cfg = meta["cfg"].get<double>();
+  p.seed = meta["seed"].get<int64_t>();
+  p.png_text = {{"prompt", prompt_text}};
+
+  draw::Pipeline pipeline(MODELS_DIR, TOK_DIR, at::kCUDA, "flux3-klein-base");
+  const auto t0 = std::chrono::steady_clock::now();
+  const draw::GenResult r = pipeline.generate(p);
+  const double wall_ms = std::chrono::duration<double, std::milli>(
+                             std::chrono::steady_clock::now() - t0)
+                             .count();
+  std::printf("flux3-klein-base e2e: seed %lld te %.0f ms sample %.0f ms (%.2f s/it) vae %.0f ms "
               "wall %.0f ms\n",
               static_cast<long long>(r.seed), r.te_ms, r.sample_ms,
               r.sample_ms / 1000.0 / std::max(1, p.steps), r.vae_ms, wall_ms);

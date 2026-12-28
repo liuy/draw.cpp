@@ -14,9 +14,16 @@ Exports, all in tests/fixtures/flux3/:
 The sampler path is comfy.sample.sample with our own callback - the exact entry the
 KSampler node drives; the DiT capture wraps diffusion_model.forward, so what the fixture
 records is what the reference computes, not a reimplementation of it.
+
+--base switches to the Klein base variant (50 steps, cfg 4.0 real CFG, the base
+checkpoint, anchors/klein_base_ref_s7.safetensors) and tests/fixtures/flux3_base/.
+--keep 0,49 stores only those forward captures (the 100-capture base set is ~200MB;
+the terminal-latent gate catches divergence anywhere, captures are for bisecting).
 """
+import argparse
 import json
 import os
+import struct
 import sys
 
 import torch
@@ -26,12 +33,29 @@ if os.getcwd() not in sys.path:
     sys.path.insert(0, os.getcwd())
 
 ROOT = "/home/yliu/repos/draw.cpp"
-OUT = os.path.join(ROOT, "tests", "fixtures", "flux3")
-ANCHOR = os.path.join(os.path.expanduser("~"), "repos/ComfyUI-ref/anchors/klein_ref_s7.safetensors")
 SEED = 7
-STEPS = 16
 SHIFT = 2.772588722239781  # ln(16), max_shift = base_shift in the anchor workflow
-API = "/tmp/klein_api_s7.json"
+
+ap = argparse.ArgumentParser()
+ap.add_argument("--base", action="store_true", help="the Klein base variant: 50 steps, cfg 4.0")
+ap.add_argument("--keep", default="", help="comma-separated forward indices to store (default all)")
+args = ap.parse_args()
+
+if args.base:
+    STEPS = 50
+    CFG = 4.0
+    OUT = os.path.join(ROOT, "tests", "fixtures", "flux3_base")
+    ANCHOR = os.path.join(os.path.expanduser("~"),
+                          "repos/ComfyUI-ref/anchors/klein_base_ref_s7.safetensors")
+    API = "/tmp/base_api_s7.json"
+else:
+    STEPS = 16
+    CFG = 1.0
+    OUT = os.path.join(ROOT, "tests", "fixtures", "flux3")
+    ANCHOR = os.path.join(os.path.expanduser("~"),
+                          "repos/ComfyUI-ref/anchors/klein_ref_s7.safetensors")
+    API = "/tmp/klein_api_s7.json"
+KEEP = {int(x) for x in args.keep.split(",") if x != ""}
 
 import comfy.model_management  # noqa: E402
 import comfy.sample  # noqa: E402
@@ -58,7 +82,9 @@ def _real_len(ids):
 def main():
     device = comfy.model_management.get_torch_device()
     te_path = os.path.join(os.getcwd(), "models", "text_encoders", "qwen3vl_4b_int8_convrot.safetensors")
-    dit_path = os.path.join(os.getcwd(), "models", "diffusion_models", "flux3-image-klein-int8-convrot.safetensors")
+    unet_name = ("flux3-image-klein-base-int8-convrot.safetensors" if args.base
+                 else "flux3-image-klein-int8-convrot.safetensors")
+    dit_path = os.path.join(os.getcwd(), "models", "diffusion_models", unet_name)
 
     clip = comfy.sd.load_clip([te_path], clip_type=comfy.sd.CLIPType.FLUX3)
     tokens, conds = {}, {}
@@ -102,6 +128,7 @@ def main():
                            transformer_options=transformer_options, **kw)
         forwards.append({"x": x.detach().float().cpu(), "t": timestep.detach().cpu(),
                          "ctx": None if context is None else context.detach().cpu(),
+                         "txt": kw.get("txt_states"),
                          "out": out.detach().float().cpu()})
         return out
 
@@ -115,9 +142,16 @@ def main():
     def callback(step, denoised, x, total_steps):
         step_x.append(x.detach().float().cpu())
 
-    samples = comfy.sample.sample(mp, noise, STEPS, 1.0, "euler", "simple",
-                                  conds["pos"], conds["neg"], latent,
-                                  denoise=1.0, callback=callback, disable_pbar=True, seed=SEED)
+    # The server wraps prompt execution in torch.inference_mode (execution.py:822), which
+    # gates the flow_map=false extra_conds branch (model_base.py:1153): the early text
+    # stream is preprocessed once per cond and rides the conds as txt_states. Without the
+    # wrapper the txt blocks run inside every forward and the bits diverge from the
+    # anchor - the base fixture must reproduce the server semantics.
+    ctx_mgr = torch.inference_mode if args.base else torch.enable_grad
+    with ctx_mgr():
+        samples = comfy.sample.sample(mp, noise, STEPS, CFG, "euler", "simple",
+                                      conds["pos"], conds["neg"], latent,
+                                      denoise=1.0, callback=callback, disable_pbar=True, seed=SEED)
     latent_raw = samples.detach().float().cpu()
     print("forwards captured:", len(forwards), "steps:", len(step_x))
 
@@ -125,6 +159,28 @@ def main():
     same = latent_raw.equal(anchor)
     print("latent vs anchor bitwise:", same,
           "max_abs:", float((latent_raw - anchor).abs().max()))
+
+    if args.base:
+        # The e2e gate embeds the anchor PNG's tEXt prompt chunk byte for byte
+        # (SaveImage's payload); extract it from the anchor itself so a fixture
+        # regeneration needs nothing outside this run.
+        png_path = os.path.join(os.path.dirname(ANCHOR), "klein_base_ref_s7.png")
+        with open(png_path, "rb") as f:
+            blob = f.read()
+        pos, prompt_text = 8, None
+        while pos < len(blob):
+            ln, typ = struct.unpack(">I", blob[pos:pos + 4])[0], blob[pos + 4:pos + 8]
+            body = blob[pos + 8:pos + 8 + ln]
+            if typ == b"tEXt" and body.startswith(b"prompt\x00"):
+                prompt_text = body.split(b"\x00", 1)[1]
+            pos += 12 + ln
+            if typ == b"IEND":
+                break
+        if prompt_text is None:
+            raise SystemExit("anchor PNG carries no tEXt prompt chunk")
+        with open(os.path.join(OUT, "png_prompt.txt"), "wb") as f:
+            f.write(prompt_text)
+        print("png prompt chunk:", len(prompt_text), "bytes")
 
     os.makedirs(OUT, exist_ok=True)
     meta = {
@@ -137,6 +193,11 @@ def main():
         "context_neg_shape": list(context["neg"].shape),
         "latent_bitwise_vs_anchor": bool(same),
     }
+    if args.base:
+        # New keys only for the new variant: a regenerated dev tokens.json must stay
+        # byte-identical to the committed fixture.
+        meta["cfg"] = CFG
+        meta["forwards_captured"] = len(forwards)
     with open(os.path.join(OUT, "tokens.json"), "w") as f:
         json.dump(meta, f, indent=1)
     save_file({"context_pos": context["pos"].contiguous(),
@@ -144,11 +205,15 @@ def main():
               os.path.join(OUT, "te.safetensors"), metadata={"format": "pt"})
     dit = {"noise": noise.float().cpu(), "latent_raw": latent_raw}
     for i, cap in enumerate(forwards):
+        if KEEP and i not in KEEP:
+            continue
         dit[f"x{i}"] = cap["x"].contiguous()
         dit[f"t{i}"] = cap["t"].contiguous()
         dit[f"out{i}"] = cap["out"].contiguous()
         if cap["ctx"] is not None and "ctx0" not in dit:
             dit["ctx0"] = cap["ctx"].contiguous()
+        if cap["txt"] is not None and "txt_states0" not in dit:
+            dit["txt_states0"] = cap["txt"].contiguous()
     save_file(dit, os.path.join(OUT, "dit_steps.safetensors"), metadata={"format": "pt"})
     print("wrote", OUT)
     return 0 if same else 1
