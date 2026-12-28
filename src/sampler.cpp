@@ -78,6 +78,10 @@ at::Tensor sample(const DenoiseFn &denoise, const at::Tensor &context_pos,
 
 at::Tensor sample_batched(const PairDenoiseFn &denoise, const at::Tensor &noise,
                           const std::vector<double> &sigmas, double cfg) {
+  // comfy's cfg1 optimization (samplers.py:621) switches to the batch-1 path at cfg≈1,
+  // where this two-pass function's bits are wrong by construction - gate the misuse.
+  TORCH_CHECK(std::abs(cfg - 1.0) > 1e-5,
+              "sample_batched is the CFG batch-2 path; cfg≈1 must use sample()");
   at::Tensor x = noise.to(at::kFloat);
   for (size_t i = 0; i + 1 < sigmas.size(); i++) {
     const double sigma_hat = sigmas[i];
