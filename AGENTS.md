@@ -249,6 +249,59 @@ dtype 提升、查表计算设备、标量语义、张量布局。位级锚定�
   不传则无 metadata——像素仍逐位，文件 md5 自然不同。复现锚 md5 时该文件必须是锚里
   那段 `json.dumps(API graph)` 的字节（1616 B），不是原始 API json 文件本身。
 
+### HiDream-O1-Image DiT（o1_dit.cpp，Round A 2026-12-28）
+
+- **LM-as-DiT**：checkpoint 只有 `model.*`（Qwen3-VL-8B 本体 36 层 hidden4096 GQA 32/8 +
+  x_embedder/t_embedder1/final_layer2；visual.* ViT 权重在文件里但 T2I 不跑）。TE 是
+  tokenizer-only 桩：`o1_tokenize` 出裸 prompt id（滤 151643）后拼 chat 模板常数
+  [151644,872,198] + ids + [151645,198,151644,77091,198,151669,151673]；负向 prompt ""
+  → 恰好 10 个 id。position_ids 由 `o1_position_ids` 按 conditioning.py 的
+  get_rope_index_fix_point T2I 支出：文本段 0..txt_len-1 三轴同值（ed = 首个
+  image_pad = txt_len+1，skip 减 1），图像段 [txt_len, T) = (4096+t, 4096+row, 4096+col)
+  （fix_point=4096，行主序与 patchify 一致；**vision_start 槽位属于图像段**，skip 只缩短
+  文本段）。模型只收 input_ids（**不含** vision token）；带 vision token 的
+  input_ids_pad 只进 position_ids 计算。
+- **像素管线**：latent = RGB[-1,1] 原像素（(B,3,2048,2048) fp32 采样态），32×32 patch 化
+  → x_embedder(proj1 3072→1024 无 bias → proj2 1024→4096 bias) → cat([文本段, 图像段]) →
+  36 层 → final norm → 按 txt_len 切目标行 → final_layer2(4096→3072 bias) → unpatchify →
+  **fp32 终减** `(x.float() - x_pred.float()) / sigma.clamp_min(1e-3)`（除数是 CUDA 张量）。
+- **`<|tms|>` 时间注入**：t_embedder1 是 mmdit TimestepEmbedder（`timestep_embedding`
+  **无** time_factor——mmdit 版，flux 版的 ×1000 由调用方先乘）→ tms 行 torch.where 覆盖。
+- **两段式 attention**（attention.py make_two_pass_attention）：ar_len=txt_len-1 前缀行
+  causal SDPA（<128K 元素绕过 comfy ops 优先级），生成段全 attention（≥128K 走 SdpPriority
+  {flash,cudnn,efficient,math}）；冷路径 out = cat([ar, gen])。首步冷跑全序列并按层快照
+  K/V 的 [0, ar_len) 行；2..28 步热路径只算 fresh Q（4097 行）对 cat([prefix, fresh]) 全
+  attention（无 causal mask）——快照 K/V fixture 36 层全钉（kv.safetensors）。
+- **quantized linear 的 bias**：O1 的 t_embedder/x_embedder.proj2/final_layer2 带 bf16
+  bias——int8_linear 尾部 `result + bias.reshape(1,-1)` 在 bf16 rescale **之后**加
+  （eager/quantization.py:1085-1087）；QuantLinear.bias 即此语义。LM 七线性无 bias。
+  MLP 是 llama 分体形态：gate/up 各自 int8 GEMM（CombinedLinear 因 O1 不走 prefetch 队列
+  永不 prepare）→ silu(gate)*up → down **普通** int8 GEMM（不是 forward_swiglu——那是
+  合体 [gate|up] 宽 2K 输入的形态）。
+- **采样链**：ModelSamplingDiscreteFlow(shift3.0, multiplier1000) + ModelNoiseScale(7.6 进
+  CONST.noise_scaling `sigma*(7.6*noise)+(1-sigma)*x`) + normal 28 步 + LCM(s_noise 1/1,
+  clip 2.5) + cfg=1 单分支。**调度全程 CPU**：BasicScheduler 的 model_sampling 对象是新造
+  的、从未上卡 → sigma buffer/linspace/逐元素 sigma 全 CPU（CUDA 的 div-by-scalar 折叠成
+  倒数乘，最后一位 ulp 不同——fixture 钉的就是 CPU 值）。步间噪声 = **CUDA generator**
+  （default_noise_sampler: `torch.Generator(device=x.device)` seed 一次，每步
+  `randn(x.shape)` 接力），再 `clamp(±2.5*noise.std())`；末步 sigma=0 不抽噪。
+  噪声注入后 x=denoised 直接做下一轮（LCM 语义，与 euler 的 x + d*Δσ 不同）。
+- **denoise 闭包的 timestep 约定**：forward 收的是 **timestep = sigma*1000**（apply_model
+  的 `model_sampling.timestep(t)`，CUDA mul.Scalar），不是 euler 家族的裸 sigma；
+  calculate_denoised 仍按 sigma 缩放（`x - velocity * sigma_view`）。闭包里两笔分开：
+  `ts = tensor({sigma}); t = ts.mul(1000.0)`——写 `tensor({sigma*1000})` 会差 1 ulp
+  （double 先乘再 round ≠ fp32 乘）。Round B 接管线时这是第一个坑。
+- 对拍工具：`tools/align/dump_o1.py`（tokens/cond/步 0,1,2,27 x+t+out/KV 36 层快照/终态
+  latent，脚本内即验锚 o1_int8_s7.latent 位级一致；在 ComfyUI-ref 里 in-process 走
+  SamplerCustom 同链）+ `tools/align/probe_o1_fwd.py`（单 forward 显微镜：monkeypatch
+  layer0 attention 抓 q/k/v/rope/子模块输出，DROP_O1_PROBE_MANUAL=1 开手动复算——**默认关**，
+  前置 SDPA 调用会扰动 forward 内的 attention 后端选择，clean 模式才等于参考语义）。
+  comfy-ref 侧 `DRAW_O1_DEBUG=<dir>`（hidream_o1/model.py，首次 forward 落盘）↔ C++ 侧
+  `DRAW_O1_BISECT=<dir>`（o1_dit.cpp dbg()），探针文件名一一对应，常驻对拍设施。
+- Round A 闸门（tests/test_o1_dit.cpp）：tokenizer ids / position_ids / normal 调度逐位、
+  冷步 forward + 36 层 KV 快照 + 热步 forward 逐位、28 步 LCM 终态 latent 逐位
+  （= anchors_o1 位级锚）。
+
 ### VAE 编码
 
 - 编码链位级可对齐，分岔源是 SDPA 输入连续性（见 ATen 语义首条）与**因果卷积的执行形态**：
@@ -297,7 +350,10 @@ dtype 提升、查表计算设备、标量语义、张量布局。位级锚定�
   让 comfy 自己 process_latent_in——手写 process_in 会被 extra_conds 二次处理。
 - llama 系 block 把输出原地写进输入缓冲（qwen35.py:428 `torch.add(x, h, out=output)`）：hook
   在 forward 返回后再读"层输入"拿到的是输出——捕获前必须 `.clone()`。
-- 比较必须显式对齐 dtype：fp32-vs-bf16 的 torch.equal 恒 False；`.to(bf16)` 单向 cast 会制造
+- **python 参照进程里前置 SDPA 调用会扰动后续 attention 的后端选择**（O1 Round A 实证）：
+  同一进程里对相同 q/k/v 先跑任意 SDPA（即使输入逐位相同），再进参考 forward，其
+  attention 输出与干净进程差到 bf16 高位（probe 的"手动复算"一度把 velocity 从逐位
+  True 打到 False）。对拍探针必须在 **clean 进程**里跑参考 forward；事后离线比较张量。- 比较必须显式对齐 dtype：fp32-vs-bf16 的 torch.equal 恒 False；`.to(bf16)` 单向 cast 会制造
   假差异。
 - fixture 的 latent_raw 是 process_out + 再归一化的往返值（dump_sample.py:173）：C++ 侧做同样
   往返再比，直接比 sampler 裸 x 会差 7e-7。
