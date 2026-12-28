@@ -646,3 +646,154 @@ TEST_CASE("lt_linear is bitwise at::linear at the TE and vision production shape
     CHECK_EQ(draw::lt_route_stats().classic, classic_before + 1);
   }
 }
+
+// The GEMM-family round: lt_matmul and lt_linear's transpose-view form cover the
+// remaining at::matmul/at::linear call sites (qwen/flux3 DiT projections, the convrot
+// activation rotation with its M' algo-switch zone, the DEQUANT weight/embedding
+// un-rotation, the TE rope frequency outer product). Shapes below are the production
+// ones: qwen DiT (hidden 4096, ctx 4096, in 64, modulation 4x4096), flux3 klein
+// (hidden 3072, txt ctx 20480, in 128, mod 3x3072, final ada 2x3072), convrot group
+// 256 with down-proj's 48 groups and the 4096-side 16, TE 8B/4B dequant geometry.
+TEST_CASE("lt_matmul and the transpose-view linear are bitwise at the GEMM production shapes") {
+  if (!at::cuda::is_available()) return;
+  const int64_t seed = 11;
+  const draw::LtRouteStats before = draw::lt_route_stats();
+  const auto check_linear = [](const at::Tensor &x, const at::Tensor &w) {
+    at::Tensor want = at::linear(x, w);
+    at::Tensor got = draw::lt_linear(x, w);
+    CAPTURE(x.sizes());
+    CAPTURE(w.sizes());
+    CHECK(sizes(got) == sizes(want));
+    CHECK(at::equal(got, want));
+  };
+  const auto check_matmul = [](const at::Tensor &a, const at::Tensor &b) {
+    at::Tensor want = at::matmul(a, b);
+    at::Tensor got = draw::lt_matmul(a, b);
+    CAPTURE(a.sizes());
+    CAPTURE(b.sizes());
+    CHECK(sizes(got) == sizes(want));
+    CHECK(at::equal(got, want));
+  };
+
+  // qwen DiT, bf16: the txt embedder MLP, time embedder, modulation, norm_out and
+  // proj_out - all 2D or 3D-contiguous no-bias, the folded classic path.
+  for (const int64_t s : {int64_t(226), int64_t(1025)}) {
+    check_linear(randn_cuda({1, s, 4096}, at::kBFloat16, seed), randn_cuda({4096, 4096}, at::kBFloat16, seed + 1));
+  }
+  check_linear(randn_cuda({2, 256}, at::kBFloat16, seed), randn_cuda({4096, 256}, at::kBFloat16, seed + 1));
+  check_linear(randn_cuda({2, 4096}, at::kBFloat16, seed), randn_cuda({4096, 4096}, at::kBFloat16, seed + 1));
+  check_linear(randn_cuda({2, 4096}, at::kBFloat16, seed), randn_cuda({16384, 4096}, at::kBFloat16, seed + 1));
+  check_linear(randn_cuda({1, 4096}, at::kBFloat16, seed), randn_cuda({4096, 4096}, at::kBFloat16, seed + 1));
+  check_linear(randn_cuda({1, 4322, 4096}, at::kBFloat16, seed), randn_cuda({64, 4096}, at::kBFloat16, seed + 1));
+
+  // qwen img_in: the flatten(2).transpose(1, 2) view of (B, 64, side, side) latents.
+  // B == 1 rides ATen's should_fold outcome (the size-1 batch dim folds into a
+  // column-major 2D view), so the direct call must reproduce that orientation, not
+  // bmm's.
+  for (const int64_t side : {int64_t(64), int64_t(128)}) {
+    at::Tensor x = randn_cuda({1, 64, side, side}, at::kBFloat16, seed).flatten(2).transpose(1, 2);
+    check_linear(x, randn_cuda({4096, 64}, at::kBFloat16, seed + 1));
+  }
+
+  // flux3 klein, bf16: mod3 lins (B, 1, 3072) at both CFG batch sizes, the time-in and
+  // ref-time-in MLPs, txt_in over the 20480-wide context, emb_in.cond's cat form, the
+  // final adaLN and final linear.
+  check_linear(randn_cuda({1, 1, 3072}, at::kBFloat16, seed), randn_cuda({9216, 3072}, at::kBFloat16, seed + 1));
+  check_linear(randn_cuda({2, 1, 3072}, at::kBFloat16, seed), randn_cuda({9216, 3072}, at::kBFloat16, seed + 1));
+  check_linear(randn_cuda({1, 256}, at::kBFloat16, seed), randn_cuda({3072, 256}, at::kBFloat16, seed + 1));
+  check_linear(randn_cuda({1, 3072}, at::kBFloat16, seed), randn_cuda({3072, 3072}, at::kBFloat16, seed + 1));
+  for (const int64_t s : {int64_t(80), int64_t(240)}) {
+    check_linear(randn_cuda({1, s, 20480}, at::kBFloat16, seed), randn_cuda({3072, 20480}, at::kBFloat16, seed + 1));
+  }
+  check_linear(randn_cuda({1, 4096, 128}, at::kBFloat16, seed), randn_cuda({3072, 128}, at::kBFloat16, seed + 1));
+  check_linear(randn_cuda({2, 1, 3072}, at::kBFloat16, seed), randn_cuda({6144, 3072}, at::kBFloat16, seed + 1));
+  check_linear(randn_cuda({2, 4096, 3072}, at::kBFloat16, seed), randn_cuda({128, 3072}, at::kBFloat16, seed + 1));
+
+  // flux3 emb_in.image: the same transpose view at B == 1 (fold) and B == 2 (base's
+  // batch-2 CFG forward: the bmm branch, strided-batched with the weight at batch
+  // stride 0 - a different lda than the fold, so both must be pinned).
+  for (const int64_t b : {int64_t(1), int64_t(2)}) {
+    at::Tensor x = randn_cuda({b, 128, 64, 64}, at::kBFloat16, seed).flatten(2).transpose(1, 2);
+    check_linear(x, randn_cuda({3072, 128}, at::kBFloat16, seed + 1));
+  }
+
+  // convrot activation rotation, (M, groups, 256) @ (256, 256): bf16 in both k = 12288
+  // (down projection, 48 groups - M' = 2496/2784 straddle the measured algo-switch
+  // zone, 4176 sits above the fused kernel's guard) and k = 4096 (16 groups); fp32 for
+  // the non-bf16 mirror chain.
+  for (const auto &[m, groups, dt] : {
+           std::make_tuple(int64_t(52), int64_t(48), at::kBFloat16),
+           {int64_t(58), int64_t(48), at::kBFloat16},
+           {int64_t(87), int64_t(48), at::kBFloat16},
+           {int64_t(52), int64_t(16), at::kBFloat16},
+           {int64_t(257), int64_t(16), at::kBFloat16},
+           {int64_t(52), int64_t(16), at::kFloat},
+           {int64_t(519), int64_t(16), at::kFloat}}) {
+    check_matmul(randn_cuda({m, groups, 256}, dt, seed), randn_cuda({256, 256}, dt, seed + 1));
+  }
+
+  // DEQUANT un-rotation, fp32 (n, k/group, 256) @ h.t(): the weight materializer for
+  // the TE's 8B/4B layers and the gate/up widths, plus the embedding gather rows.
+  at::Tensor h = randn_cuda({256, 256}, at::kFloat, seed);
+  for (const auto &[n, groups] : {
+           std::make_pair(int64_t(4096), int64_t(16)),
+           {int64_t(2560), int64_t(10)},
+           {int64_t(12288), int64_t(16)},
+           {int64_t(1025), int64_t(16)}}) {
+    check_matmul(randn_cuda({n, groups, 256}, at::kFloat, seed + 1), h.t());
+  }
+
+  // TE rope frequencies, fp32 3D@3D: (axes, 64, 1) @ (axes, 1, S) exactly as
+  // te_freqs_cis builds them (expand + unsqueeze). axes = 1 runs one gemm (k = 1);
+  // axes = 3 runs the strided-batched form with the frequency side at batch stride 0.
+  for (const auto &[axes, s] : {
+           std::make_pair(int64_t(1), int64_t(77)),
+           {int64_t(1), int64_t(226)},
+           {int64_t(3), int64_t(226)},
+           {int64_t(3), int64_t(1025)}}) {
+    at::Tensor inv = randn_cuda({64}, at::kFloat, seed).expand({axes, -1}).unsqueeze(2);
+    at::Tensor pos = randn_cuda({axes, s}, at::kFloat, seed + 1).unsqueeze(1);
+    check_matmul(inv, pos);
+  }
+
+  // Outside the claimed regime lt_matmul must be at::matmul verbatim: fp16 is a later
+  // family, and a 4D first operand falls back to ATen's own higher-dim fold.
+  {
+    at::Tensor a = randn_cuda({64, 128}, at::kHalf, seed);
+    at::Tensor b = randn_cuda({128, 256}, at::kHalf, seed + 1);
+    CHECK(at::equal(draw::lt_matmul(a, b), at::matmul(a, b)));
+    at::Tensor a4 = randn_cuda({2, 3, 64, 128}, at::kFloat, seed);
+    CHECK(at::equal(draw::lt_matmul(a4, b.to(at::kFloat)), at::matmul(a4, b.to(at::kFloat))));
+  }
+
+  const draw::LtRouteStats after = draw::lt_route_stats();
+  // 16 linear calls on the folded classic path (7 qwen + 9 flux3).
+  CHECK_EQ(after.classic - before.classic, 16);
+  // qwen img_in x2 + flux3 emb_in.image B1/B2 ride the transpose-view linear; the 4
+  // frequency forms ride lt_matmul's bmm branch.
+  CHECK_EQ(after.bmm - before.bmm, 2 + 2 + 4);
+  // 7 convrot rotations + 4 dequant un-rotations ride the folded mm.
+  CHECK_EQ(after.mm - before.mm, 7 + 4);
+  CHECK_EQ(after.fallback - before.fallback, 2);
+  // DRAW_LT_GEMM=0 forces the ATen path for this round's forms (read per call).
+  {
+    at::Tensor a = randn_cuda({52, 48, 256}, at::kBFloat16, seed);
+    at::Tensor b = randn_cuda({256, 256}, at::kBFloat16, seed + 1);
+    at::Tensor x = randn_cuda({1, 128, 64, 64}, at::kBFloat16, seed).flatten(2).transpose(1, 2);
+    at::Tensor w = randn_cuda({3072, 128}, at::kBFloat16, seed + 1);
+    draw::lt_matmul(a, b);
+    draw::lt_linear(x, w);
+    const long mm_before = draw::lt_route_stats().mm;
+    const long bmm_before = draw::lt_route_stats().bmm;
+    ::setenv("DRAW_LT_GEMM", "0", 1);
+    CHECK(at::equal(draw::lt_matmul(a, b), at::matmul(a, b)));
+    CHECK(at::equal(draw::lt_linear(x, w), at::linear(x, w)));
+    ::setenv("DRAW_LT_GEMM", "1", 1);
+    CHECK_EQ(draw::lt_route_stats().mm, mm_before);
+    CHECK_EQ(draw::lt_route_stats().bmm, bmm_before);
+    draw::lt_matmul(a, b);
+    draw::lt_linear(x, w);
+    CHECK_EQ(draw::lt_route_stats().mm, mm_before + 1);
+    CHECK_EQ(draw::lt_route_stats().bmm, bmm_before + 1);
+  }
+}
