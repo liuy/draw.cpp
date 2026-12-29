@@ -268,6 +268,7 @@ add_custom_target(mem_eff ALL DEPENDS ${MEMEFF_ARCHIVE})
 # mmap, the version string.
 add_library(draw_base STATIC
   src/image.cpp
+  src/tensor.cpp
   src/tokenizer.cpp
   src/unicode.cpp
   src/utf8.cpp
@@ -278,7 +279,9 @@ target_include_directories(draw_base PUBLIC
   ${CMAKE_SOURCE_DIR}/third_party/cpp-httplib
   ${CMAKE_SOURCE_DIR}/third_party
   ${CMAKE_SOURCE_DIR}/third_party/stb)
-target_link_libraries(draw_base PUBLIC ${TORCH_LIBRARIES})
+# The fat Tensor (src/tensor.h) is the platform-agnostic API surface: draw_base
+# carries no ATen/libtorch dependency - the CUDA backend implementation lives in
+# draw_ops (src/backend_cuda.cpp) and registers itself through tb().
 target_compile_options(draw_base PUBLIC -Wall -Wextra -Wno-unused-parameter)
 
 # The cudnn SDPA direct connection (de-libtorch round 3): cudnn-frontend v1.26.0 is
@@ -307,6 +310,7 @@ endif()
 # L1: the compute layer - fused kernels, the quantized linear stack, the kitchen
 # attention/group-norm host sides. Owns the kitchen_sage archive and the CUDA sources.
 add_library(draw_ops STATIC
+  src/backend_cuda.cpp
   src/ops.cpp
   src/quant.cpp
   src/elt.cpp
@@ -315,7 +319,6 @@ add_library(draw_ops STATIC
   src/upsample.cpp
   src/pool.cpp
   src/rng.cpp
-  src/tensor.cpp
   src/create.cpp
   src/kitchen_attn.cpp
   src/kitchen_gn.cpp
@@ -360,14 +363,14 @@ else()
     INCLUDE_DIRECTORIES "${CMAKE_SOURCE_DIR}/third_party/avx-mathfun")
 endif()
 # The vendored c10 allocator (de-libtorch round 11): the two upstream .cpp
-# files plus src/tensor.cpp (their only in-tree consumer) see the vendored
+# files plus src/backend_cuda.cpp (their only in-tree consumer) see the vendored
 # headers, which shadow nothing - <c10/cuda/CUDACachingAllocator.h> keeps
-# resolving to libtorch's (tensor.cpp cross-drains the .so's pool through it).
+# resolving to libtorch's (backend_cuda.cpp cross-drains the .so's pool through it).
 # Compile coupling = the project toolchain (gcc 11.4, C++20) against the
 # libtorch 2.14.0 headers the pin already fixes; allocator code is not a
 # bit-level kernel, so SASS parity does not apply.
 set_source_files_properties(
-  src/tensor.cpp
+  src/backend_cuda.cpp
   third_party/c10-alloc/CUDACachingAllocator.cpp
   third_party/c10-alloc/CUDAAllocatorConfig.cpp
   third_party/c10-alloc/CUDAMallocAsyncAllocator.cpp
@@ -375,7 +378,12 @@ set_source_files_properties(
 target_include_directories(draw_ops PUBLIC
   ${CMAKE_SOURCE_DIR}/third_party/cutlass/include
   ${CMAKE_SOURCE_DIR}/third_party/cutlass_extensions
-  ${CUDAToolkit_INCLUDE_DIRS})
+  ${CUDAToolkit_INCLUDE_DIRS}
+  ${TORCH_INCLUDE_DIRS})
+# The family headers still speak at::Tensor (the direct-connection internals);
+# the torch link moved here from draw_base, which is torch-free since the fat
+# Tensor replaced its ATen shim.
+target_link_libraries(draw_ops PUBLIC ${TORCH_LIBRARIES})
 target_link_libraries(draw_ops PUBLIC draw_base ${KITCHEN_ARCHIVE} ${FLASH_ARCHIVE} ${MEMEFF_ARCHIVE} CUDA::cublas CUDA::cublasLt
   ${CMAKE_SOURCE_DIR}/third_party/libtorch/lib/libcudnn.so.9)
 
@@ -406,11 +414,27 @@ add_library(draw_o1 STATIC
   src/o1_dit.cpp)
 target_link_libraries(draw_o1 PUBLIC draw_models draw_ops)
 
-# L4: the pipeline layer - sampler, the pipeline family implementations (pipeline.cpp
-# holds the shared skeleton: Pipeline class, generate dispatch, encode_png and the
-# other family-neutral helpers), the CLI grammar and the HTTP serve side.
+# L3.5: draw_core - the platform-agnostic pipeline layer (the sampler/scheduler, the
+# PNG encoder, the flux3 vertical slice). Its compile units include ONLY tensor.h and
+# the family headers whose surfaces moved to the fat Tensor - the audit target below
+# rejects any torch/ATen/CUDA/backend/compat include.
+add_library(draw_core STATIC
+  src/draw_core/sampler.cpp
+  src/draw_core/png.cpp
+  src/draw_core/pipeline_flux3.cpp)
+target_link_libraries(draw_core PUBLIC draw_flux3 draw_models draw_ops draw_base ZLIB::ZLIB)
+# Include-surface audit: draw_core is the platform-agnostic API's only consumer face.
+# Whitelist: c10/util/Exception.h in pipeline_flux3.cpp is the allocator's OOM error
+# contract (the Auto decode leg's catch), not an execution backend - it dies with the
+# closing round's own OOM type.
+add_custom_target(gate_draw_core ALL
+  COMMAND ${CMAKE_SOURCE_DIR}/tools/check_draw_core_includes.sh ${CMAKE_SOURCE_DIR}
+  COMMENT "draw_core include-surface audit (no torch/ATen/CUDA/backend includes)")
+add_dependencies(draw_core gate_draw_core)
+# L4: the pipeline layer - the pipeline family implementations (pipeline.cpp holds the
+# shared skeleton: Pipeline class, generate dispatch, encode_png and the other
+# family-neutral helpers), the CLI grammar and the HTTP serve side.
 add_library(draw_pipe STATIC
-  src/sampler.cpp
   src/pipeline.cpp
   src/pipeline_qwen.cpp
   src/pipeline_flux3.cpp
@@ -418,7 +442,7 @@ add_library(draw_pipe STATIC
   src/cli.cpp
   src/serve.cpp)
 target_link_libraries(draw_pipe PUBLIC
-  draw_qwen draw_flux3 draw_o1 draw_models draw_ops draw_base ZLIB::ZLIB)
+  draw_core draw_qwen draw_flux3 draw_o1 draw_models draw_ops draw_base ZLIB::ZLIB)
 
 add_executable(draw src/main.cpp)
 target_link_libraries(draw PRIVATE draw_pipe)
@@ -442,7 +466,8 @@ file(GLOB DRAW_TEST_SRC CONFIGURE_DEPENDS ${CMAKE_SOURCE_DIR}/tests/test_*.cpp)
 set(TEST_LINKS_test_cli draw_pipe)
 set(TEST_LINKS_test_dit draw_qwen)
 set(TEST_LINKS_test_dit_mask draw_qwen)
-set(TEST_LINKS_test_env draw_base)
+set(TEST_LINKS_test_env draw_ops)
+set(TEST_LINKS_test_tensor draw_ops)
 set(TEST_LINKS_test_flux2_vae draw_flux3 draw_pipe)
 set(TEST_LINKS_test_flux3_dit draw_flux3 draw_pipe)
 set(TEST_LINKS_test_flux3_i2i draw_flux3 draw_pipe)
@@ -454,7 +479,7 @@ set(TEST_LINKS_test_ops draw_ops)
 set(TEST_LINKS_test_pipeline draw_qwen draw_pipe)
 set(TEST_LINKS_test_quant draw_ops)
 set(TEST_LINKS_test_ref_pipeline draw_qwen draw_pipe)
-set(TEST_LINKS_test_safetensors draw_base)
+set(TEST_LINKS_test_safetensors draw_ops)
 set(TEST_LINKS_test_sampler draw_qwen draw_pipe)
 set(TEST_LINKS_test_serve draw_pipe)
 set(TEST_LINKS_test_te draw_models)

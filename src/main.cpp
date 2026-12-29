@@ -21,6 +21,7 @@
 #include "cli.h"
 #include "image.h"
 #include "pipeline.h"
+#include "compat.h"
 #include "rng.h"
 #include "safetensors.h"
 #include "serve.h"
@@ -176,15 +177,16 @@ void cmd_dump_te(const GenArgs &a, const nlohmann::json &prompts, const std::str
   const std::string m = models_dir(a.models);
   draw::SafeFile wf(draw::weights_root(m) + "/text_encoders/qwen3vl_8b_int8_convrot.safetensors");
   draw::TEConfig cfg;
-  draw::Qwen3VL8B te(cfg, at::kCUDA, wf);
+  draw::Qwen3VL8B te(cfg, draw::compat::from_aten_device(at::kCUDA), wf);
   draw::Qwen2Tokenizer tok(tokenizer_dir(m));
   const auto pos_ids = draw::tokenize_prompt(tok, prompts["prompt"]);
   const auto neg_ids = draw::tokenize_prompt(tok, prompts["negative"]);
   auto [pos, neg] = te.encode_pair(pos_ids, neg_ids, {0, 18, 35}, {});
-  draw::save_safetensors(a.out_dir + "/te.safetensors",
-                         {{"context_pos", draw::te_slice_context(pos.hidden, pos_ids).cpu()},
-                          {"context_neg", draw::te_slice_context(neg.hidden, neg_ids).cpu()},
-                          {"prelayer_pos", pos.prelayers.cpu()}});
+  std::map<std::string, draw::Tensor> te_dump;
+  te_dump.emplace("context_pos", draw::te_slice_context(pos.hidden, pos_ids).cpu());
+  te_dump.emplace("context_neg", draw::te_slice_context(neg.hidden, neg_ids).cpu());
+  te_dump.emplace("prelayer_pos", pos.prelayers.cpu());
+  draw::save_safetensors(a.out_dir + "/te.safetensors", te_dump);
   std::printf("wrote %s/te.safetensors\n", a.out_dir.c_str());
 }
 
@@ -195,10 +197,12 @@ void cmd_dump_dit(const GenArgs &a, const nlohmann::json &prompts, const std::st
   draw::SafeFile tw(root + "/text_encoders/qwen3vl_8b_int8_convrot.safetensors");
   draw::SafeFile dw(root + "/diffusion_models/qwen_image_2.1_int8_convrot.safetensors");
   draw::TEConfig tcfg;
-  draw::Qwen3VL8B te(tcfg, at::kCUDA, tw);
+  draw::Qwen3VL8B te(tcfg, draw::compat::from_aten_device(at::kCUDA), tw);
   draw::Qwen2Tokenizer tok(tokenizer_dir(m));
   const auto pos_ids = draw::tokenize_prompt(tok, prompts["prompt"]);
-  at::Tensor context = draw::te_slice_context(te.encode(pos_ids).hidden, pos_ids).to(at::kBFloat16);
+  at::Tensor context = draw::compat::to_aten(draw::te_slice_context(te.encode(pos_ids).hidden,
+                                                                   pos_ids))
+                            .to(at::kBFloat16);
 
   const int64_t side = a.side;
   draw::DiTConfig cfg;
@@ -210,14 +214,15 @@ void cmd_dump_dit(const GenArgs &a, const nlohmann::json &prompts, const std::st
   at::Tensor t = draw::create_full({1}, 1.0, at::TensorOptions().dtype(at::kFloat).device(at::kCUDA));
   at::Tensor out = dit.forward(x, t, context);
   auto seq = dit.build_sequence(x, context, {}, {});
-  draw::save_safetensors(a.out_dir + "/dit_step.safetensors",
-                         {{"x", x.cpu()},
-                          {"timesteps", t.cpu().to(at::kBFloat16)},
-                          {"context", context.cpu()},
-                          {"out", out.cpu()},
-                          {"pe", seq.pe.cpu()},
-                          {"hidden", seq.hidden.cpu()},
-                          {"mask0", seq.segments[0].mask.to(at::kByte).cpu()}});
+  std::map<std::string, draw::Tensor> dit_dump;
+  dit_dump.emplace("x", draw::compat::from_aten(x.cpu()));
+  dit_dump.emplace("timesteps", draw::compat::from_aten(t.cpu().to(at::kBFloat16)));
+  dit_dump.emplace("context", draw::compat::from_aten(context.cpu()));
+  dit_dump.emplace("out", draw::compat::from_aten(out.cpu()));
+  dit_dump.emplace("pe", draw::compat::from_aten(seq.pe.cpu()));
+  dit_dump.emplace("hidden", draw::compat::from_aten(seq.hidden.cpu()));
+  dit_dump.emplace("mask0", draw::compat::from_aten(seq.segments[0].mask.to(at::kByte).cpu()));
+  draw::save_safetensors(a.out_dir + "/dit_step.safetensors", dit_dump);
   std::printf("wrote %s/dit_step.safetensors\n", a.out_dir.c_str());
 }
 
@@ -229,8 +234,10 @@ void cmd_dump_vae(const GenArgs &a, const std::string &models) {
   at::manual_seed(42);
   at::Tensor latent = draw::rng_randn_cpu({1, 64, a.side, a.side});
   at::Tensor image = vae.decode(latent).to(at::kFloat).cpu();
-  draw::save_safetensors(a.out_dir + "/vae.safetensors",
-                         {{"latent", latent}, {"image", image}});
+  std::map<std::string, draw::Tensor> vae_dump;
+  vae_dump.emplace("latent", draw::compat::from_aten(latent));
+  vae_dump.emplace("image", draw::compat::from_aten(image));
+  draw::save_safetensors(a.out_dir + "/vae.safetensors", vae_dump);
   std::printf("wrote %s/vae.safetensors\n", a.out_dir.c_str());
 }
 

@@ -1,4 +1,5 @@
 #include "pipeline.h"
+#include "compat.h"
 #include "create.h"
 #include "tensor.h"
 #include "upsample.h"
@@ -20,7 +21,6 @@
 #include <vector>
 
 #include <c10/cuda/CUDACachingAllocator.h>
-#include <zlib.h>
 
 #define STB_IMAGE_WRITE_IMPLEMENTATION
 #include <stb_image_write.h>
@@ -45,166 +45,11 @@ std::vector<uint8_t> encode_png(const at::Tensor &img01) {
 
 std::vector<uint8_t> encode_png(const at::Tensor &img01, int compress_level, bool truncate,
                                 const std::vector<std::pair<std::string, std::string>> &text) {
-  TORCH_CHECK(img01.is_cpu() && img01.scalar_type() == at::kFloat,
-              "encode_png reads host memory; move the image to CPU first");
-  const int64_t h = img01.size(2), w = img01.size(3), c = img01.size(1);
-  // numpy round is half-to-even and so is torch.round; astype(uint8) truncates but the
-  // values are integers already. The current SaveImage (nodes.py:1710-1712) skips the
-  // round entirely: 255*image, clip, astype - a floor for non-negative floats.
-  at::Tensor shaped = truncate ? img01.mul(255.0).clamp(0.0, 255.0).floor().to(at::kByte)
-                               : img01.mul(255.0).round().clamp(0.0, 255.0).to(at::kByte);
-  const at::Tensor hwc = shaped.squeeze(0).permute({1, 2, 0}).contiguous();
-  const uint8_t *pixels = hwc.const_data_ptr<uint8_t>();
-  const size_t row = static_cast<size_t>(w * c);
-  const int bpp = static_cast<int>(c);  // ZipEncode.c's (state->bits + 7) / 8
-
-  std::vector<uint8_t> raw;
-  raw.reserve((row + 1) * static_cast<size_t>(h));
-  std::vector<uint8_t> cur(row), prev(row, 0), up(row), sub(row), paeth(row);
-  const auto signed_sum = [](const std::vector<uint8_t> &v) {
-    int64_t s = 0;
-    for (uint8_t b : v) s += b < 128 ? b : 256 - b;
-    return s;
-  };
-  for (int64_t y = 0; y < h; y++) {
-    std::memcpy(cur.data(), pixels + static_cast<size_t>(y) * row, row);
-    // The filter order and strict < are ZipEncode.c's (96-12-30): None, Up, Sub, Paeth --
-    // Average only enters with optimize=True, which SaveImage never sets.
-    int64_t sum = signed_sum(cur);
-    const uint8_t *output = cur.data();
-    uint8_t type = 0;
-    if (sum > 0) {
-      for (size_t i = 0; i < row; i++) up[i] = static_cast<uint8_t>(cur[i] - prev[i]);
-      const int64_t s = signed_sum(up);
-      if (s < sum) { output = up.data(); sum = s; type = 2; }
-    }
-    if (sum > 0) {
-      for (int i = 0; i < bpp; i++) sub[i] = cur[i];
-      for (size_t i = static_cast<size_t>(bpp); i < row; i++)
-        sub[i] = static_cast<uint8_t>(cur[i] - cur[i - bpp]);
-      const int64_t s = signed_sum(sub);
-      if (s < sum) { output = sub.data(); sum = s; type = 1; }
-    }
-    if (sum > 0) {
-      for (int i = 0; i < bpp; i++) paeth[i] = static_cast<uint8_t>(cur[i] - prev[i]);
-      for (size_t i = static_cast<size_t>(bpp); i < row; i++) {
-        const int a = cur[i - bpp], b = prev[i], cc = prev[i - bpp];
-        const int pa = std::abs(b - cc), pb = std::abs(a - cc), pc = std::abs(a + b - 2 * cc);
-        const int pred = (pa <= pb && pa <= pc) ? a : (pb <= pc ? b : cc);
-        paeth[i] = static_cast<uint8_t>(cur[i] - pred);
-      }
-      const int64_t s = signed_sum(paeth);
-      if (s < sum) { output = paeth.data(); sum = s; type = 4; }
-    }
-    raw.push_back(type);
-    raw.insert(raw.end(), output, output + row);
-    std::swap(cur, prev);
-  }
-
-  // deflateInit2 exactly as ZipEncode.c (windowBits 15, memLevel 9, strategy Z_FILTERED
-  // for PNG); SaveImage passes compress_level=4, PIL's default is 6.
-  z_stream zs{};
-  if (deflateInit2(&zs, compress_level, Z_DEFLATED, 15, 9, Z_FILTERED) != Z_OK) {
-    throw std::runtime_error("deflateInit2 failed");
-  }
-  std::vector<uint8_t> idat;
-  idat.reserve(raw.size() / 4 + 64);
-  std::vector<uint8_t> out_buf(deflateBound(&zs, static_cast<uLong>(raw.size())));
-  size_t fed = 0;
-  // The codec feeds one scanline per deflate(Z_NO_FLUSH) call; zlib output is
-  // chunking-independent, but mirror it anyway.
-  while (fed < raw.size()) {
-    const size_t n = std::min<size_t>(row + 1, raw.size() - fed);
-    zs.next_in = raw.data() + fed;
-    zs.avail_in = static_cast<uInt>(n);
-    fed += n;
-    while (zs.avail_in > 0) {
-      zs.next_out = out_buf.data();
-      zs.avail_out = static_cast<uInt>(out_buf.size());
-      if (deflate(&zs, Z_NO_FLUSH) < 0) {
-        deflateEnd(&zs);
-        throw std::runtime_error("deflate failed");
-      }
-      idat.insert(idat.end(), out_buf.data(), out_buf.data() + out_buf.size() - zs.avail_out);
-    }
-  }
-  zs.next_in = nullptr;
-  zs.avail_in = 0;
-  int err = Z_OK;
-  do {
-    zs.next_out = out_buf.data();
-    zs.avail_out = static_cast<uInt>(out_buf.size());
-    err = deflate(&zs, Z_FINISH);
-    idat.insert(idat.end(), out_buf.data(), out_buf.data() + out_buf.size() - zs.avail_out);
-  } while (err != Z_STREAM_END);
-  deflateEnd(&zs);
-
-  const auto append_chunk = [](std::vector<uint8_t> &dst, const char *type,
-                               const uint8_t *body, size_t len) {
-    const auto be32 = [](uint32_t v) {
-      return std::vector<uint8_t>{static_cast<uint8_t>(v >> 24), static_cast<uint8_t>(v >> 16),
-                                  static_cast<uint8_t>(v >> 8), static_cast<uint8_t>(v)};
-    };
-    const auto type32 = static_cast<uint32_t>(
-        static_cast<uint8_t>(type[0]) | (static_cast<uint8_t>(type[1]) << 8) |
-        (static_cast<uint8_t>(type[2]) << 16) | (static_cast<uint8_t>(type[3]) << 24));
-    const auto len_b = be32(static_cast<uint32_t>(len));
-    dst.insert(dst.end(), len_b.begin(), len_b.end());
-    const uint8_t *t = reinterpret_cast<const uint8_t *>(&type32);
-    dst.insert(dst.end(), t, t + 4);
-    dst.insert(dst.end(), body, body + len);
-    // crc32 with a NULL buf restarts the checksum instead of continuing it, so empty
-    // bodies (IEND) must skip the second call.
-    uint32_t crc = crc32(0, t, 4);
-    if (len > 0) crc = crc32(crc, body, static_cast<uInt>(len));
-    const auto crc_b = be32(crc);
-    dst.insert(dst.end(), crc_b.begin(), crc_b.end());
-  };
-
-  std::vector<uint8_t> png;
-  const uint8_t magic[] = {0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'};
-  png.insert(png.end(), magic, magic + 8);
-  uint8_t ihdr[13];
-  const auto be32_bytes = [](uint32_t v, uint8_t *out) {
-    out[0] = static_cast<uint8_t>(v >> 24);
-    out[1] = static_cast<uint8_t>(v >> 16);
-    out[2] = static_cast<uint8_t>(v >> 8);
-    out[3] = static_cast<uint8_t>(v);
-  };
-  be32_bytes(static_cast<uint32_t>(w), ihdr);
-  be32_bytes(static_cast<uint32_t>(h), ihdr + 4);
-  ihdr[8] = 8;                   // bit depth
-  ihdr[9] = c == 4 ? 6 : 2;      // color type: RGBA, RGB
-  ihdr[10] = 0;                  // deflate
-  ihdr[11] = 0;                  // adaptive filtering per row
-  ihdr[12] = 0;                  // no interlace
-  append_chunk(png, "IHDR", ihdr, 13);
-  // PngInfo text chunks sit between IHDR and IDAT (PngImagePlugin._save).
-  for (const auto &[key, value] : text) {
-    std::vector<uint8_t> body(key.begin(), key.end());
-    body.push_back(0);
-    body.insert(body.end(), value.begin(), value.end());
-    append_chunk(png, "tEXt", body.data(), body.size());
-  }
-  for (size_t i = 0; i < idat.size(); i += 65536) {
-    append_chunk(png, "IDAT", idat.data() + i, std::min<size_t>(65536, idat.size() - i));
-  }
-  append_chunk(png, "IEND", nullptr, 0);
-  return png;
+  return core::encode_png(compat::from_aten(img01), compress_level, truncate, text);
 }
 
 at::Tensor flux3_lanczos(const at::Tensor &samples, int64_t width, int64_t height) {
-  at::Tensor images = samples.dim() == 3 ? samples.unsqueeze(1) : samples;
-  images = images.to(at::kCPU).to(at::kFloat);
-  at::Tensor result = draw::up_lanczos2d_aa(images, at::IntArrayRef{height, width});
-  return result.clamp(0.0, 1.0).to(samples.device()).to(samples.scalar_type());
-}
-
-VaeDecodeMode parse_vae_decode(const std::string &mode) {
-  if (mode == "untiled") return VaeDecodeMode::Untiled;
-  if (mode == "tiled") return VaeDecodeMode::Tiled;
-  if (mode == "auto") return VaeDecodeMode::Auto;
-  throw std::runtime_error("unknown --vae-decode mode " + mode + " (untiled|tiled|auto)");
+  return compat::to_aten(core::flux3_lanczos(compat::from_aten(samples), width, height));
 }
 
 std::string weights_root(const std::string &models_dir) {
@@ -216,8 +61,8 @@ std::string weights_root(const std::string &models_dir) {
 
 Pipeline::Pipeline(std::string models_dir, const std::string &tokenizer_dir, at::Device device,
                    std::string model)
-    : models_dir_(std::move(models_dir)), model_(std::move(model)), device_(device),
-      tok_(tokenizer_dir) {
+    : models_dir_(std::move(models_dir)), tokenizer_dir_(tokenizer_dir),
+      model_(std::move(model)), device_(device), tok_(tokenizer_dir) {
   const std::string root = weights_root(models_dir_);
   if (model_ == "qwen21") {
     te_file_ = std::make_unique<SafeFile>(root + "/text_encoders/qwen3vl_8b_int8_convrot.safetensors");
@@ -267,14 +112,14 @@ void Pipeline::enter(Stage stage) {
         cfg.hidden = 2560;
         cfg.intermediate = 9728;
         cfg.key_prefix = "model.language_model.";
-        te_ = std::make_unique<Qwen3VL8B>(cfg, device_, *te_file_);
+        te_ = std::make_unique<Qwen3VL8B>(cfg, compat::from_aten_device(device_), *te_file_);
       } else {
-        te_ = std::make_unique<Qwen3VL8B>(TEConfig{}, device_, *te_file_);
+        te_ = std::make_unique<Qwen3VL8B>(TEConfig{}, compat::from_aten_device(device_), *te_file_);
       }
       break;
     case Stage::DIT:
       if (flux3) {
-        flux3_dit_ = std::make_unique<Flux3DiT>(Flux3Config{}, device_, *dit_file_);
+        flux3_dit_ = std::make_unique<Flux3DiT>(Flux3Config{}, compat::from_aten_device(device_), *dit_file_);
       } else if (model_ == "hidream-o1") {
         o1_dit_ = std::make_unique<HiDreamO1DiT>(O1Config{}, device_, *dit_file_);
       } else {
@@ -283,7 +128,7 @@ void Pipeline::enter(Stage stage) {
       break;
     case Stage::VAE:
       if (flux3) {
-        flux2_vae_ = std::make_unique<Flux2VAE>(device_, *vae_file_);
+        flux2_vae_ = std::make_unique<Flux2VAE>(compat::from_aten_device(device_), *vae_file_);
       } else {
         vae_ = std::make_unique<VAE>(VAEConfig{}, device_, *vae_file_);
       }
@@ -336,7 +181,7 @@ GenResult Pipeline::generate(const SampleParams &params) {
   const char *dump_steps = std::getenv("DRAW_DUMP_STEPS");
   int forward_index = 0;
   if (has_ref) {
-    at::Tensor ref_rgb = params.ref_image;
+    at::Tensor ref_rgb = compat::to_aten(params.ref_image);
     const int64_t h = ref_rgb.size(1), w = ref_rgb.size(2);
     const auto [rw, rh] = ref_target_size(w, h);
     if (rw != w || rh != h) {
@@ -360,17 +205,17 @@ GenResult Pipeline::generate(const SampleParams &params) {
       };
       TEImageInput in;
       in.start = span(pos_ids);
-      in.grid = std::move(grid);
-      in.merged = vout.merged;
-      in.deepstack = vout.deepstack;
+      in.grid = compat::from_aten(grid);
+      in.merged = compat::from_aten(vout.merged);
+      for (auto &d : vout.deepstack) in.deepstack.push_back(compat::from_aten(d));
       const int64_t merged = vout.merged.size(0);
       auto [pos_out, neg_out] = te_->encode_pair(pos_ids, neg_ids, {}, {}, &in, &in);
       TEContext p = te_slice_context_with_images(pos_out.hidden, pos_ids, {{in.start, merged}});
       TEContext n = te_slice_context_with_images(neg_out.hidden, neg_ids, {{span(neg_ids), merged}});
       if (p.slots != n.slots) throw std::runtime_error("pos/neg image slots diverged");
       slots = p.slots;
-      ctx_pos = p.context;
-      ctx_neg = n.context;
+      ctx_pos = compat::to_aten(p.context);
+      ctx_neg = compat::to_aten(n.context);
     }
     // vae.encode(s) on the same resized pixels (nodes_qwen.py:173): RGB grows an opaque
     // alpha channel inside encode; process_latent_in lands right before the DiT sees it.
@@ -383,16 +228,19 @@ GenResult Pipeline::generate(const SampleParams &params) {
     // every intermediate through bf16 rounding and move each processed element by an ulp.
     ref_latent_raw = enc_vae.encode(pixels).to(at::kFloat);
     if (dump_steps != nullptr) {
-      save_safetensors(std::string(dump_steps) + "/ref_stage.safetensors",
-                       {{"pixels", pixels.cpu()}, {"mu", ref_latent_raw.cpu()},
-                        {"ctx_pos", ctx_pos.cpu()}, {"ctx_neg", ctx_neg.cpu()}});
+      std::map<std::string, Tensor> ref_dump;
+      ref_dump.emplace("pixels", compat::from_aten(pixels.cpu()));
+      ref_dump.emplace("mu", compat::from_aten(ref_latent_raw.cpu()));
+      ref_dump.emplace("ctx_pos", compat::from_aten(ctx_pos.cpu()));
+      ref_dump.emplace("ctx_neg", compat::from_aten(ctx_neg.cpu()));
+      save_safetensors(std::string(dump_steps) + "/ref_stage.safetensors", ref_dump);
     }
   } else {
     pos_ids = tokenize_prompt(tok_, params.prompt);
     neg_ids = tokenize_prompt(tok_, params.negative);
     auto [pos_out, neg_out] = te_->encode_pair(pos_ids, neg_ids);
-    ctx_pos = te_slice_context(pos_out.hidden, pos_ids);
-    ctx_neg = te_slice_context(neg_out.hidden, neg_ids);
+    ctx_pos = compat::to_aten(te_slice_context(pos_out.hidden, pos_ids));
+    ctx_neg = compat::to_aten(te_slice_context(neg_out.hidden, neg_ids));
   }
   res.te_ms = ms_since(t0);
   // DiT + sampling phase. The DiT build (6.9 GB copy + WT transpose) is part of this
@@ -401,7 +249,9 @@ GenResult Pipeline::generate(const SampleParams &params) {
   enter(Stage::DIT);  // builds the DiT: the 6.9 GB copy + WT transpose happen here
   // denoise=1 starts at sigma_max=1.0 with the raw noise (samplers.py:1223 skips the
   // empty-latent shift), so sampling runs in the VAE's own latent space (D1).
-  at::Tensor noise = make_noise(params.seed, {1, 64, lh, lw}).to(device_);
+  at::Tensor noise =
+      compat::to_aten(make_noise(params.seed, IntArrayRef(std::vector<int64_t>{1, 64, lh, lw})))
+          .to(device_);
   const std::vector<double> sigmas = simple_sigmas(0.69, params.steps);
   // model_base.py:2633-2637: extra_conds runs process_latent_in on each reference; the
   // diffusion model consumes it cast like everything else.
@@ -412,36 +262,53 @@ GenResult Pipeline::generate(const SampleParams &params) {
   // allocations that live through generate(), so the data pointer tells the branches
   // apart inside the sampler's uniform denoise callback.
   PrefixKV pos_cache, neg_cache;
-  auto denoise = [&](const at::Tensor &x, double sigma, const at::Tensor &ctx) {
-    at::Tensor t = draw::create_tensor({sigma}, x.options());
-    PrefixKV &cache = ctx.const_data_ptr() == ctx_pos.const_data_ptr() ? pos_cache : neg_cache;
-    at::Tensor out = dit_->forward(x.to(at::kBFloat16), t, ctx.to(at::kBFloat16), ref_latents,
+  // The sampler's denoise closure is draw::-typed; the qwen DiT stays on the ATen
+  // types until the family moves, so the boundary borrows zero-copy both ways.
+  auto denoise = [&](const Tensor &x, double sigma, const Tensor &ctx) {
+    at::Tensor t = draw::create_tensor(
+        {sigma}, at::TensorOptions().dtype(compat::to_aten_dtype(x.scalar_type()))
+                     .device(compat::to_aten_device(x.device())));
+    at::Tensor xa = compat::to_aten(x);
+    at::Tensor ca = compat::to_aten(ctx);
+    PrefixKV &cache =
+        ca.const_data_ptr() == ctx_pos.const_data_ptr() ? pos_cache : neg_cache;
+    at::Tensor out = dit_->forward(xa.to(at::kBFloat16), t,
+                                   ca.to(at::kBFloat16), ref_latents,
                                    slots, &cache);
     if (dump_steps != nullptr) {
       const std::string tag = std::to_string(forward_index);
-      std::map<std::string, at::Tensor> tensors{{"x", x.cpu()}, {"t", t.cpu()},
-                                                {"ctx", ctx.cpu()}, {"out", out.cpu()}};
-      if (!ref_latents.empty()) tensors["ref"] = ref_latents[0].cpu();
-      tensors["slots"] = draw::create_tensor(slots, at::TensorOptions().dtype(at::kInt));
+      std::map<std::string, Tensor> tensors;
+      tensors.emplace("x", compat::from_aten(xa.cpu()));
+      tensors.emplace("t", compat::from_aten(t.cpu()));
+      tensors.emplace("ctx", compat::from_aten(compat::to_aten(ctx).cpu()));
+      tensors.emplace("out", compat::from_aten(out.cpu()));
+      if (!ref_latents.empty()) tensors.emplace("ref", compat::from_aten(ref_latents[0].cpu()));
+      tensors.emplace("slots",
+                      tensor(slots, TensorOptions().dtype_(DType::Int)));
       save_safetensors(std::string(dump_steps) + "/fwd_" + tag + ".safetensors", tensors);
     }
     forward_index++;
-    return x - out.to(at::kFloat) * sigma;  // CONST.calculate_denoised
+    return compat::from_aten(xa - out.to(at::kFloat) * sigma);  // CONST.calculate_denoised
   };
-  res.latent_raw = sample(denoise, ctx_pos, ctx_neg, noise, sigmas, params.cfg);
+  res.latent_raw = sample(denoise,
+                          compat::from_aten(ctx_pos), compat::from_aten(ctx_neg),
+                          compat::from_aten(noise), sigmas, params.cfg);
   // The creation-family profile must print while the CUDA context is alive; the
   // process-exit destructor runs after ATen teardown and loses the event times.
   if (std::getenv("DRAW_PROFILE") != nullptr) draw::create_profile_dump();
   if (dump_steps != nullptr) {
-    save_safetensors(std::string(dump_steps) + "/latent_raw.safetensors",
-                     {{"latent_raw", res.latent_raw.cpu()}});
+    std::map<std::string, Tensor> latent_dump;
+    latent_dump.emplace("latent_raw", compat::from_aten(compat::to_aten(res.latent_raw).cpu()));
+    save_safetensors(std::string(dump_steps) + "/latent_raw.safetensors", latent_dump);
   }
-  res.latent = QwenImage21Latent::process_out(res.latent_raw);
+  res.latent =
+      compat::from_aten(QwenImage21Latent::process_out(compat::to_aten(res.latent_raw)));
   res.sample_ms = ms_since(t0);
   // VAE phase.
   t0 = std::chrono::steady_clock::now();
   enter(Stage::VAE);
-  at::Tensor img = vae_->decode(res.latent).to(at::kFloat).cpu();
+  at::Tensor img =
+      vae_->decode(compat::to_aten(res.latent)).to(at::kFloat).cpu();
   res.vae_ms = ms_since(t0);
   release_all();
   img = img.add_(1.0).div_(2.0).clamp_(0.0, 1.0);  // sd.py:513 process_output, in place

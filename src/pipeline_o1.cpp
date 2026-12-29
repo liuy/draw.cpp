@@ -2,6 +2,7 @@
 // changes): o1_pixels/o1_prepare_ref/generate_o1 carry the pixel-space conditioning
 // chain, the LCM sampling loop and the identity decode.
 #include "pipeline.h"
+#include "compat.h"
 
 #include "text_encode.h"
 
@@ -181,7 +182,7 @@ GenResult Pipeline::generate_o1(const SampleParams &params) {
   // tower forward once the DiT stage is loaded (its output is constant across steps).
   auto t0 = std::chrono::steady_clock::now();
   O1Ref ref;
-  if (has_ref) ref = o1_prepare_ref(params.ref_image, device_);
+  if (has_ref) ref = o1_prepare_ref(compat::to_aten(params.ref_image), device_);
   std::vector<int32_t> tokens = has_ref ? o1_tokenize_ref(tok_, params.prompt, ref.vit_tokens)
                                         : o1_tokenize(tok_, params.prompt);
   const int64_t txt_len = static_cast<int64_t>(tokens.size());
@@ -191,30 +192,36 @@ GenResult Pipeline::generate_o1(const SampleParams &params) {
   // (ModelSamplingDiscreteFlow shift 3.0 / ModelNoiseScale 7.6 / SamplerLCM clip 2.5),
   // the prefix-KV cache riding one cold + 27 hot forwards.
   enter(Stage::DIT);
-  at::Tensor position_ids =
+  at::Tensor position_ids = compat::to_aten(
       has_ref ? o1_position_ids_ref(txt_len, ref.vit_gh, ref.vit_gw, H / 32, W / 32,
-                                    ref.ref_hp, ref.ref_wp, device_)
-              : o1_position_ids(txt_len, H / 32, W / 32, device_);
+                                    ref.ref_hp, ref.ref_wp, compat::from_aten_device(device_))
+              : o1_position_ids(txt_len, H / 32, W / 32, compat::from_aten_device(device_)));
   at::Tensor image_embeds;
   if (has_ref) image_embeds = o1_dit_->vision_embeds(ref.pixel_values, ref.grid);
   // t2i's conditioning is a tokenizer-only stub (no phase to time); i2i's carries the
   // ref chain plus the ViT tower, worth a line of its own.
   if (has_ref) res.te_ms = ms_since(t0);
   t0 = std::chrono::steady_clock::now();
-  at::Tensor noise = make_noise(params.seed, {1, 3, H, W}).to(device_);
+  at::Tensor noise =
+      compat::to_aten(make_noise(params.seed, IntArrayRef(std::vector<int64_t>{1, 3, H, W})))
+          .to(device_);
   const std::vector<double> sigmas = normal_sigmas(3.0, params.steps);
   O1Cache cache;
-  const auto denoise = [&](const at::Tensor &x, double sigma) {
+  const auto denoise = [&](const Tensor &x, double sigma) {
     // _apply_model feeds the timestep sigma*1000 (a CUDA mul.Scalar) while
     // calculate_denoised rescales by sigma itself; the two conversions stay separate -
     // tensor({sigma*1000}) would round differently.
-    at::Tensor ts = draw::create_tensor({sigma}, x.options());
+    at::Tensor ts = draw::create_tensor(
+        {sigma}, at::TensorOptions().dtype(compat::to_aten_dtype(x.scalar_type()))
+                     .device(compat::to_aten_device(x.device())));
     at::Tensor t = ts.mul(1000.0);
-    at::Tensor out = o1_dit_->forward(x.to(at::kBFloat16), t, tokens, position_ids,
-                                      txt_len - 1, &cache, ref.patches, image_embeds);
-    return x - out.to(at::kFloat) * ts.view({1, 1, 1, 1});
+    at::Tensor out = o1_dit_->forward(compat::to_aten(x).to(at::kBFloat16), t, tokens,
+                                      position_ids, txt_len - 1, &cache, ref.patches,
+                                      image_embeds);
+    return compat::from_aten(compat::to_aten(x) - out.to(at::kFloat) * ts.view({1, 1, 1, 1}));
   };
-  res.latent_raw = sample_lcm(denoise, noise, sigmas, params.seed, 7.6, 2.5, device_);
+  res.latent_raw = sample_lcm(denoise, compat::from_aten(noise), sigmas, params.seed, 7.6, 2.5,
+                              compat::from_aten_device(device_));
   // HiDreamO1Pixel.process_out is identity: the sampler state IS the [-1,1] pixel latent.
   res.latent = res.latent_raw;
   res.sample_ms = ms_since(t0);
@@ -222,7 +229,7 @@ GenResult Pipeline::generate_o1(const SampleParams &params) {
   // The decode phase is the CPU-only bf16->fp32 detour plus [0,1] mapping; PNG encode
   // happens after it, outside the timing, like every family.
   auto t1 = std::chrono::steady_clock::now();
-  at::Tensor img = o1_pixels(res.latent_raw);
+  at::Tensor img = o1_pixels(compat::to_aten(res.latent_raw));
   res.vae_ms = ms_since(t1);
   res.png = encode_png(img, 4, /*truncate=*/true, params.png_text);
   return res;

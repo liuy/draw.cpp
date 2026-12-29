@@ -9,11 +9,13 @@
 
 #include <torch/torch.h>
 
+#include "draw_core/pipeline_flux3.h"
+#include "draw_core/sampler.h"
+
 #include "qwen_dit.h"
 #include "flux2_vae.h"
 #include "flux3_dit.h"
 #include "o1_dit.h"
-#include "sampler.h"
 #include "safetensors.h"
 #include "te.h"
 #include "tokenizer.h"
@@ -79,16 +81,9 @@ struct O1Ref {
 };
 O1Ref o1_prepare_ref(const at::Tensor &ref_image, at::Device device);
 
-struct GenResult {
-  std::vector<uint8_t> png;  // RGBA 8-bit PNG, the SaveImage encoding
-  int64_t seed = 0;
-  double te_ms = 0;       // both prompt encodings (0 for hidream-o1: tokenizer-only)
-  double sample_ms = 0;   // the DiT build (weight copy + WT transpose) plus the euler loop
-  double vae_ms = 0;
-  at::Tensor latent_raw;  // fp32 sampler state: (1, 64, H/16, W/16), or (1, 3, H, W)
-                          // pixel-space [-1,1] for hidream-o1
-  at::Tensor latent;      // the same latent after process_out, the VAE's input
-};
+// draw_core's sampler.h carries SampleParams and GenResult on the fat Tensor (same
+// namespace); the legacy pipelines consume them directly until the qwen/o1 families
+// move.
 
 /**
  * Entering a stage drops every other component's GPU tensors and empty_cache()s first,
@@ -116,6 +111,7 @@ class Pipeline {
   GenResult generate_o1(const SampleParams &params);
 
   std::string models_dir_;
+  std::string tokenizer_dir_;
   std::string model_;
   at::Device device_;
   Qwen2Tokenizer tok_;
@@ -127,6 +123,9 @@ class Pipeline {
   std::unique_ptr<Flux3DiT> flux3_dit_;
   std::unique_ptr<Flux2VAE> flux2_vae_;
   std::unique_ptr<HiDreamO1DiT> o1_dit_;
+  // The flux3 family runs on the draw_core vertical-slice pipeline; the shell holds one
+  // per Pipeline so the weight mmaps stay warm across generations.
+  std::unique_ptr<core::Flux3Pipeline> flux3_core_;
 };
 
 }  // namespace draw
