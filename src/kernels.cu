@@ -1288,3 +1288,379 @@ extern "C" void draw_elt_clamp_f32(const void *x_f32, const void *lo_f32, const 
       static_cast<const float *>(hi_f32), static_cast<float *>(out_f32), total);
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
+
+// ---------------------------------------------------------------------------
+// Norm C family (de-libtorch round 7). Every kernel below is a line-by-line
+// replica of the ATen v2.14.0 CUDA norm kernel it replaces; the receipts and
+// the dispatch archaeology live in norm.cpp / docs/de-libtorch.md.
+
+namespace {
+
+constexpr int kNormThreadsX = 32;  // num_threads() = C10_WARP_SIZE * 4, launched as
+constexpr int kNormThreadsY = 4;   // dim3(warp, 4): one (32,4) block per row.
+
+// WelfordDataLN (layer_norm_kernel.cu): fp32 mean/sigma2/count.
+struct NormWelford {
+  float mean, sigma2, count;
+};
+
+// cuWelfordOnlineSum, LN branch, written as ATen's source text (layer_norm_
+// kernel.cu): the plain `1.0f / count` and the mul+add pairs are contracted
+// by nvcc exactly as torch_cuda's build does - the explicit-intrinsic forms
+// pick different reciprocals/FMA pairings on uneven-count combines and were
+// 1 ulp off vs libtorch (red-lighted at N=1152, green at power-of-two counts,
+// where every coef is exact and the pairing degenerates).
+__device__ __forceinline__ NormWelford norm_online_ln(NormWelford w, float val) {
+  const float delta = val - w.mean;
+  const float count = w.count + 1.0f;
+  const float new_mean = w.mean + delta * (1.0f / count);
+  w.sigma2 = w.sigma2 + delta * (val - new_mean);
+  w.count = count;
+  w.mean = new_mean;
+  return w;
+}
+
+// cuWelfordCombine, LN branch: the count>0 guard selects the live side (the
+// upper warps / lanes with no elements carry exact zeros into the tree). The
+// mean FMA contracts the LEFT mul (fma(nA, meanA, RN(nB*meanB)), per the
+// libtorch SASS), so the source text is mirrored verbatim.
+__device__ __forceinline__ NormWelford norm_combine_ln(NormWelford b, NormWelford a) {
+  const float count = a.count + b.count;
+  NormWelford out{0.0f, 0.0f, count};
+  if (count > 0.0f) {
+    const float delta = b.mean - a.mean;
+    const float coef = 1.0f / count;
+    const float n_a = a.count * coef;
+    const float n_b = b.count * coef;
+    out.mean = n_a * a.mean + n_b * b.mean;
+    out.sigma2 = a.sigma2 + b.sigma2 + delta * delta * a.count * n_b;
+  }
+  return out;
+}
+
+// cuWelfordCombine, rms_norm branch: mean/count stay zero, sigma2 adds.
+__device__ __forceinline__ NormWelford norm_combine_rms(NormWelford b, NormWelford a) {
+  return NormWelford{0.0f, __fadd_rn(a.sigma2, b.sigma2), 0.0f};
+}
+
+template <typename T>
+__device__ __forceinline__ float norm_to_float(T v);
+template <>
+__device__ __forceinline__ float norm_to_float<float>(float v) {
+  return v;
+}
+template <>
+__device__ __forceinline__ float norm_to_float<__nv_bfloat16>(__nv_bfloat16 v) {
+  return __bfloat162float(v);
+}
+template <typename T>
+__device__ __forceinline__ float norm_from_float(float v);
+template <>
+__device__ __forceinline__ float norm_from_float<float>(float v) {
+  return v;
+}
+template <>
+__device__ __forceinline__ float norm_from_float<__nv_bfloat16>(float v) {
+  return __float2bfloat16(v);
+}
+
+// vectorized_layer_norm_kernel_impl: the stats half (vec4 steps, warp
+// shuffle-down tree, the 4-warp shared combine at offsets 2,1, sigma2/N) and
+// the apply half in the same thrx-strided order. The apply rounding depends on
+// the affine combination: LN gamma*inner+beta is one FMA (ATen's -fmad
+// contraction of the written mul+add); every other mode has no mul+add pair
+// to contract. rms keeps its sum-of-squares FMA online chain instead.
+template <typename T, bool rms, bool has_gamma, bool has_beta>
+__global__ void norm_row_kernel(const T *__restrict__ x, const T *__restrict__ gamma,
+                                const T *__restrict__ beta, T *__restrict__ y, int n, float eps) {
+  __shared__ float buf[8];  // meansigmabuf[0..3] + countbuf[0..3], the ATen layout
+  const int thrx = threadIdx.x + threadIdx.y * blockDim.x;
+  const int numx = blockDim.x * blockDim.y;
+  const int64_t off = static_cast<int64_t>(blockIdx.x) * n;
+  const T *row = x + off;
+  const int n_vec = n / 4;
+  NormWelford wd{0.0f, 0.0f, 0.0f};
+  for (int i = thrx; i < n_vec; i += numx) {
+#pragma unroll
+    for (int k = 0; k < 4; k++) {
+      const float v = norm_to_float(row[4 * i + k]);
+      if constexpr (rms) {
+        wd.sigma2 = __fmaf_rn(v, v, wd.sigma2);
+      } else {
+        wd = norm_online_ln(wd, v);
+      }
+    }
+  }
+  for (int off = 16; off > 0; off >>= 1) {
+    const NormWelford other{__shfl_down_sync(0xffffffffu, wd.mean, off),
+                            __shfl_down_sync(0xffffffffu, wd.sigma2, off),
+                            __shfl_down_sync(0xffffffffu, wd.count, off)};
+    if constexpr (rms) {
+      wd = norm_combine_rms(wd, other);
+    } else {
+      wd = norm_combine_ln(wd, other);
+    }
+  }
+  for (int off = 2; off > 0; off >>= 1) {
+    if (threadIdx.x == 0 && threadIdx.y >= off && threadIdx.y < 2 * off) {
+      buf[2 * (threadIdx.y - off)] = wd.mean;
+      buf[2 * (threadIdx.y - off) + 1] = wd.sigma2;
+      buf[4 + (threadIdx.y - off)] = wd.count;
+    }
+    __syncthreads();
+    if (threadIdx.x == 0 && threadIdx.y < off) {
+      const NormWelford other{buf[2 * threadIdx.y], buf[2 * threadIdx.y + 1],
+                              buf[4 + threadIdx.y]};
+      if constexpr (rms) {
+        wd = norm_combine_rms(wd, other);
+      } else {
+        wd = norm_combine_ln(wd, other);
+      }
+    }
+    __syncthreads();
+  }
+  if (threadIdx.x == 0 && threadIdx.y == 0) {
+    buf[0] = wd.mean;
+    buf[1] = __fdiv_rn(wd.sigma2, static_cast<float>(n));
+  }
+  __syncthreads();
+  const float mean = buf[0];
+  const float rstd = rsqrtf(__fadd_rn(buf[1], eps));
+  T *yrow = y + off;
+  for (int i = thrx; i < n_vec; i += numx) {
+#pragma unroll
+    for (int k = 0; k < 4; k++) {
+      const int j = 4 * i + k;
+      const float v = norm_to_float(row[j]);
+      float o;
+      if constexpr (rms) {
+        o = __fmul_rn(rstd, v);
+        if constexpr (has_gamma) o = __fmul_rn(norm_to_float(gamma[j]), o);
+      } else {
+        const float inner = __fmul_rn(rstd, __fsub_rn(v, mean));
+        if constexpr (has_gamma && has_beta) {
+          o = __fmaf_rn(norm_to_float(gamma[j]), inner, norm_to_float(beta[j]));
+        } else if constexpr (has_gamma) {
+          o = __fmul_rn(norm_to_float(gamma[j]), inner);
+        } else if constexpr (has_beta) {
+          o = __fadd_rn(inner, norm_to_float(beta[j]));
+        } else {
+          o = inner;
+        }
+      }
+      yrow[j] = norm_from_float<T>(o);
+    }
+  }
+}
+
+template <typename T, bool rms>
+void launch_norm_rms(const void *x, const void *gamma, void *out, int64_t rows, int n, float eps,
+                     cudaStream_t stream) {
+  const dim3 threads(kNormThreadsX, kNormThreadsY);
+  norm_row_kernel<T, rms, true, false><<<static_cast<unsigned int>(rows), threads, 0, stream>>>(
+      static_cast<const T *>(x), static_cast<const T *>(gamma), static_cast<const T *>(nullptr),
+      static_cast<T *>(out), n, eps);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+template <typename T>
+void launch_norm_ln(const void *x, const void *gamma, const void *beta, void *out, int64_t rows,
+                    int n, float eps, cudaStream_t stream) {
+  const dim3 threads(kNormThreadsX, kNormThreadsY);
+  if (gamma != nullptr && beta != nullptr) {
+    norm_row_kernel<T, false, true, true>
+        <<<static_cast<unsigned int>(rows), threads, 0, stream>>>(
+            static_cast<const T *>(x), static_cast<const T *>(gamma), static_cast<const T *>(beta),
+            static_cast<T *>(out), n, eps);
+  } else if (gamma != nullptr) {
+    norm_row_kernel<T, false, true, false>
+        <<<static_cast<unsigned int>(rows), threads, 0, stream>>>(
+            static_cast<const T *>(x), static_cast<const T *>(gamma), static_cast<const T *>(beta),
+            static_cast<T *>(out), n, eps);
+  } else if (beta != nullptr) {
+    norm_row_kernel<T, false, false, true>
+        <<<static_cast<unsigned int>(rows), threads, 0, stream>>>(
+            static_cast<const T *>(x), static_cast<const T *>(gamma), static_cast<const T *>(beta),
+            static_cast<T *>(out), n, eps);
+  } else {
+    norm_row_kernel<T, false, false, false>
+        <<<static_cast<unsigned int>(rows), threads, 0, stream>>>(
+            static_cast<const T *>(x), static_cast<const T *>(gamma), static_cast<const T *>(beta),
+            static_cast<T *>(out), n, eps);
+  }
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+// WelfordData/WelfordOps (SharedReduceOps.h) for the group norm moments: m2
+// accumulates via delta*new_delta (one FMA), the mean step keeps ATen's true
+// division (div+add cannot contract), and combine's mean step is the
+// delta*(b.nf/count) FMA. nf is the float count the arithmetic uses.
+struct GnWelford {
+  float mean, m2, nf;
+};
+
+__device__ __forceinline__ GnWelford gn_shuffle_down(GnWelford v, int off) {
+  return GnWelford{__shfl_down_sync(0xffffffffu, v.mean, off),
+                   __shfl_down_sync(0xffffffffu, v.m2, off),
+                   __shfl_down_sync(0xffffffffu, v.nf, off)};
+}
+
+__device__ __forceinline__ GnWelford gn_reduce(GnWelford acc, float data) {
+  // WelfordOps::reduce as written: the mean step keeps the true division
+  // (div+add cannot contract), the m2 step is one -fmad FMA.
+  const float delta = data - acc.mean;
+  acc.nf = acc.nf + 1.0f;
+  const float new_mean = acc.mean + delta / acc.nf;
+  const float new_delta = data - new_mean;
+  acc.m2 = acc.m2 + delta * new_delta;
+  acc.mean = new_mean;
+  return acc;
+}
+
+__device__ __forceinline__ GnWelford gn_combine(GnWelford a, GnWelford b) {
+  if (a.nf == 0.0f) return b;
+  if (b.nf == 0.0f) return a;
+  // WelfordOps::combine as written; nvcc contracts the mean step's mul+add
+  // and the m2 chain's last mul, the same pairings the LN combine SASS shows.
+  const float delta = b.mean - a.mean;
+  const float count = a.nf + b.nf;
+  const float nb_over_n = b.nf / count;
+  GnWelford out;
+  out.mean = a.mean + delta * nb_over_n;
+  out.m2 = a.m2 + b.m2 + delta * delta * a.nf * nb_over_n;
+  out.nf = count;
+  return out;
+}
+
+// RowwiseMomentsCUDAKernel: one block per (image, group) over the D*HxW strip
+// of a contiguous NCHW tensor; cuda_utils::BlockReduce's two-stage warp tree
+// (per-warp totals through shared, then one warp over the 16 totals, identity
+// rows guarded by the nf==0 branches). eps arrives fp16-rounded, as ATen
+// launches with static_cast<scalar_t>(eps) for the fp16 dispatch.
+__global__ void gn_moments_kernel(const __half *__restrict__ x, float *__restrict__ mean_acc,
+                                  float *__restrict__ rstd_acc, int len, float eps) {
+  __shared__ GnWelford shared[32];
+  const int64_t base = static_cast<int64_t>(blockIdx.x) * len;
+  GnWelford val{0.0f, 0.0f, 0.0f};
+  for (int j = threadIdx.x; j < len; j += blockDim.x) {
+    val = gn_reduce(val, __half2float(x[base + j]));
+  }
+  const int lid = threadIdx.x & 31;
+  const int wid = threadIdx.x >> 5;
+  for (int off = 16; off > 0; off >>= 1) {
+    val = gn_combine(val, gn_shuffle_down(val, off));
+  }
+  __syncthreads();
+  if (lid == 0) shared[wid] = val;
+  __syncthreads();
+  const int nwarps = blockDim.x >> 5;
+  val = (threadIdx.x < nwarps) ? shared[lid] : GnWelford{0.0f, 0.0f, 0.0f};
+  if (wid == 0) {
+    for (int off = 16; off > 0; off >>= 1) {
+      val = gn_combine(val, gn_shuffle_down(val, off));
+    }
+  }
+  if (threadIdx.x == 0) {
+    const float var = __fdiv_rn(val.m2, val.nf);
+    mean_acc[blockIdx.x] = val.mean;
+    rstd_acc[blockIdx.x] = rsqrtf(__fadd_rn(var, eps));
+  }
+}
+
+// ComputeFusedParamsCUDAKernel + the a*x+b apply, fused on the fly (a/b are
+// fp32 intermediates in ATen, so recomputing them per element is
+// value-neutral). The expressions mirror the ATen source text so this TU's
+// nvcc makes the same contraction choices as torch_cuda's build.
+__global__ void gn_apply_kernel(const __half *__restrict__ x, const float *__restrict__ mean_acc,
+                                const float *__restrict__ rstd_acc, const __half *__restrict__ gamma,
+                                const __half *__restrict__ beta, __half *__restrict__ y,
+                                int64_t total, int c, int hxw, int d, int groups) {
+  const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+  for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < total;
+       i += stride) {
+    const int64_t chw = i % (static_cast<int64_t>(c) * hxw);
+    const int ch = static_cast<int>(chw / hxw);
+    const int64_t ng = i / (static_cast<int64_t>(c) * hxw) * groups + ch / d;
+    const float scale = rstd_acc[ng] * static_cast<float>(gamma[ch]);
+    // libtorch's ComputeFusedParamsCUDAKernel SASS keeps the written mul and
+    // add separately rounded (the beta ternary blocks -fmad contraction),
+    // while the apply functor a*x+b contracts - mirrored here.
+    const float b = __fadd_rn(__fmul_rn(-scale, mean_acc[ng]), static_cast<float>(beta[ch]));
+    y[i] = __float2half(__fmaf_rn(scale, static_cast<float>(x[i]), b));
+  }
+}
+
+// batch_norm_transform_input_kernel's eval branch with gamma=1/beta=0
+// (weight/bias undefined): invstd is precomputed upstream in ATen
+// (batch_norm_calc_invstd, compat::rsqrt = rsqrtf) - recomputing it per
+// element is the same fp32 function of the same inputs, so value-neutral.
+__global__ void bn_eval_kernel(const __half *__restrict__ x, const __half *__restrict__ mean,
+                               const __half *__restrict__ var, __half *__restrict__ y,
+                               int64_t total, int c, int hxw, float eps) {
+  const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+  for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < total;
+       i += stride) {
+    const int ch = static_cast<int>((i / hxw) % c);
+    const float invstd = rsqrtf(__fadd_rn(__half2float(var[ch]), eps));
+    const float t1 = __fsub_rn(__half2float(x[i]), __half2float(mean[ch]));
+    y[i] = __float2half(__fmaf_rn(t1, invstd, 0.0f));
+  }
+}
+
+}  // namespace
+
+extern "C" void draw_norm_rms_bf16(const void *x_bf16, const void *gamma_bf16, void *out_bf16,
+                                   int64_t rows, int n, float eps, cudaStream_t stream) {
+  launch_norm_rms<__nv_bfloat16, true>(x_bf16, gamma_bf16, out_bf16, rows, n, eps, stream);
+}
+
+extern "C" void draw_norm_rms_f32(const void *x_f32, const void *gamma_f32, void *out_f32,
+                                  int64_t rows, int n, float eps, cudaStream_t stream) {
+  launch_norm_rms<float, true>(x_f32, gamma_f32, out_f32, rows, n, eps, stream);
+}
+
+extern "C" void draw_norm_ln_bf16(const void *x_bf16, const void *gamma_bf16,
+                                  const void *beta_bf16, void *out_bf16, int64_t rows, int n,
+                                  float eps, cudaStream_t stream) {
+  launch_norm_ln<__nv_bfloat16>(x_bf16, gamma_bf16, beta_bf16, out_bf16, rows, n, eps, stream);
+}
+
+extern "C" void draw_norm_ln_f32(const void *x_f32, const void *gamma_f32, const void *beta_f32,
+                                 void *out_f32, int64_t rows, int n, float eps,
+                                 cudaStream_t stream) {
+  launch_norm_ln<float>(x_f32, gamma_f32, beta_f32, out_f32, rows, n, eps, stream);
+}
+
+extern "C" void draw_norm_group_norm_f16(const void *x_f16, const void *gamma_f16,
+                                         const void *beta_f16, void *out_f16, void *mean_acc_f32,
+                                         void *rstd_acc_f32, int64_t n_img, int c, int hxw,
+                                         int groups, float eps, cudaStream_t stream) {
+  const int d = c / groups;
+  const int len = d * hxw;
+  const int threads = len < 512 ? 32 : 512;  // GroupNormKernelImplInternal's selection
+  const int64_t ngrid = n_img * groups;
+  gn_moments_kernel<<<static_cast<unsigned int>(ngrid), threads, 0, stream>>>(
+      static_cast<const __half *>(x_f16), static_cast<float *>(mean_acc_f32),
+      static_cast<float *>(rstd_acc_f32), len, eps);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+  const int64_t total = n_img * c * hxw;
+  const int64_t blocks = std::min<int64_t>((total + 255) / 256, 32768);
+  gn_apply_kernel<<<static_cast<unsigned int>(blocks), 256, 0, stream>>>(
+      static_cast<const __half *>(x_f16), static_cast<const float *>(mean_acc_f32),
+      static_cast<const float *>(rstd_acc_f32), static_cast<const __half *>(gamma_f16),
+      static_cast<const __half *>(beta_f16), static_cast<__half *>(out_f16), total, c, hxw, d,
+      groups);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+
+extern "C" void draw_norm_batch_norm_f16(const void *x_f16, const void *mean_f16,
+                                         const void *var_f16, void *out_f16, int64_t total, int c,
+                                         int hxw, float eps, cudaStream_t stream) {
+  const int64_t blocks = std::min<int64_t>((total + 255) / 256, 32768);
+  bn_eval_kernel<<<static_cast<unsigned int>(blocks), 256, 0, stream>>>(
+      static_cast<const __half *>(x_f16), static_cast<const __half *>(mean_f16),
+      static_cast<const __half *>(var_f16), static_cast<__half *>(out_f16), total, c, hxw, eps);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+

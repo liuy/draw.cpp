@@ -310,6 +310,7 @@ add_library(draw_ops STATIC
   src/ops.cpp
   src/quant.cpp
   src/elt.cpp
+  src/norm.cpp
   src/kitchen_attn.cpp
   src/kitchen_gn.cpp
   src/lt.cpp

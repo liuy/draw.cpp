@@ -133,6 +133,46 @@ void draw_elt_where_bf16(const void *mask_u8, const void *a_bf16, const void *b_
                          void *out_bf16, int64_t b, int64_t mid, int64_t d,
                          cudaStream_t stream);
 
+// ---------------------------------------------------------------------------
+// Norm C family (de-libtorch round 7). The row kernels replicate the ATen
+// v2.14.0 vectorized_layer_norm_kernel geometry for both LN and RMS (the two
+// share layer_norm_kernel.cu); group norm and eval batch norm replicate the
+// fp16 chains in GroupNormKernelImplInternal / batch_norm_cuda. Receipts in
+// norm.cpp / docs/de-libtorch.md §十四.
+
+/** RMS norm over the last dim, one block per row: bf16 x/gamma, fp32 Welford
+ *  -free sum of squares (FMA chain), rstd = rsqrtf(sum/N + eps), store
+ *  gamma * (rstd * x) as one bf16 round. rows x n, n % 4 == 0, n <= 2^24. */
+void draw_norm_rms_bf16(const void *x_bf16, const void *gamma_bf16, void *out_bf16,
+                        int64_t rows, int n, float eps, cudaStream_t stream);
+void draw_norm_rms_f32(const void *x_f32, const void *gamma_f32, void *out_f32, int64_t rows,
+                       int n, float eps, cudaStream_t stream);
+
+/** Layer norm over the last dim, same geometry: Welford online sum + shuffle
+ *  tree + 4-warp shared combine, sigma2/N, rstd = rsqrtf(sigma2/N + eps).
+ *  Store rstd * (x - mean); with affine, gamma * inner + beta as one FMA
+ *  (ATen's -fmad contraction). gamma/beta may be null. */
+void draw_norm_ln_bf16(const void *x_bf16, const void *gamma_bf16, const void *beta_bf16,
+                       void *out_bf16, int64_t rows, int n, float eps, cudaStream_t stream);
+void draw_norm_ln_f32(const void *x_f32, const void *gamma_f32, const void *beta_f32,
+                      void *out_f32, int64_t rows, int n, float eps, cudaStream_t stream);
+
+/** fp16 4-D NCHW group norm forward, ATen's two-kernel chain: per-(n,g) block
+ *  WelfordOps moments (512 threads, two-stage BlockReduce; eps pre-rounded to
+ *  fp16 like ATen's static_cast<scalar_t>), then the fused a/b params and the
+ *  a*x + b FMA apply with one fp16 round. mean/rstd fp32 scratch is N*G. */
+void draw_norm_group_norm_f16(const void *x_f16, const void *gamma_f16, const void *beta_f16,
+                              void *out_f16, void *mean_acc_f32, void *rstd_acc_f32,
+                              int64_t n_img, int c, int hxw, int groups, float eps,
+                              cudaStream_t stream);
+
+/** fp16 eval batch norm elementwise: invstd = rsqrtf(var + eps) in fp32,
+ *  out = fp16(fma(1.0*(x - mean), invstd, 0)) - the weight/bias-free eval
+ *  chain of batch_norm_cuda (gamma=1, beta=0). x NCHW contiguous. */
+void draw_norm_batch_norm_f16(const void *x_f16, const void *mean_f16, const void *var_f16,
+                              void *out_f16, int64_t total, int c, int hxw, float eps,
+                              cudaStream_t stream);
+
 /** Number of compiled CUTLASS tile configs for the fused-scale int8 GEMM. */
 int draw_scaled_mm_num_configs(void);
 /** Configs the first-call autotune race may choose from (the vLLM-table fleet). Wider
@@ -148,4 +188,7 @@ int draw_scaled_mm(void *out, const void *a, const void *w, const void *xs, cons
  *  Pins come from probe measurements (docs/bench.md per-shape table), not from the
  *  first-call race: benchmark shapes and production shapes favor different tiles. */
 int draw_scaled_mm_shape_override(int64_t m, int64_t k, int64_t n);
+
+
+
 }

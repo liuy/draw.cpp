@@ -1,6 +1,8 @@
 // Step 3: the int8 convrot core, checked against comfy_kitchen's eager backend
 // (tests/fixtures/quant.safetensors, produced by tools/align/dump_quant.py).
 #include <algorithm>
+#include <cstdio>
+#include <cstring>
 #include <limits>
 #include <string>
 #include <utility>
@@ -16,6 +18,7 @@
 
 #include "kernels.h"
 #include "elt.h"
+#include "norm.h"
 #include "cudnn_sdpa.h"
 #include "lt.h"
 #include "ops.h"
@@ -1748,3 +1751,233 @@ TEST_CASE("the elementwise route counters pin the paths and the DRAW_OPS_ELEM ha
   CHECK_EQ(after_off.where - before_off.where, 0);
   CHECK_GT(after_off.fallback - before_off.fallback, 10);
 }
+
+// ---------------------------------------------------------------------------
+// The norm C family (de-libtorch round 7): bitwise A/B against the ATen calls
+// at the surveyed shapes (dispatch receipts in norm.cpp / docs/de-libtorch.md).
+namespace {
+at::Tensor norm_randn(at::IntArrayRef shape, at::ScalarType dt) {
+  // Seeded: a data-dependent 1-ulp divergence must reproduce across runs to be
+  // debuggable, and stable inputs make the A/B verdicts reproducible.
+  at::manual_seed(7);
+  return at::randn(shape, at::TensorOptions().dtype(at::kFloat)).mul(2.0).to(dt);
+}
+at::Tensor norm_gamma(at::IntArrayRef shape, at::ScalarType dt) {
+  return at::randn(shape, at::TensorOptions().dtype(at::kFloat)).mul(0.1).to(dt);
+}
+}  // namespace
+
+TEST_CASE("norm_rms_norm is bitwise at::rms_norm at the surveyed shapes") {
+  if (!at::cuda::is_available()) return;
+  const double eps = 1e-6;
+  // o1 q/k per-head norms: bf16 128-wide, in both the (B, heads, seq, hd)
+  // transpose view ATen contiguous's internally and the contiguous form.
+  {
+    at::Tensor q = norm_randn({1, 1025, 32, 128}, at::kBFloat16).cuda();
+    at::Tensor qt = q.transpose(1, 2);
+    at::Tensor g = norm_gamma({128}, at::kBFloat16).cuda();
+    at::Tensor want = at::rms_norm(qt, {128}, g, eps);
+    at::Tensor got = draw::norm_rms_norm(qt, {128}, g, eps);
+    CHECK(at::equal(got, want));
+    CHECK(got.is_contiguous());
+    at::Tensor got_c = draw::norm_rms_norm(qt.contiguous(), {128}, g, eps);
+    at::Tensor want_c = at::rms_norm(qt.contiguous(), {128}, g, eps);
+    CHECK(at::equal(got_c, want_c));
+    // Fewer rows than the vec4 loop's span must keep the zero-count guard exact.
+    at::Tensor qs = norm_randn({1, 3, 32, 128}, at::kBFloat16).cuda();
+    at::Tensor gs = norm_gamma({128}, at::kBFloat16).cuda();
+    CHECK(at::equal(draw::norm_rms_norm(qs.transpose(1, 2), {128}, gs, eps),
+                    at::rms_norm(qs.transpose(1, 2), {128}, gs, eps)));
+  }
+  // o1 ln1/ln2/final: bf16 4096-wide hidden rows.
+  for (const int64_t s : {1025, 30}) {
+    at::Tensor x = norm_randn({1, s, 4096}, at::kBFloat16).cuda();
+    at::Tensor g = norm_gamma({4096}, at::kBFloat16).cuda();
+    at::Tensor want = at::rms_norm(x, {4096}, g, eps);
+    CHECK(at::equal(draw::norm_rms_norm(x, {4096}, g, eps), want));
+  }
+  // TE: fp32 rows at both the 8B and 4B hidden widths.
+  for (const int64_t d : {4096, 2560}) {
+    at::Tensor x = norm_randn({1, 226, d}, at::kFloat).cuda();
+    at::Tensor g = norm_gamma({d}, at::kFloat).cuda();
+    at::Tensor want = at::rms_norm(x, {d}, g, eps);
+    CHECK(at::equal(draw::norm_rms_norm(x, {d}, g, eps), want));
+  }
+  // zero_centered_rms's in-dtype fp32 form.
+  {
+    at::Tensor x = norm_randn({1, 16, 4096}, at::kFloat).cuda();
+    at::Tensor g = norm_gamma({4096}, at::kFloat).cuda();
+    CHECK(at::equal(draw::norm_rms_norm(x, {4096}, g, eps), at::rms_norm(x, {4096}, g, eps)));
+  }
+  const auto before_fb = draw::norm_route_stats().fallback;
+  const auto before_rms = draw::norm_route_stats().rms;
+  {
+    // N % 4 != 0 falls back to the ATen call (the RowwiseMoments dispatch).
+    at::Tensor x = norm_randn({1, 8, 1022}, at::kBFloat16).cuda();
+    at::Tensor g = norm_gamma({1022}, at::kBFloat16).cuda();
+    CHECK(at::equal(draw::norm_rms_norm(x, {1022}, g, eps), at::rms_norm(x, {1022}, g, eps)));
+    // fp16 is not a surveyed dtype.
+    at::Tensor xh = norm_randn({1, 8, 128}, at::kHalf).cuda();
+    at::Tensor gh = norm_gamma({128}, at::kHalf).cuda();
+    CHECK(at::equal(draw::norm_rms_norm(xh, {128}, gh, eps), at::rms_norm(xh, {128}, gh, eps)));
+  }
+  CHECK_EQ(draw::norm_route_stats().rms - before_rms, 0);
+  CHECK_EQ(draw::norm_route_stats().fallback - before_fb, 2);
+  // The DRAW_OPS_NORM hatch routes a claimed shape to the identical ATen call.
+  at::Tensor x = norm_randn({1, 1025, 4096}, at::kBFloat16).cuda();
+  at::Tensor g = norm_gamma({4096}, at::kBFloat16).cuda();
+  const auto before_hatch = draw::norm_route_stats();
+  ::setenv("DRAW_OPS_NORM", "0", 1);
+  CHECK(at::equal(draw::norm_rms_norm(x, {4096}, g, eps), at::rms_norm(x, {4096}, g, eps)));
+  ::setenv("DRAW_OPS_NORM", "1", 1);
+  const auto after_hatch = draw::norm_route_stats();
+  CHECK_EQ(after_hatch.rms - before_hatch.rms, 0);
+  CHECK_EQ(after_hatch.fallback - before_hatch.fallback, 1);
+}
+
+TEST_CASE("norm_layer_norm is bitwise at::layer_norm at the surveyed shapes") {
+  if (!at::cuda::is_available()) return;
+  const double eps = 1e-6;
+  // Vision tower affine norms: fp32 and bf16 over 1152, the deepstack merger's
+  // 4608, and the 2-D view form of the merger call.
+  for (const at::ScalarType dt : {at::kFloat, at::kBFloat16}) {
+    at::Tensor x = norm_randn({2, 517, 1152}, dt).cuda();
+    at::Tensor gw = norm_gamma({1152}, dt).cuda();
+    at::Tensor gb = norm_gamma({1152}, dt).cuda();
+    at::Tensor want = at::layer_norm(x, {1152}, gw, gb, eps);
+    CHECK(at::equal(draw::norm_layer_norm(x, {1152}, gw, gb, eps), want));
+    at::Tensor x2d = norm_randn({1034, 1152}, dt).cuda();
+    at::Tensor want2d = at::layer_norm(x2d, {1152}, gw, gb, eps);
+    CHECK(at::equal(draw::norm_layer_norm(x2d, {1152}, gw, gb, eps), want2d));
+  }
+  {
+    at::Tensor x = norm_randn({1, 257, 4608}, at::kFloat).cuda();
+    at::Tensor gw = norm_gamma({4608}, at::kFloat).cuda();
+    at::Tensor gb = norm_gamma({4608}, at::kFloat).cuda();
+    CHECK(at::equal(draw::norm_layer_norm(x, {4608}, gw, gb, eps),
+                    at::layer_norm(x, {4608}, gw, gb, eps)));
+  }
+  // flux3's adaln: bf16 3072 rows, no affine.
+  for (const int64_t s : {4096, 52}) {
+    at::Tensor x = norm_randn({1, s, 3072}, at::kBFloat16).cuda();
+    at::Tensor want = at::layer_norm(x, {3072}, at::Tensor(), at::Tensor(), eps);
+    CHECK(at::equal(draw::norm_layer_norm(x, {3072}, at::Tensor(), at::Tensor(), eps), want));
+  }
+  const auto before_fb = draw::norm_route_stats().fallback;
+  const auto before_ln = draw::norm_route_stats().layer_norm;
+  {
+    at::Tensor x = norm_randn({1, 8, 1022}, at::kFloat).cuda();
+    at::Tensor gw = norm_gamma({1022}, at::kFloat).cuda();
+    at::Tensor gb = norm_gamma({1022}, at::kFloat).cuda();
+    CHECK(at::equal(draw::norm_layer_norm(x, {1022}, gw, gb, eps),
+                    at::layer_norm(x, {1022}, gw, gb, eps)));
+    at::Tensor xh = norm_randn({1, 8, 128}, at::kHalf).cuda();
+    at::Tensor gwh = norm_gamma({128}, at::kHalf).cuda();
+    at::Tensor gbh = norm_gamma({128}, at::kHalf).cuda();
+    CHECK(at::equal(draw::norm_layer_norm(xh, {128}, gwh, gbh, eps),
+                    at::layer_norm(xh, {128}, gwh, gbh, eps)));
+  }
+  CHECK_EQ(draw::norm_route_stats().layer_norm - before_ln, 0);
+  CHECK_EQ(draw::norm_route_stats().fallback - before_fb, 2);
+}
+
+TEST_CASE("norm_group_norm is bitwise at::group_norm at the flux2 attention shapes") {
+  if (!at::cuda::is_available()) return;
+  const double eps = 1e-6;
+  // The decoder/encoder mid attention norms: fp16 (1, 512, H, W), groups 32,
+  // fed channels-last (the fused path's layout) and NCHW-contiguous alike.
+  for (const bool channels_last : {true, false}) {
+    for (const auto hw : {std::array<int64_t, 2>{16, 16}, std::array<int64_t, 2>{2, 2}}) {
+      at::Tensor x = norm_randn({1, 512, hw[0], hw[1]}, at::kHalf).cuda();
+      if (channels_last) x = x.contiguous(at::MemoryFormat::ChannelsLast);
+      at::Tensor gw = norm_gamma({512}, at::kHalf).cuda();
+      at::Tensor gb = norm_gamma({512}, at::kHalf).cuda();
+      at::Tensor want = at::group_norm(x, 32, gw, gb, eps, true);
+      at::Tensor got = draw::norm_group_norm(x, 32, gw, gb, eps);
+      CHECK(at::equal(got, want));
+      CHECK(got.is_contiguous());
+    }
+  }
+  // A batch-2 indexing pin: the (n, g) row arithmetic must track the image dim.
+  {
+    at::Tensor x = norm_randn({2, 512, 4, 5}, at::kHalf).cuda();
+    at::Tensor gw = norm_gamma({512}, at::kHalf).cuda();
+    at::Tensor gb = norm_gamma({512}, at::kHalf).cuda();
+    at::Tensor want2 = at::group_norm(x, 32, gw, gb, eps, true);
+    at::Tensor got2 = draw::norm_group_norm(x, 32, gw, gb, eps);
+    CHECK(at::equal(got2, want2));
+  }
+  const auto before_fb = draw::norm_route_stats().fallback;
+  const auto before_gn = draw::norm_route_stats().group_norm;
+  {
+    // fp32 input is not a surveyed form (ATen dispatches it with fp32 stats).
+    at::Tensor x = norm_randn({1, 512, 8, 8}, at::kFloat).cuda();
+    at::Tensor gw = norm_gamma({512}, at::kFloat).cuda();
+    at::Tensor gb = norm_gamma({512}, at::kFloat).cuda();
+    CHECK(at::equal(draw::norm_group_norm(x, 32, gw, gb, eps),
+                    at::group_norm(x, 32, gw, gb, eps, true)));
+  }
+  CHECK_EQ(draw::norm_route_stats().group_norm - before_gn, 0);
+  CHECK_EQ(draw::norm_route_stats().fallback - before_fb, 1);
+}
+
+TEST_CASE("norm_batch_norm_eval is bitwise at::batch_norm at the flux2 encode shape") {
+  if (!at::cuda::is_available()) return;
+  // (affine=false -> no weight/bias): the latent patchify output, fp16 NCHW.
+  at::Tensor x = norm_randn({1, 128, 8, 10}, at::kHalf).cuda();
+  at::Tensor mean = norm_gamma({128}, at::kHalf).cuda();
+  at::Tensor var = at::rand({128}, at::TensorOptions().dtype(at::kFloat)).mul(0.5).add(1.0)
+                       .to(at::kHalf).cuda();
+  at::Tensor want = at::batch_norm(x, at::Tensor(), at::Tensor(), mean, var,
+                                   /*training=*/false, /*momentum=*/0.1, 1e-4,
+                                   /*cudnn_enabled=*/true);
+  at::Tensor got = draw::norm_batch_norm_eval(x, mean, var, 1e-4);
+  CHECK(at::equal(got, want));
+  CHECK(got.is_contiguous());
+  // A channels-last input is not a surveyed form (ATen picks its channels-last
+  // elementwise template); the wrapper must fall back and stay bitwise.
+  at::Tensor xc = x.contiguous(at::MemoryFormat::ChannelsLast);
+  at::Tensor want_cl = at::batch_norm(xc, at::Tensor(), at::Tensor(), mean, var,
+                                      /*training=*/false, /*momentum=*/0.1, 1e-4,
+                                      /*cudnn_enabled=*/true);
+  CHECK(at::equal(draw::norm_batch_norm_eval(xc, mean, var, 1e-4), want_cl));
+  const auto before = draw::norm_route_stats();
+  ::setenv("DRAW_OPS_NORM", "0", 1);
+  CHECK(at::equal(draw::norm_batch_norm_eval(x, mean, var, 1e-4), want));
+  ::setenv("DRAW_OPS_NORM", "1", 1);
+  const auto after = draw::norm_route_stats();
+  CHECK_EQ(after.batch_norm - before.batch_norm, 0);
+  CHECK_EQ(after.fallback - before.fallback, 1);
+}
+
+TEST_CASE("the norm route counters pin the kernels across every family") {
+  if (!at::cuda::is_available()) return;
+  const auto before = draw::norm_route_stats();
+  // One claimed call per family, in the production dtypes.
+  (void)draw::norm_rms_norm(norm_randn({1, 4, 4096}, at::kBFloat16).cuda(),
+                            {4096}, norm_gamma({4096}, at::kBFloat16).cuda(), 1e-6);
+  (void)draw::norm_rms_norm(norm_randn({1, 4, 2560}, at::kFloat).cuda(),
+                            {2560}, norm_gamma({2560}, at::kFloat).cuda(), 1e-6);
+  (void)draw::norm_layer_norm(norm_randn({1, 4, 1152}, at::kFloat).cuda(), {1152},
+                              norm_gamma({1152}, at::kFloat).cuda(),
+                              norm_gamma({1152}, at::kFloat).cuda(), 1e-6);
+  (void)draw::norm_layer_norm(norm_randn({1, 4, 3072}, at::kBFloat16).cuda(), {3072},
+                              at::Tensor(), at::Tensor(), 1e-6);
+  (void)draw::norm_group_norm(norm_randn({1, 512, 4, 4}, at::kHalf).cuda(), 32,
+                              norm_gamma({512}, at::kHalf).cuda(),
+                              norm_gamma({512}, at::kHalf).cuda(), 1e-6);
+  (void)draw::norm_batch_norm_eval(norm_randn({1, 128, 4, 4}, at::kHalf).cuda(),
+                                   norm_gamma({128}, at::kHalf).cuda(),
+                                   at::rand({128}, at::TensorOptions().dtype(at::kFloat))
+                                       .add(1.0)
+                                       .to(at::kHalf)
+                                       .cuda(),
+                                   1e-4);
+  const auto after = draw::norm_route_stats();
+  CHECK_EQ(after.rms - before.rms, 2);
+  CHECK_EQ(after.layer_norm - before.layer_norm, 2);
+  CHECK_EQ(after.group_norm - before.group_norm, 1);
+  CHECK_EQ(after.batch_norm - before.batch_norm, 1);
+  CHECK_EQ(after.fallback - before.fallback, 0);
+}
+
