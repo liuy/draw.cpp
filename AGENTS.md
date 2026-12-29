@@ -129,7 +129,8 @@ mv_out 搜索前缀跟图内容走、落盘名带 `_2step`。
 | comfy-kitchen SAGE attention | v0.2.45 | Comfy-Org/comfy-kitchen (Apache-2.0) | tag v0.2.45（tag 校验，勿混 main）|
 | cudnn-frontend | v1.26.0 | NVIDIA/cudnn-frontend (Apache-2.0) | 35fd7b0（= pytorch 2.14 submodule pin；头库，cudnn_sdpa.cpp 专用） |
 | flash-attention（ATen flash SDPA vendor）| 14c3779 | Dao-AILab/flash-attention (BSD-3) | = pytorch v2.14.0 third_party pin；third_party/flash-attn（见 NOTICE）|
-| cutlass（flash 专用）| v4.6.1 | NVIDIA/cutlass (BSD-3/Apache-2.0) | e05f953a（= pytorch v2.14.0 pin；tools/fetch-cutlass-flash.sh，非 git 入库）|
+| mem-eff-attention（ATen mem_eff SDPA vendor）| v2.14.0 | pytorch aten 子树（Meta BSD-style）| = pytorch v2.14.0 tag 2b3ec348（= venv214 wheel 08187d9e 的 transformers 子树，git diff 为空）；third_party/mem-eff-attn（见 NOTICE）|
+| cutlass（flash + mem_eff 共用）| v4.6.1 | NVIDIA/cutlass (BSD-3/Apache-2.0) | e05f953a（= pytorch v2.14.0 pin；tools/fetch-cutlass-flash.sh，非 git 入库）|
 
 comfy-kitchen vendor 说明：只拷了 SAGE attention 的 `.cu/.cuh`（`sage_attention/` 全量 +
 `dtype_dispatch.cuh`/`float_utils.cuh`/`turing_mma.cuh`/`utils.cuh`/`cublaslt_runtime.h` +
@@ -156,6 +157,23 @@ FLASHATTENTION_DISABLE_ALIBI / FLASHATTENTION_DISABLE_SOFTCAP / UNFUSE_FMA）+
 cutlass v4.6.1（`third_party/cutlass-flash`，fetch 脚本获取），**与 cutlass_gemm.cu 用的
 v3.7.0 树隔离**——两棵 cutlass 严禁混用（-I 只挂在各自的编译单元上）。
 
+mem-eff-attention vendor 说明（de-libtorch mem_eff SDPA 轮，attention 家族收官）：
+`third_party/mem-eff-attn` 是 pytorch v2.14.0 aten 子树的**未改动**文件（v2.14.0 tag
+2b3ec348 = venv214 wheel 08187d9e 的 transformers 子树，git diff 为空）：三个例化 .cu
+（cutlassF_{bf16,f16,f32}_aligned——cc∈[80,121] 分派表的全部 9 颗，普查形状命中的
+f32/bf16 64x128_rf + bf16/f16 32x128_gmem 都在内）+ 头闭包。宿主侧拆 `src/sdpa_memeff.cpp`
+（walk 层：SdpPriority 内建、claim=at::_fused_sdp_choice 同优先级同问、convert_boolean_
+attn_mask + preprocess_mask pad-8/expand）与 `src/sdpa_memeff_kernels.cu`（attention.cu
+的 _efficient_attention_forward 稠密路径逐句转录，`<<<>>>` 要 nvcc 故 out-of-band 编译）。
+**编译偶（MEMEFF_NVCC/MEMEFF_FLAGS）：同 flash 的 12.6.85 nvcc + 同 flags 基座，去掉四个
+flash 专属 define——mem_eff 的 per-file define 只有 TORCH_ASSERT_NO_OPERATORS
+（caffe2/CMakeLists.txt:911-912，同时盖 flash/mem_eff 的 kernel 列表；USE_MEM_EFF_
+ATTENTION 是 target 级且 kernel 子树零引用）**。sdpa_memeff_kernels.cu（自有宿主文件）
+取同基座 + -std=c++20 且不带 TORCH_ASSERT_NO_OPERATORS（它 include torch/torch.h，
+该 define #error；SASS 对等只约束 kernel 对象）。位保真证据同 flash 轮姿势：SASS 三源
+（我们的 .o = venv wheel = third_party/libtorch 的 cubin 2874/2881/2895）指令流逐字节
+相同（9443/13532/9740 行）。头依赖复用 cutlass-flash 的 v4.6.1 pin，隔离规则同上。
+
 ## 数值对齐铁律
 
 现行闸门以逐位/逐字节相等为准（tokenizer 逐 id、sigmas/noise 逐位、TE / DiT 单步 / sampler
@@ -171,7 +189,8 @@ dtype 提升、查表计算设备、标量语义、张量布局。位级锚定�
 - **SDPA 后端优先级按 comfy.ops**：ATen 默认序 {flash, efficient, math, cudnn}；comfy.ops 用
   `sdpa_kernel([flash, cudnn, efficient, math], set_priority=True)`——带 bool mask 的段 flash
   拒收，优先级不同会落不同内核。`nelement < 128K` 的调用绕过优先级包装走全局默认序（ops.py:74），
-  短文本段必须走该分支。C++ 侧 `SdpPriority` 按段构造，析构恢复默认序。
+  短文本段必须走该分支。C++ 侧 `SdpPriority` 已内建进三个 SDPA wrapper（sdpa_cudnn /
+  sdpa_flash / sdpa_memeff 各自持有），VAE 调用点不再自持。
 - **ATen 张量 ÷ CPU 标量折叠成"取倒数再乘"**，与 python 的广播真除从某步起差 1 fp32 ulp
   （除数 1.0 时被掩盖）。位级对齐必须把除数物化成 CUDA 张量。
 - **`at::addcmul` 是单舍入 FMA**：拆成 mul + add 是两次舍入，必差 ulp——位级对齐必须复刻 FMA。
@@ -678,7 +697,10 @@ GEMM 序列不变故位级安全），峰值 <3GB；DiT 相 int8 6.9GB 常驻；
   的 cudnn-attention 直连，qwen DiT 长文本段，规格与普查表见 docs/de-libtorch.md
   §八-§十），默认直连；`DRAW_SDPA_FLASH`（第四轮的 flash-attention vendor，普查表
   flash 段：qwen DiT 图像/缓存段、flux3 txt/image_cond 块、o1 全段、o1 ViT 塔，
-  见 docs/de-libtorch.md §十一），默认 vendor。
+  见 docs/de-libtorch.md §十一），默认 vendor；`DRAW_SDPA_MEMEFF`（第五轮的
+  mem-efficient vendor，普查表 mem_eff 段：TE 8B/4B 层、fp32 视觉塔、qwen DiT 短
+  文本段、qwen/flux2 VAE 中部，见 docs/de-libtorch.md §十二），默认 vendor——
+  **attention 家族自此全脱 ATen 执行（cudnn 直连 + flash/mem_eff vendor，math 零生产调用）**。
 - **直连 cuDNN SDPA 必须复刻图构造与 plan 缓存**（判例 cudnn_sdpa.cpp）：同一
   cudnn-frontend 版本（third_party vendored v1.26.0 = pytorch 2.14 pin）+ 同 libcudnn
   （libtorch 捆绑 stub + 系统 9.26 子库）+ MHA.cpp build_graph 逐句（io/中间/计算
@@ -705,10 +727,12 @@ GEMM 序列不变故位级安全），峰值 <3GB；DiT 相 int8 6.9GB 常驻；
   系统同版）+ kitchen_sage 的编译偶（~/apps/cuda-12.8 的 nvcc + 上游 flags 含
   --use_fast_math，一个都不能动，见 CMakeLists.txt KITCHEN_NVCC）+ flash_attn 的编译偶
  （系统 12.6.85 nvcc + ATen flags 复刻 + cutlass v4.6.1 pin + sm_86 gencode，SASS 与
-  libtorch_cuda.so 逐字节同证，见 CMakeLists.txt FLASH_NVCC）。换卡、换 torch/libtorch
-  版本、换 zlib、换该 nvcc 或 flags、换任一 flash-attn/cutlass-flash 源文件、ComfyUI 更新
-  （comfy_kitchen 版本变化可能启用 native/triton 路径）都会破坏逐位性——重跑 dump + 锚点
-  测试 + `make bench` 重验。
+  libtorch_cuda.so 逐字节同证，见 CMakeLists.txt FLASH_NVCC）+ mem_eff_attn 的编译偶
+ （同 nvcc 同 flags 基座（无 flash 专属 define）+ TORCH_ASSERT_NO_OPERATORS + 同
+  cutlass-flash pin，SASS 三源逐字节同证，见 CMakeLists.txt MEMEFF_NVCC）。换卡、换
+  torch/libtorch 版本、换 zlib、换该 nvcc 或 flags、换任一 flash-attn/cutlass-flash/
+  mem-eff-attn 源文件、ComfyUI 更新（comfy_kitchen 版本变化可能启用 native/triton
+  路径）都会破坏逐位性——重跑 dump + 锚点测试 + `make bench` 重验。
 - **锚现状（现状）**：位级锚已随 ComfyUI 升级（42fcf290，ck 0.2.45 / aimdo
   0.6.2）整体迁移——**语义 = 新栈**：DiT 走 1d61dcc3 的 prefix-KV 拆分（首步前缀单独前向 + 跨步
   K/V 缓存），VAE 的 causal_zero 卷积走 3c786618 的 t=1 conv2d 折叠（encode + decode 都变）。

@@ -20,7 +20,7 @@ ATen 表面实测（`grep at::` 自由函数，v2.14.0）：**56 个算子**（�
 | 族 | 算子（调用数） | 档 | 实现路径 | 位保真策略 | 预估轮数 |
 |---|---|---|---|---|---|
 | **GEMM/linear** | linear(33) matmul(4) mm/bmm(隐含) | **A** | cuBLASLt/cuBLAS 直连 | 复刻 ATen 调用参数（§三、§七） | 2（fp32 TE 切片 + 全量）**已完成** |
-| SDPA | scaled_dot_product_attention(12) | A/B/C 拆 | cudnn 后端=直连（**已落地**，§十）；flash=vendor（**已落地**，§十一）；mem_eff=vendor（下一轮，§五/§九）；math=自写（零生产调用，无需自写） | 见 §五/§八-§十一 | 余 mem_eff vendor 1-2 轮 |
+| SDPA | scaled_dot_product_attention(12) | A/B/C 拆 | cudnn 后端=直连（**已落地**，§十）；flash=vendor（**已落地**，§十一）；mem_eff=vendor（**已落地**，§十二）；math=零生产调用（§九普查），无需自写 | 见 §五/§八-§十二 | **已完成**（attention 家族全脱 ATen 执行） |
 | conv 族 | conv2d(7) conv3d(1) | **A** | cuDNN v9 graph API 直连 | 复刻 ATen 图构造 + engine heuristic | 2 |
 | norm 族 | rms_norm(10) layer_norm(5) group_norm(2) var_mean(1) batch_norm(1) | **C** | 自写核（rms/LN 契约已逐位钉死，见 AGENTS.md）；batch_norm 待查（cudnn or native） | 归约序复刻（vectorized_layer_norm_kernel 契约） | 2 |
 | elementwise | silu(17) gelu(5) sin/cos/pow/exp/sqrt/rsqrt/abs(11) where(2) addcmul(4) div(2) clamp_min(2) rsub/add/mul(9) | **C** | 自写核（raw ptr 签名，与现有 kernels.cu 同模式） | 探针对拍（probe_native_eager.py 设施） | 2 |
@@ -132,9 +132,9 @@ cuda/CublasHandlePool.cpp）+ venv214 默认值实证（TF32 off、无 workspace
 5. norm 族（rms/LN 契约已钉，group_norm/batch_norm 考古）。
 6. conv 族（cuDNN 直连，VAE encode/decode + flux2 strip 语义，独立调查先行）。
 7. upsample/pooling/RNG/杂项。
-8. SDPA 族（§五/§八-§十一）——cudnn 段已直连（第三轮）；flash 已 vendor（第四轮，
-   §十一）；mem_efficient 是余项（再下一轮 vendor）；math 后端零生产调用（普查 §九），
-   无需自写。
+8. SDPA 族（§五/§八-§十二）——cudnn 段已直连（第三轮）；flash 已 vendor（第四轮，
+   §十一）；mem_efficient 已 vendor（第五轮，§十二）；math 后端零生产调用（普查 §九），
+   无需自写。**attention 家族完成：全部生产段脱离 ATen 执行。**
 9. 收官：删 ATen 路径与 libtorch 链接、签名一次性切换、全量 make check + bench。
 
 ## 五、attention 专项调查（本轮只调查不实现）
@@ -152,7 +152,7 @@ ATen SDPA）、TE、vision 塔、VAE、O1 两段式。AGENTS.md 已钉死语义�
 - **mem_efficient**：ATen 源 = `aten/src/ATen/native/transformers/cuda/mem_eff_attention/`
   （vendor 自 xformers，**MIT** + CUTLASS **BSD-3**；kernel_forward.h 按 arch 模板展开）。
   依赖面同 flash（CUTLASS 头）。编译例化量大（需要限制 arch=sm89 缩编译时间）。
-  **结论：vendor 可行**。预估 1-2 轮。
+  **结论：vendor 可行——已完成（§十二）**。
 - **cudnn 后端**：ATen 走 cuDNN 9 graph API（frontend 头库，**Apache-2.0**，header-only；
   本项目 third_party/libtorch/lib 已带 `libcudnn.so.9`——去 libtorch 后可直接链接该 .so
   或系统 cudnn，需钉版本防漂移）。ATen 侧 = `cudnn_attention.cpp` 图构造 + engine
@@ -396,5 +396,95 @@ o1 two_pass_attention、vision ViT）撤掉各自的 SdpPriority 改走 wrapper�
   on/off 1.42/1.43）；flux3 dev **0.68 s/it**（0.67）；flux3 base **1.39 s/it**
   （1.39-1.40）；o1 **0.94 s/it**（0.95-1.00，on/off 同值）——同源码同 flags 应零差，
   实测全部噪声带内。op 表 12 行基线 ±1% 内。
+
+flag：`DRAW_SDPA_FLASH=0` 强制回 ATen 路径（生产逃生口，逐次读 env）。
+
+## 十二、SDPA 第五轮：mem_efficient vendor（2026-12-29）
+
+普查表 §九 的 mem_efficient 段是 attention 家族最后一家（TE 8B/4B 层 + fp32 视觉塔、
+qwen DiT 短文本段、qwen/flux2 VAE 中部 attention）。本轮把 ATen 的 efficient 后端整个
+vendor：**kernel .cu 原样拷贝 + 宿主分派逐句转录 + 编译偶复刻到 SASS 逐字节相同**——
+至此 SDPA 的三个生产后端（cudnn 直连、flash vendor、mem_eff vendor）全部脱离 ATen 执行，
+math 后端零生产调用（§九），**attention 家族迁移完成**。
+
+### Vendor 组成与来源
+
+- 源头勘定沿用 flash 轮判例：venv214 wheel 的 `COMMIT_SHA=08187d9e`，v2.14.0 tag
+  （2b3ec348）只多一个 test-only 提交，`git diff 08187d9e v2.14.0 -- aten/src/ATen/
+  native/transformers` 为空——transformers 子树两侧同源。
+- `third_party/mem-eff-attn`（pytorch 的 Meta BSD-style 子树，git 入库，未改动）：三个
+  例化 .cu（`cutlassF_{bf16,f16,f32}_aligned.cu`）+ 头闭包。每个 .cu 携带 12 个例化
+  （4 arch × 3 形态），compute_86 下 arch guard 把 sm50/70/75 例化折成 printf 桩——与
+  wheel 的 sm_86 cubin 同构。**例化集 = cc∈[80,121] 分派表的全部 9 颗**（每 dtype
+  64x64_rf / 64x128_rf / 32x128_gmem 三颗，即 dispatch_cutlassF 在本机 cc 89 会走的
+  全部条目）；notaligned/backward/dropout 文件不 vendor（claim 门槛拒收）。
+- 头依赖复用 flash 轮拉的 **cutlass v4.6.1 pin**（third_party/cutlass-flash，
+  `tools/fetch-cutlass-flash.sh`）——torch_cuda 编这些文件靠的就是同一棵树；与
+  cutlass_gemm.cu 的 v3.7.0 树隔离不变。
+- 宿主层拆两半：`src/sdpa_memeff.cpp`（walk 层：comfy.ops 两分支的 SdpPriority、
+  **claim = at::_fused_sdp_choice**（参考 walk 在 attention.cpp:813-817 问的同一个
+  stub、同一优先级状态下的问题"这段落到哪个后端"）+ convert_boolean_attn_mask +
+  preprocess_mask 的 pad-8/expand + 逃生口）与 `src/sdpa_memeff_kernels.cu`
+  （attention.cu:1515-2003 的 `_efficient_attention_forward` 稠密 CUDA 路逐句转录
+  + `_scaled_dot_product_efficient_attention_cuda` process_chunk 转置；`<<<>>>` 语法
+  要 nvcc，out-of-band 编译）。
+
+### 编译偶与位保真证据
+
+flags 三源考古同 flash 轮，**mem_eff 侧差异**：`caffe2/CMakeLists.txt:911-912` 的
+`set_property(SOURCE ATen_ATTENTION_KERNEL_SRCS APPEND COMPILE_DEFINITIONS
+"TORCH_ASSERT_NO_OPERATORS")` 同时盖 flash 与 mem_eff 的 kernel .cu（aten/src/ATen/
+CMakeLists.txt:367/379 都把各自 kernels 列表 append 进 ATen_ATTENTION_KERNEL_SRCS）；
+`USE_MEM_EFF_ATTENTION`（caffe2:1139-1141）是 torch_cuda target 级 define、只被
+attention.cu 的 `#if` 用，kernel 子树 grep 零引用；CUTLASS_ENABLE_*/CUTE_SM90_* 目录
+define 同样零引用。**即 mem_eff 的 per-file define 只有 TORCH_ASSERT_NO_OPERATORS，
+没有 flash 侧的 UNFUSE_FMA 数值标志**。MEMEFF_FLAGS = FLASH_FLAGS 基座去掉四个 flash
+专属 define（FLASH_NAMESPACE / FLASHATTENTION_DISABLE_ALIBI / FLASHATTENTION_DISABLE_SOFTCAP
+/ UNFUSE_FMA）；nvcc 同系统 12.6.85（configure 校验沿用 flash 块）；同
+-gencode compute_86,sm_86。`sdpa_memeff_kernels.cu` 是自有宿主文件（非 wheel 对象），
+编译取同基座 + `-std=c++20` 且**不带** TORCH_ASSERT_NO_OPERATORS（它 include
+torch/torch.h，该 define 会 #error；SASS 对等只约束 vendored kernel 对象，本文件无
+自有 device code）。
+
+**SASS 三源验证**（重验方法，与本轮实测）：`cuobjdump -xelf sm_86` 抽两个 .so 的
+418 个 sm_86 ELF，mem_eff cubin 落位 2874（bf16）/2881（f16）/2895（f32），wheel 与
+third_party/libtorch 三个 cubin 逐字节相同；`cuobjdump -sass` 对比 CMake 编的三个 .o：
+**函数清单 md5 相同（dfb9254d…/35e67cba…/88c7bbed…）+ 全部 SASS 指令行 diff 为零**
+（bf16 9443 行 / f32 13532 行 / f16 9740 行）。
+
+### claim 门槛与 A/B
+
+claim 分两层：① walk 层问 `at::_fused_sdp_choice`（优先级状态由 wrapper 的
+SdpPriority 持有，comfy 序 ≥128K / 全局默认序 <128K 两分支内建）——非 efficient 落点
+一律回退 `at::scaled_dot_product_attention`（mask 原样透传），参考 walk 落 flash/
+cudnn/math 或抛错都逐位复现；② vendor-scope 拒收（ATen 会接但我们让 ATen 自己跑）：
+dropout≠0、is_causal（普查的 mem_eff 段全是 mask-bias 或无 mask）、非 4D 稠密、
+`DRAW_SDPA_MEMEFF=0`。转录层的 launchKernel 检查链（kMaxK / 对齐 / shmem）逐条照抄，
+无内核命中时回退 ATen（它会在同输入上抛同错）。五个调用点接线：te.cpp 层 attention、
+vision.cpp fp32 塔（bf16 塔仍走 sdpa_flash）、qwen_dit.cpp 短文本段（<128K 分支，
+长文本段仍走 sdpa_cudnn、图像段 sdpa_flash）、qwen_vae / flux2_vae 的中部 attention
+（两 VAE 调用点的本地 SdpPriority 撤掉，由 wrapper 持有）。
+
+验收：
+- 单测（test_quant「sdpa_memeff is bitwise at::SDPA's mem-efficient branch at the
+  census shapes」）：**26/26 位级断言全绿**——直连 12 形态（TE 8B 两 prompt 52/58/32
+  GQA fp32 偏置 mask（含 pad 列）、flux3 TE 4B 80、视觉塔 1028×80 fp32、qwen 短文本
+  18 方形 tril（preprocess pad-8 路径）+ 8×24 矩形 tril、qwen VAE gmem 768/1152、
+  flux2 VAE fp16 512@16384、f32 head_dim 256（f32 gmem 第三槽））+ 回落 8 类
+  （is_causal/dropout（philox 重播种逐位）/flash 落点/cudnn 落点/3D/GQA 不整除同错/
+  DRAW_SDPA_MEMEFF=0）；路由计数 direct 12+1 / fallback 8 钉死。参考臂 = at::SDPA 钉
+  {efficient} 单后端。
+- 生产形态佐证：nsys 抓 qwen 2 步 t2i——`fmha_cutlassF_f32_aligned_64x128_rf_sm80`
+  72 次（TE 36 层 × 2 prompt）+ `bf16 64x128_rf` 64 次（DiT 短文本段）+
+  `bf16 32x128_gmem` 1 次（VAE decode 中部），与普查表逐段对应；57 个 fmha 符号为
+  draw 二进制内本地符号（vendor 对象直链）。
+- e2e：`make check` 四线全绿（unit 19 跑过 / e2e 6 锚 / memcheck 0 error（白名单新添
+  sdpa_memeff*）/ lint 0 告警）；qwen 25 步 t2i 的 `DRAW_SDPA_MEMEFF=0/1` 两跑 PNG
+  逐字节同 md5（逃生口零位差）。
+- 性能（vs docs/bench.md 基线）：qwen txt2img **1.42/1.43 s/it**（基线 1.44，flag
+  on/off 同会话）；flux3 dev **0.69 s/it**（0.67-0.68）——同源码同 flags 应零差，实测
+  噪声带内。op表 12 行基线 ±1% 内。
+
+flag：`DRAW_SDPA_MEMEFF=0` 强制回 ATen 路径（生产逃生口，逐次读 env）。
 
 flag：`DRAW_SDPA_FLASH=0` 强制回 ATen 路径（生产逃生口，逐次读 env）。
