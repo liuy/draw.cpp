@@ -10,6 +10,7 @@
 
 #include <nlohmann/json.hpp>
 
+#include "elt.h"
 #include "kitchen_attn.h"
 #include "lt.h"
 #include "ops.h"
@@ -164,14 +165,14 @@ at::Tensor Flux3DiT::rope(const at::Tensor &ids) const {
 std::tuple<at::Tensor, at::Tensor, at::Tensor> Flux3DiT::mod3(const at::Tensor &lin,
                                                               const at::Tensor &vec) const {
   at::Tensor v = vec.dim() == 2 ? vec.unsqueeze(1) : vec;
-  auto parts = lt_linear(at::silu(v), lin).chunk(3, -1);
+  auto parts = lt_linear(draw::elt_silu(v), lin).chunk(3, -1);
   // ModulationOut(*out[:3]): shift | scale | gate.
   return {parts[0], parts[1], parts[2]};
 }
 
 at::Tensor Flux3DiT::mlp_embed(const at::Tensor &in_w, const at::Tensor &out_w,
                                const at::Tensor &x) const {
-  return lt_linear(at::silu(lt_linear(x, in_w)), out_w);
+  return lt_linear(draw::elt_silu(lt_linear(x, in_w)), out_w);
 }
 
 at::Tensor Flux3DiT::block_forward(
@@ -255,7 +256,7 @@ at::Tensor Flux3DiT::block_forward(
   // model.py:72: linear_input_act(mlp_out, mlp, "swiglu", residual=out, ones) -
   // addcmul(attn_out, swiglu_out, 1) in bf16, one rounding on the product.
   at::Tensor mlp_act = block.mlp_out.forward_swiglu(mlp);
-  out = at::addcmul(out, mlp_act, at::ones_like(out.slice(-1, 0, 1)));
+  out = draw::elt_addcmul(out, mlp_act, at::ones_like(out.slice(-1, 0, 1)));
   if (label == "dbg_image_b0") {
     dbg(label + ".mlp_act", mlp_act);
     dbg(label + ".out_total", out);
@@ -263,8 +264,9 @@ at::Tensor Flux3DiT::block_forward(
 
   // model.py:75-76: each span's gate lands in place over its rows.
   for (const auto &span : spans) {
-    x.slice(1, std::get<0>(span), std::get<1>(span))
-        .addcmul_(out.slice(1, std::get<0>(span), std::get<1>(span)), std::get<4>(span));
+    at::Tensor span_x = x.slice(1, std::get<0>(span), std::get<1>(span));
+    draw::elt_addcmul_into(span_x, out.slice(1, std::get<0>(span), std::get<1>(span)),
+                            std::get<4>(span));
   }
   dbg(label, x);
   return x;
@@ -475,7 +477,7 @@ at::Tensor Flux3DiT::forward(const at::Tensor &x, const at::Tensor &t,
   // shift is the first chunk, scale the second. The head dim comes back here (B,1,C) -
   // a (B,C) target right-aligns against (B,N,C) and would collide with N at B>1.
   at::Tensor vec_final = vec_img.dim() == 2 ? vec_img.unsqueeze(1) : vec_img;
-  auto target = lt_linear(at::silu(vec_final), final_ada_).chunk(2, -1);
+  auto target = lt_linear(draw::elt_silu(vec_final), final_ada_).chunk(2, -1);
   at::Tensor out = adaln(joint.slice(1, 0, H * W), target[1], target[0], config_.eps);
   out = lt_linear(out, final_lin_);
   return out.transpose(1, 2).reshape({B, config_.in_channels, H, W});

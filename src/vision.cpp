@@ -2,6 +2,7 @@
 // qwen3vl.py:25-67 (GPL-3.0). Line references point at those files unless noted.
 #include "vision.h"
 
+#include "elt.h"
 #include "lt.h"
 #include "sdpa_flash.h"
 #include "sdpa_memeff.h"
@@ -204,7 +205,7 @@ at::Tensor Qwen3VLVisionModel::deepstack_merger(int i, const at::Tensor &x) cons
   const int64_t merge_dim =
       static_cast<int64_t>(cfg_.hidden) * cfg_.spatial_merge * cfg_.spatial_merge;
   at::Tensor h = at::layer_norm(x.view({-1, merge_dim}), {merge_dim}, m.norm_w, m.norm_b, 1e-6);
-  return lt_linear(at::gelu(lt_linear(h, m.fc1_w, m.fc1_b)), m.fc2_w, m.fc2_b);
+  return lt_linear(draw::elt_gelu_erf(lt_linear(h, m.fc1_w, m.fc1_b)), m.fc2_w, m.fc2_b);
 }
 
 VisionOutput Qwen3VLVisionModel::forward(const at::Tensor &patches, const at::Tensor &grid) const {
@@ -336,7 +337,7 @@ VisionOutput Qwen3VLVisionModel::forward(const at::Tensor &patches, const at::Te
     x = x + lt_linear(o, b.proj_w, b.proj_b);
 
     h = at::layer_norm(x, {cfg_.hidden}, b.norm2_w, b.norm2_b, 1e-6);
-    h = lt_linear(at::gelu(lt_linear(h, b.fc1_w, b.fc1_b), "tanh"), b.fc2_w, b.fc2_b);
+    h = lt_linear(draw::elt_gelu_tanh(lt_linear(h, b.fc1_w, b.fc1_b)), b.fc2_w, b.fc2_b);
     x = x + h;
     vision_dbg("vit_block" + std::to_string(i), x);
 
@@ -358,9 +359,9 @@ VisionOutput Qwen3VLVisionModel::forward(const at::Tensor &patches, const at::Te
     // NativeBf16's int8 convrot pair: the O1 checkpoint's own storage for the merger.
     // fc2 is always present when fc1 is (the convrot pair stores both); the optional
     // check above covers the pair, not each half.
-    out.merged = merger_fc2_->forward(at::gelu(merger_fc1_->forward(normed)));  // NOLINT(bugprone-unchecked-optional-access)
+    out.merged = merger_fc2_->forward(draw::elt_gelu_erf(merger_fc1_->forward(normed)));  // NOLINT(bugprone-unchecked-optional-access)
   } else {
-    out.merged = lt_linear(at::gelu(lt_linear(normed, merger_.fc1_w, merger_.fc1_b)),
+    out.merged = lt_linear(draw::elt_gelu_erf(lt_linear(normed, merger_.fc1_w, merger_.fc1_b)),
                             merger_.fc2_w, merger_.fc2_b);
   }
   vision_dbg("vit_merger_out", out.merged);

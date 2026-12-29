@@ -9,6 +9,7 @@
 #include <filesystem>
 #include <stdexcept>
 
+#include "elt.h"
 #include "ops.h"
 #include "sdpa_flash.h"
 #include "te.h"
@@ -188,11 +189,11 @@ at::Tensor HiDreamO1DiT::forward(const at::Tensor &x, const at::Tensor &timestep
         mmdit_timestep_embedding(at::rsub(sigma, 1.0).mul(1000.0), 256, 10000.0)
             .to(inputs_embeds.scalar_type());
     at::Tensor t = t_in1_.forward(t_freq);
-    return t_in2_.forward(at::silu(t));
+    return t_in2_.forward(draw::elt_silu(t));
   }();
   dbg("dbg_t_emb", t_emb);
-  at::Tensor tms_mask = (ids == 151673).unsqueeze(-1).expand_as(inputs_embeds);
-  inputs_embeds = at::where(tms_mask, t_emb.unsqueeze(1).expand_as(inputs_embeds), inputs_embeds);
+  at::Tensor tms_mask = (ids == 151673).unsqueeze(-1);
+  inputs_embeds = draw::elt_where(tms_mask, t_emb.unsqueeze(1), inputs_embeds);
   dbg("dbg_embed_tms", inputs_embeds);
 
   at::Tensor vinputs_embedded = x_proj2_.forward(x_proj1_.forward(vinputs));
@@ -255,20 +256,20 @@ at::Tensor HiDreamO1DiT::forward(const at::Tensor &x, const at::Tensor &timestep
     at::Tensor o = o_raw.transpose(1, 2).reshape({B, seq, int64_t{config_.heads} * config_.head_dim});
     at::Tensor attn_out = l.o.forward(o);
     if (i == 0) dbg("dbg_attn_out0", attn_out);
-    hidden = hidden + attn_out;
+    hidden = draw::elt_add(hidden, attn_out);
 
     h = at::rms_norm(hidden, {hidden.size(-1)}, l.ln2, config_.norm_eps);
     // llama.py:987-1001 with the separate-projection fallback (the O1 forward calls the
     // block without a prefetch queue, so the CombinedLinear stays unprepared): silu(gate)
     // * up in bf16, then down as a plain int8 linear - the fused-swiglu and split-gate/up
     // paths compute the same value chain, and this shape runs the split one.
-    at::Tensor act = at::silu(l.gate.forward(h)).mul_(l.up.forward(h));
+    at::Tensor act = draw::elt_silu_mul(l.gate.forward(h), l.up.forward(h));
     at::Tensor mlp_out = l.down.forward(act);
     if (i == 0) {
       dbg("dbg_mlp_act0", act);
       dbg("dbg_mlp_out0", mlp_out);
     }
-    hidden = at::add(hidden, mlp_out);
+    draw::elt_add_into(hidden, mlp_out);
     if (i == 0) dbg("dbg_l0", hidden);
   }
   if (!hot && cache != nullptr) {
@@ -290,8 +291,9 @@ at::Tensor HiDreamO1DiT::forward(const at::Tensor &x, const at::Tensor &timestep
                                            config_.patch})
                              .permute({0, 3, 1, 4, 2, 5})
                              .reshape({B, config_.in_channels, H, W});
-  at::Tensor out = (x.to(at::kFloat) - x_pred_img.to(at::kFloat)) /
-                   sigma.view({B, 1, 1, 1}).clamp_min(1e-3);
+  at::Tensor out = draw::elt_div_f32(
+      draw::elt_sub_f32(x.to(at::kFloat), x_pred_img.to(at::kFloat)),
+      sigma.view({B, 1, 1, 1}).clamp_min(1e-3));
   dbg("dbg_out", out);
   return out;
 }

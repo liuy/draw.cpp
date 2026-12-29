@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <stdexcept>
 
+#include "elt.h"
 #include "ops.h"
 #include "sdpa_memeff.h"
 
@@ -200,7 +201,7 @@ at::Tensor VAE::dec_res_chain(const ResBlock &b, const at::Tensor &x, const std:
   h = vae_rms_norm(h, g5(b.g0), static_cast<double>(b.g0.numel()));
   emit(sink, p + ".residual.0", h);
   emit(sink, "in:" + p + ".residual.1", h);
-  h = at::silu(h);
+  h = draw::elt_silu(h);
   emit(sink, p + ".residual.1", h);
   emit(sink, "in:" + p + ".residual.2", h);
   h = dec_conv(b.c2, h, 1);
@@ -209,7 +210,7 @@ at::Tensor VAE::dec_res_chain(const ResBlock &b, const at::Tensor &x, const std:
   h = vae_rms_norm(h, g5(b.g3), static_cast<double>(b.g3.numel()));
   emit(sink, p + ".residual.3", h);
   emit(sink, "in:" + p + ".residual.4", h);
-  h = at::silu(h);
+  h = draw::elt_silu(h);
   emit(sink, p + ".residual.4", h);
   // residual.5 is Dropout(0): eval-mode identity, hooked like any module.
   emit(sink, "in:" + p + ".residual.5", h);
@@ -224,7 +225,7 @@ at::Tensor VAE::dec_res_chain(const ResBlock &b, const at::Tensor &x, const std:
     sc = dec_conv(b.shortcut, x, 0);
   }
   emit(sink, p + ".shortcut", sc);
-  h.add_(sc);
+  draw::elt_add_into(h, sc);
   return h;
 }
 
@@ -401,7 +402,7 @@ at::Tensor VAE::decode(const at::Tensor &z, const StageSink &sink) const {
                    static_cast<double>(head_gamma_.numel()));
   emit(sink, "decoder.head.0", x);
   emit(sink, "in:decoder.head.1", x);
-  x = at::silu(x);
+  x = draw::elt_silu(x);
   emit(sink, "decoder.head.1", x);
   emit(sink, "in:decoder.head.2", x);
   x = dec_conv(head_conv_, x, 1);
@@ -461,14 +462,14 @@ at::Tensor VAE::enc_res_chain(const ResBlock &b, const at::Tensor &x, const std:
   const auto g5 = [](const at::Tensor &g) { return g.reshape({1, g.numel(), 1, 1, 1}); };
   at::Tensor h = vae_rms_norm(x, g5(b.g0), static_cast<double>(b.g0.numel()));
   emit(sink, "op:" + p + ".residual.0", h);
-  h = at::silu(h);
+  h = draw::elt_silu(h);
   emit(sink, "op:" + p + ".residual.1", h);
   h = causal_conv(h, b.c2.w, b.c2.b.defined() ? std::optional<at::Tensor>(b.c2.b) : std::nullopt,
                   1);
   emit(sink, "op:" + p + ".residual.2", h);
   h = vae_rms_norm(h, g5(b.g3), static_cast<double>(b.g3.numel()));
   emit(sink, "op:" + p + ".residual.3", h);
-  h = at::silu(h);
+  h = draw::elt_silu(h);
   emit(sink, "op:" + p + ".residual.4", h);
   h = causal_conv(h, b.c6.w, b.c6.b.defined() ? std::optional<at::Tensor>(b.c6.b) : std::nullopt,
                   1);
@@ -482,7 +483,7 @@ at::Tensor VAE::enc_res_chain(const ResBlock &b, const at::Tensor &x, const std:
                      0);
     emit(sink, "op:" + p + ".shortcut", sc);
   }
-  h.add_(sc);
+  draw::elt_add_into(h, sc);
   return h;
 }
 
@@ -580,7 +581,7 @@ at::Tensor VAE::encode(const at::Tensor &image, const StageSink &sink) const {
   const auto g5 = [](const at::Tensor &g) { return g.reshape({1, g.numel(), 1, 1, 1}); };
   x = vae_rms_norm(x, g5(enc_head_gamma_), static_cast<double>(enc_head_gamma_.numel()));
   emit(sink, "op:encoder.head.0", x);
-  x = at::silu(x);
+  x = draw::elt_silu(x);
   emit(sink, "op:encoder.head.1", x);
   x = conv3(enc_head_conv_, x, 1, 1);
   emit(sink, "op:encoder.head.2", x);

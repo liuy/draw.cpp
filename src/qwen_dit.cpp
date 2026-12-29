@@ -16,6 +16,7 @@
 #include <nlohmann/json.hpp>
 
 #include "cudnn_sdpa.h"
+#include "elt.h"
 #include "lt.h"
 #include "ops.h"
 #include "sdpa_flash.h"
@@ -207,7 +208,7 @@ DiT::Sequence DiT::build_sequence(const at::Tensor &x, const at::Tensor &context
     // TextProjection.forward (model.py:37-38).
     at::Tensor c = context.to(x.options());
     at::Tensor normed = zero_centered_rms(c, txt_norm_w_, config_.eps);
-    return lt_linear(at::gelu(lt_linear(normed, txt_in_w_), "tanh"), txt_out_w_);
+    return lt_linear(draw::elt_gelu_tanh(lt_linear(normed, txt_in_w_)), txt_out_w_);
   }();
 
   // model.py:268-269: slots past the end of the text fall off the end of the sequence.
@@ -349,11 +350,12 @@ at::Tensor DiT::modulated_norm(const at::Tensor &x, const std::pair<at::Tensor, 
 
 at::Tensor DiT::gated_residual(const at::Tensor &x, const at::Tensor &y,
                                const std::pair<at::Tensor, at::Tensor> &gate, int64_t prefix_len) {
-  // _gated_residual (model.py:125-130).
-  at::Tensor out = at::addcmul(x, y, gate.second);
+  // _gated_residual (model.py:125-130). The elementwise kernel replaces ATen's
+  // addcmul (bitwise, the explicit-FMA branch).
+  at::Tensor out = draw::elt_addcmul(x, y, gate.second);
   if (prefix_len > 0) {
     out.slice(1, 0, prefix_len) =
-        at::addcmul(x.slice(1, 0, prefix_len), y.slice(1, 0, prefix_len), gate.first);
+        draw::elt_addcmul(x.slice(1, 0, prefix_len), y.slice(1, 0, prefix_len), gate.first);
   }
   return out;
 }
@@ -475,18 +477,18 @@ at::Tensor DiT::forward_impl(const at::Tensor &x, const at::Tensor &t, const at:
   at::Tensor temb_in = timestep_embedding(at::cat({tt, at::zeros({1}, tt.options())}).to(at::kFloat),
                                           256)
                            .to(dtype);
-  at::Tensor temb = lt_linear(at::silu(lt_linear(temb_in, time_lin1_w_)), time_lin2_w_);
+  at::Tensor temb = lt_linear(draw::elt_silu(lt_linear(temb_in, time_lin1_w_)), time_lin2_w_);
 
-  const auto mods = lt_linear(at::silu(temb), modulation_w_).chunk(4, -1);
+  const auto mods = lt_linear(draw::elt_silu(temb), modulation_w_).chunk(4, -1);
   const auto split_rows = [](const at::Tensor &p) {
     // model.py:108-110: the last row is the t = 0 modulation, the rest the sampled t.
     return std::make_pair(p.slice(0, p.size(0) - 1, p.size(0)).unsqueeze(1),
                           p.slice(0, 0, p.size(0) - 1).unsqueeze(1));
   };
   const std::pair<at::Tensor, at::Tensor> scale1 = split_rows(mods[0]);
-  const std::pair<at::Tensor, at::Tensor> gate1 = split_rows(mods[1].tanh());
+  const std::pair<at::Tensor, at::Tensor> gate1 = split_rows(draw::elt_tanh(mods[1]));
   const std::pair<at::Tensor, at::Tensor> scale2 = split_rows(mods[2]);
-  const std::pair<at::Tensor, at::Tensor> gate2 = split_rows(mods[3].tanh());
+  const std::pair<at::Tensor, at::Tensor> gate2 = split_rows(draw::elt_tanh(mods[3]));
   const at::Tensor zero = at::zeros_like(mods[0].slice(0, 0, 1).unsqueeze(1));
 
   const auto sync = [prof] { if (prof) at::cuda::device_synchronize(); };
@@ -581,7 +583,7 @@ at::Tensor DiT::forward_impl(const at::Tensor &x, const at::Tensor &t, const at:
   auto t_tail = tick();
   // LastLayer.forward (model.py:157-161): scale only, and only for the target rows; the
   // shift is zeros_like(scale[:1]) there — [1, 1, D], same rank as x, never a 4-D broadcast.
-  at::Tensor scale = lt_linear(at::silu(temb.slice(0, 0, temb.size(0) - 1)), norm_out_w_)
+  at::Tensor scale = lt_linear(draw::elt_silu(temb.slice(0, 0, temb.size(0) - 1)), norm_out_w_)
                          .unsqueeze(1);
   hidden = adaln(hidden.slice(1, out_prefix, hidden.size(1)), scale, at::zeros_like(scale),
                  config_.eps);

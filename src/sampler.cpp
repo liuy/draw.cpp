@@ -4,6 +4,8 @@
 
 #include <ATen/cuda/CUDAGeneratorImpl.h>
 
+#include "elt.h"
+
 #include <cmath>
 #include <stdexcept>
 
@@ -62,16 +64,19 @@ at::Tensor sample(const DenoiseFn &denoise, const at::Tensor &context_pos,
       const at::Tensor uncond_pred = denoise(x, sigma_hat, context_neg);
       // cfg_function (samplers.py:598): uncond + (cond - uncond) * scale, on the denoised
       // predictions rather than the raw model outputs.
-      denoised = uncond_pred + (cond_pred - uncond_pred) * cfg;
+      denoised = draw::elt_add(uncond_pred,
+                               draw::elt_mul_scalar_f32(draw::elt_sub_f32(cond_pred, uncond_pred),
+                                                        cfg));
     }
     // to_d (sampling.py:63-64): python divides by append_dims(sigma) - a broadcast CUDA
     // tensor - so each element takes a true fp32 division. Feeding a C++ double scalar
     // instead goes through ATen's div-by-CPU-scalar fold into a reciprocal multiply,
     // which rounds 1 ulp differently from step 4 onward (sigma 1.0 hides it; 1/x is
     // exact there), so the divisor is materialized as the same broadcast tensor.
-    const at::Tensor d = (x - denoised) /
-                         at::tensor({sigma_hat}, x.options()).view({1, 1, 1, 1});
-    x = x + d * (sigmas[i + 1] - sigma_hat);
+    const at::Tensor d =
+        draw::elt_div_f32(draw::elt_sub_f32(x, denoised),
+                          at::tensor({sigma_hat}, x.options()).view({1, 1, 1, 1}));
+    x = draw::elt_add(x, draw::elt_mul_scalar_f32(d, sigmas[i + 1] - sigma_hat));
   }
   return x;
 }
@@ -89,12 +94,15 @@ at::Tensor sample_batched(const PairDenoiseFn &denoise, const at::Tensor &noise,
     const auto [cond_pred, uncond_pred] = denoise(x, sigma_hat);
     // cfg_function (samplers.py:609), on the denoised predictions - apply_model already
     // folded CONST.calculate_denoised before the chunk split (model_base.py:271,335).
-    const at::Tensor denoised = uncond_pred + (cond_pred - uncond_pred) * cfg;
+    const at::Tensor denoised = draw::elt_add(
+        uncond_pred,
+        draw::elt_mul_scalar_f32(draw::elt_sub_f32(cond_pred, uncond_pred), cfg));
     // to_d's divisor is a broadcast CUDA tensor, not a C++ double scalar: the fold into a
     // reciprocal multiply rounds 1 ulp off from step 4 onward (see sample()).
-    const at::Tensor d = (x - denoised) /
-                         at::tensor({sigma_hat}, x.options()).view({1, 1, 1, 1});
-    x = x + d * (sigmas[i + 1] - sigma_hat);
+    const at::Tensor d =
+        draw::elt_div_f32(draw::elt_sub_f32(x, denoised),
+                          at::tensor({sigma_hat}, x.options()).view({1, 1, 1, 1}));
+    x = draw::elt_add(x, draw::elt_mul_scalar_f32(d, sigmas[i + 1] - sigma_hat));
   }
   return x;
 }
@@ -148,7 +156,8 @@ at::Tensor sample_lcm(
                                                               .device(device));
   const auto noise_scaling = [noise_scale](const at::Tensor &sigma, const at::Tensor &n,
                                            const at::Tensor &base) {
-    return sigma * (noise_scale * n) + at::rsub(sigma, 1.0) * base;
+    return draw::elt_add(draw::elt_mul_f32(sigma, draw::elt_mul_scalar_f32(n, noise_scale)),
+                         draw::elt_mul_f32(at::rsub(sigma, 1.0), base));
   };
   // default_noise_sampler (k_diffusion/sampling.py:78-88): one device generator, seeded
   // once, drawing every step's tensor in sequence.
@@ -167,7 +176,7 @@ at::Tensor sample_lcm(
                                         at::kFloat, std::nullopt, device, std::nullopt);
       if (clip_std > 0.0) {
         const at::Tensor clip_val = at::scalar_tensor(clip_std, x.options()) * step_noise.std();
-        step_noise = step_noise.clamp(-clip_val, clip_val);
+        step_noise = draw::elt_clamp_f32(step_noise, -clip_val, clip_val);
       }
       // s_noise == s_noise_end == 1.0 in the anchor workflow: the per-step lerp never
       // leaves the no-multiply branch (sampling.py:1147-1149).

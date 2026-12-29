@@ -12,6 +12,7 @@
 #include <utility>
 
 #include "lt.h"
+#include "elt.h"
 #include "ops.h"
 #include "sdpa_memeff.h"
 #include "quant.h"
@@ -394,12 +395,12 @@ void Qwen3VL8B::run_layer(TEPromptRun &run, const at::Tensor (&w)[7], int i) con
   // ATen fallback for shapes outside the vendored set).
   at::Tensor o = draw::sdpa_memeff(q, k, v, run.attn_mask, 0.0, false, std::nullopt, true);
   o = o.transpose(1, 2).reshape({1, run.total, int64_t{cfg_.heads} * cfg_.head_dim});
-  run.x = run.x + lt_linear(o, w[3]);
+  run.x = draw::elt_add(run.x, lt_linear(o, w[3]));
 
   h = rms(run.x, n.ln2, cfg_.norm_eps);
   at::Tensor gate = lt_linear(h, w[4]);
   at::Tensor up = lt_linear(h, w[5]);
-  run.x = run.x + lt_linear(at::silu(gate) * up, w[6]);
+  run.x = draw::elt_add(run.x, lt_linear(draw::elt_silu_mul(gate, up), w[6]));
 
   if (run.image && std::cmp_less(i, run.image->deepstack.size())) {
     run.x.index_add_(1, run.vision_rows, run.image->deepstack[i].to(device_).unsqueeze(0));
