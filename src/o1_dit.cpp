@@ -5,6 +5,8 @@
 // K/V cache instead of a causal full-sequence pass.
 #include "o1_dit.h"
 
+#include "compat.h"
+
 #include <cmath>
 #include <filesystem>
 #include <stdexcept>
@@ -37,12 +39,13 @@ void dbg(const std::string &name, const at::Tensor &t) {
     return true;
   }();
   (void)dir_ok;
-  save_safetensors(std::string(bisect_dir()) + "/" + name + ".safetensors",
-                   {{name, t.cpu().contiguous()}});
+  std::map<std::string, Tensor> dbg_out;
+  dbg_out.emplace(name, compat::from_aten(t.cpu().contiguous()));
+  save_safetensors(std::string(bisect_dir()) + "/" + name + ".safetensors", dbg_out);
 }
 
 at::Tensor load_bf16(const SafeFile &file, const std::string &key, at::Device device) {
-  return file.load(key).to(at::kBFloat16).contiguous().to(device);
+  return compat::to_aten(file.load(key)).to(at::kBFloat16).contiguous().to(device);
 }
 
 // comfy.ldm.modules.diffusionmodules.util.timestep_embedding: the mmdit flavor, no
@@ -72,14 +75,15 @@ HiDreamO1DiT::HiDreamO1DiT(const O1Config &config, at::Device device, const Safe
       }(),
               device, weights, VisionLoad::NativeBf16, config.mode) {
   const std::string lm = "model.language_model.";
-  embed_q_ = weights.load(lm + "embed_tokens.weight").to(device_);
-  embed_scale_ = weights.load(lm + "embed_tokens.weight_scale").to(at::kFloat).to(device_);
+  embed_q_ = compat::to_aten(weights.load(lm + "embed_tokens.weight")).to(device_);
+  embed_scale_ =
+      compat::to_aten(weights.load(lm + "embed_tokens.weight_scale")).to(at::kFloat).to(device_);
   final_norm_ = load_bf16(weights, lm + "norm.weight", device_);
-  t_in1_ = load_quant_linear(weights, "model.t_embedder1.mlp.0", device_, config_.mode);
-  t_in2_ = load_quant_linear(weights, "model.t_embedder1.mlp.2", device_, config_.mode);
-  x_proj1_ = load_quant_linear(weights, "model.x_embedder.proj1", device_, config_.mode);
-  x_proj2_ = load_quant_linear(weights, "model.x_embedder.proj2", device_, config_.mode);
-  final_ = load_quant_linear(weights, "model.final_layer2.linear", device_, config_.mode);
+  t_in1_ = load_quant_linear(weights, "model.t_embedder1.mlp.0", compat::from_aten_device(device_), config_.mode);
+  t_in2_ = load_quant_linear(weights, "model.t_embedder1.mlp.2", compat::from_aten_device(device_), config_.mode);
+  x_proj1_ = load_quant_linear(weights, "model.x_embedder.proj1", compat::from_aten_device(device_), config_.mode);
+  x_proj2_ = load_quant_linear(weights, "model.x_embedder.proj2", compat::from_aten_device(device_), config_.mode);
+  final_ = load_quant_linear(weights, "model.final_layer2.linear", compat::from_aten_device(device_), config_.mode);
 
   // llama.py's layer weight order: q, k, v, o, then the MLP trio.
   static constexpr const char *kLayerWeights[7] = {
@@ -89,13 +93,13 @@ HiDreamO1DiT::HiDreamO1DiT(const O1Config &config, at::Device device, const Safe
   for (int i = 0; i < config_.layers; i++) {
     const std::string p = lm + "layers." + std::to_string(i) + ".";
     Layer l;
-    l.q = load_quant_linear(weights, p + kLayerWeights[0], device_, config_.mode);
-    l.k = load_quant_linear(weights, p + kLayerWeights[1], device_, config_.mode);
-    l.v = load_quant_linear(weights, p + kLayerWeights[2], device_, config_.mode);
-    l.o = load_quant_linear(weights, p + kLayerWeights[3], device_, config_.mode);
-    l.gate = load_quant_linear(weights, p + kLayerWeights[4], device_, config_.mode);
-    l.up = load_quant_linear(weights, p + kLayerWeights[5], device_, config_.mode);
-    l.down = load_quant_linear(weights, p + kLayerWeights[6], device_, config_.mode);
+    l.q = load_quant_linear(weights, p + kLayerWeights[0], compat::from_aten_device(device_), config_.mode);
+    l.k = load_quant_linear(weights, p + kLayerWeights[1], compat::from_aten_device(device_), config_.mode);
+    l.v = load_quant_linear(weights, p + kLayerWeights[2], compat::from_aten_device(device_), config_.mode);
+    l.o = load_quant_linear(weights, p + kLayerWeights[3], compat::from_aten_device(device_), config_.mode);
+    l.gate = load_quant_linear(weights, p + kLayerWeights[4], compat::from_aten_device(device_), config_.mode);
+    l.up = load_quant_linear(weights, p + kLayerWeights[5], compat::from_aten_device(device_), config_.mode);
+    l.down = load_quant_linear(weights, p + kLayerWeights[6], compat::from_aten_device(device_), config_.mode);
     l.ln1 = load_bf16(weights, p + "input_layernorm.weight", device_);
     l.ln2 = load_bf16(weights, p + "post_attention_layernorm.weight", device_);
     l.qn = load_bf16(weights, p + "self_attn.q_norm.weight", device_);
@@ -166,7 +170,11 @@ at::Tensor HiDreamO1DiT::forward(const at::Tensor &x, const at::Tensor &timestep
   // The embedding keeps the checkpoint granularity like every int8 table: dequant in fp32,
   // then the stream's bf16 cast (model.py:163 .to(x.dtype)).
   at::Tensor inputs_embeds =
-      dequant_embedding(embed_q_, embed_scale_, ids, 256).to(at::kBFloat16).unsqueeze(0);
+      compat::to_aten(dequant_embedding(compat::from_aten(embed_q_),
+                                        compat::from_aten(embed_scale_),
+                                        compat::from_aten(ids), 256))
+          .to(at::kBFloat16)
+          .unsqueeze(0);
   dbg("dbg_embed", inputs_embeds);
 
   if (image_embeds.defined()) {
@@ -190,15 +198,17 @@ at::Tensor HiDreamO1DiT::forward(const at::Tensor &x, const at::Tensor &timestep
     at::Tensor t_freq =
         mmdit_timestep_embedding(at::rsub(sigma, 1.0).mul(1000.0), 256, 10000.0)
             .to(inputs_embeds.scalar_type());
-    at::Tensor t = t_in1_.forward(t_freq);
-    return t_in2_.forward(draw::elt_silu(t));
+    at::Tensor t = compat::to_aten(t_in1_.forward(compat::from_aten(t_freq)));
+    return compat::to_aten(t_in2_.forward(compat::from_aten(draw::elt_silu(t))));
   }();
   dbg("dbg_t_emb", t_emb);
   at::Tensor tms_mask = (ids == 151673).unsqueeze(-1);
   inputs_embeds = draw::elt_where(tms_mask, t_emb.unsqueeze(1), inputs_embeds);
   dbg("dbg_embed_tms", inputs_embeds);
 
-  at::Tensor vinputs_embedded = x_proj2_.forward(x_proj1_.forward(vinputs));
+  at::Tensor vinputs_embedded =
+      compat::to_aten(x_proj2_.forward(compat::from_aten(
+          compat::to_aten(x_proj1_.forward(compat::from_aten(vinputs))))));
   dbg("dbg_vemb", vinputs_embedded);
   inputs_embeds = draw::create_cat({inputs_embeds, vinputs_embedded}, 1);
   dbg("dbg_seq", inputs_embeds);
@@ -209,17 +219,19 @@ at::Tensor HiDreamO1DiT::forward(const at::Tensor &x, const at::Tensor &timestep
   rope_cfg.head_dim = config_.head_dim;
   rope_cfg.rope_theta = config_.rope_theta;
   rope_cfg.rope_dims = config_.rope_dims;
-  auto freqs = te_freqs_cis(position_ids.to(at::kFloat), rope_cfg);
-  at::Tensor cos = std::get<0>(freqs).to(at::kBFloat16);
-  at::Tensor sin = std::get<1>(freqs).to(at::kBFloat16);
-  at::Tensor neg_sin = std::get<2>(freqs).to(at::kBFloat16);
+  auto freqs = te_freqs_cis(compat::from_aten(position_ids.to(at::kFloat)), rope_cfg);
+  at::Tensor cos = compat::to_aten(std::get<0>(freqs)).to(at::kBFloat16);
+  at::Tensor sin = compat::to_aten(std::get<1>(freqs)).to(at::kBFloat16);
+  at::Tensor neg_sin = compat::to_aten(std::get<2>(freqs)).to(at::kBFloat16);
   dbg("dbg_cos", cos);
   if (hot) {
     cos = cos.slice(1, offset, cos.size(1));
     sin = sin.slice(1, offset, sin.size(1));
     neg_sin = neg_sin.slice(1, offset, neg_sin.size(1));
   }
-  at::Tensor matrix = te_rope_matrix(cos, sin, neg_sin);
+  at::Tensor matrix =
+      compat::to_aten(te_rope_matrix(compat::from_aten(cos), compat::from_aten(sin),
+                                     compat::from_aten(neg_sin)));
 
   at::Tensor hidden = hot ? inputs_embeds.slice(1, offset) : inputs_embeds;
   const int64_t seq = hidden.size(1);
@@ -228,15 +240,23 @@ at::Tensor HiDreamO1DiT::forward(const at::Tensor &x, const at::Tensor &timestep
   for (int i = 0; i < config_.layers; i++) {
     const Layer &l = layers_[i];
     at::Tensor h = norm_rms_norm(hidden, {hidden.size(-1)}, l.ln1, config_.norm_eps);
-    at::Tensor q = l.q.forward(h).view({B, seq, config_.heads, config_.head_dim}).transpose(1, 2);
+    at::Tensor q = compat::to_aten(l.q.forward(compat::from_aten(h)))
+                       .view({B, seq, config_.heads, config_.head_dim})
+                       .transpose(1, 2);
     at::Tensor k =
-        l.k.forward(h).view({B, seq, config_.kv_heads, config_.head_dim}).transpose(1, 2);
+        compat::to_aten(l.k.forward(compat::from_aten(h)))
+            .view({B, seq, config_.kv_heads, config_.head_dim})
+            .transpose(1, 2);
     at::Tensor v =
-        l.v.forward(h).view({B, seq, config_.kv_heads, config_.head_dim}).transpose(1, 2);
+        compat::to_aten(l.v.forward(compat::from_aten(h)))
+            .view({B, seq, config_.kv_heads, config_.head_dim})
+            .transpose(1, 2);
     q = norm_rms_norm(q, {config_.head_dim}, l.qn, config_.norm_eps);
     k = norm_rms_norm(k, {config_.head_dim}, l.kn, config_.norm_eps);
-    q = te_apply_rope_split_half1(q, matrix);
-    k = te_apply_rope_split_half1(k, matrix);
+    q = compat::to_aten(te_apply_rope_split_half1(compat::from_aten(q),
+                                                  compat::from_aten(matrix)));
+    k = compat::to_aten(te_apply_rope_split_half1(compat::from_aten(k),
+                                                  compat::from_aten(matrix)));
 
     // llama.py:941-955 via model.py's (K_i, V_i, cache_len) tuple: the prefix is cat'ed
     // ahead of the fresh rows (a new tensor each layer, like the reference).
@@ -256,7 +276,7 @@ at::Tensor HiDreamO1DiT::forward(const at::Tensor &x, const at::Tensor &timestep
       dbg("dbg_attn0", o_raw);
     }
     at::Tensor o = o_raw.transpose(1, 2).reshape({B, seq, int64_t{config_.heads} * config_.head_dim});
-    at::Tensor attn_out = l.o.forward(o);
+    at::Tensor attn_out = compat::to_aten(l.o.forward(compat::from_aten(o)));
     if (i == 0) dbg("dbg_attn_out0", attn_out);
     hidden = draw::elt_add(hidden, attn_out);
 
@@ -265,8 +285,10 @@ at::Tensor HiDreamO1DiT::forward(const at::Tensor &x, const at::Tensor &timestep
     // block without a prefetch queue, so the CombinedLinear stays unprepared): silu(gate)
     // * up in bf16, then down as a plain int8 linear - the fused-swiglu and split-gate/up
     // paths compute the same value chain, and this shape runs the split one.
-    at::Tensor act = draw::elt_silu_mul(l.gate.forward(h), l.up.forward(h));
-    at::Tensor mlp_out = l.down.forward(act);
+    at::Tensor act = draw::elt_silu_mul(
+        compat::to_aten(l.gate.forward(compat::from_aten(h))),
+        compat::to_aten(l.up.forward(compat::from_aten(h))));
+    at::Tensor mlp_out = compat::to_aten(l.down.forward(compat::from_aten(act)));
     if (i == 0) {
       dbg("dbg_mlp_act0", act);
       dbg("dbg_mlp_out0", mlp_out);
@@ -285,7 +307,8 @@ at::Tensor HiDreamO1DiT::forward(const at::Tensor &x, const at::Tensor &timestep
   // the cached prefix.
   at::Tensor target_hidden = hidden.slice(1, txt_len - offset, txt_len - offset + tgt);
   dbg("dbg_target", target_hidden);
-  at::Tensor x_pred_tgt = final_.forward(target_hidden);
+  at::Tensor x_pred_tgt =
+      compat::to_aten(final_.forward(compat::from_aten(target_hidden)));
   dbg("dbg_pred", x_pred_tgt);
 
   // model.py:306-310: unpatchify in bf16, then the fp32 velocity subtraction.

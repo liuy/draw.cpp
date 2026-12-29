@@ -1,6 +1,5 @@
 // Ported from ComfyUI comfy/text_encoders/qwen_image21.py + qwen3vl.py (GPL-3.0).
 #include "text_encode.h"
-#include "create.h"
 
 #include <algorithm>
 
@@ -111,7 +110,7 @@ std::vector<int32_t> o1_tokenize(const Qwen2Tokenizer &tok, const std::string &t
   return ids;
 }
 
-at::Tensor o1_position_ids(int64_t txt_len, int64_t h_p, int64_t w_p, at::Device device) {
+Tensor o1_position_ids(int64_t txt_len, int64_t h_p, int64_t w_p, Device device) {
   // utils.py get_rope_index_fix_point, the T2I branch: the text run covers indices
   // [0, txt_len) (ed is the FIRST <|image_pad|> at txt_len + 1, minus the skipped
   // <|vision_start|>), then the image grid covers [txt_len, txt_len + h_p*w_p) - the
@@ -119,23 +118,23 @@ at::Tensor o1_position_ids(int64_t txt_len, int64_t h_p, int64_t w_p, at::Device
   // == len(input_tokens) exactly).
   const int64_t image_len = h_p * w_p;
   const int64_t total = txt_len + image_len;
-  at::Tensor ids = draw::create_empty({3, total}, at::TensorOptions().dtype(at::kLong).device(device));
-  ids.slice(1, 0, txt_len) = draw::create_arange(txt_len, at::TensorOptions().dtype(at::kLong)
-                                                              .device(device))
-                                 .unsqueeze(0)
-                                 .expand({3, txt_len});
+  Tensor ids = empty({3, total}, TensorOptions().dtype_(kLong).device_(device));
+  ids.slice(1, 0, txt_len)
+      .copy_(arange(txt_len, TensorOptions().dtype_(kLong).device_(device))
+                  .unsqueeze(0)
+                  .expand({3, txt_len}));
   // The image segment: stack([t, h, w]) + fix_point (4096) + st_idx (0); t sits at 0.
-  at::Tensor h_index = draw::create_arange(h_p, at::TensorOptions().dtype(at::kLong).device(device))
-                           .view({-1, 1})
-                           .expand({h_p, w_p})
-                           .reshape(-1);
-  at::Tensor w_index = draw::create_arange(w_p, at::TensorOptions().dtype(at::kLong).device(device))
-                           .view({1, -1})
-                           .expand({h_p, w_p})
-                           .reshape(-1);
+  Tensor h_index = arange(h_p, TensorOptions().dtype_(kLong).device_(device))
+                       .view({-1, 1})
+                       .expand({h_p, w_p})
+                       .reshape(-1);
+  Tensor w_index = arange(w_p, TensorOptions().dtype_(kLong).device_(device))
+                       .view({1, -1})
+                       .expand({h_p, w_p})
+                       .reshape(-1);
   ids.slice(1, txt_len, total).select(0, 0).fill_(4096);
-  ids.slice(1, txt_len, total).select(0, 1) = h_index + 4096;
-  ids.slice(1, txt_len, total).select(0, 2) = w_index + 4096;
+  ids.slice(1, txt_len, total).select(0, 1).copy_(h_index + static_cast<double>(4096));
+  ids.slice(1, txt_len, total).select(0, 2).copy_(w_index + static_cast<double>(4096));
   return ids;
 }
 
@@ -151,8 +150,8 @@ std::vector<int32_t> o1_tokenize_ref(const Qwen2Tokenizer &tok, const std::strin
   return out;
 }
 
-at::Tensor o1_position_ids_ref(int64_t txt_len, int64_t vit_gh, int64_t vit_gw, int64_t h_p,
-                               int64_t w_p, int64_t ref_hp, int64_t ref_wp, at::Device device) {
+Tensor o1_position_ids_ref(int64_t txt_len, int64_t vit_gh, int64_t vit_gw, int64_t h_p,
+                           int64_t w_p, int64_t ref_hp, int64_t ref_wp, Device device) {
   // get_rope_index_fix_point over the spliced sequence (skip_vision_start = [0, 1, 1]):
   // entries follow tokens in order, one per <|image_pad|>-expanded row.
   const int64_t n_vit = vit_gh * vit_gw;
@@ -162,39 +161,38 @@ at::Tensor o1_position_ids_ref(int64_t txt_len, int64_t vit_gh, int64_t vit_gw, 
   const int64_t tgt = h_p * w_p;
   const int64_t rl = ref_hp * ref_wp;
   const int64_t total = txt_len + tgt + rl;
-  const auto opts = at::TensorOptions().dtype(at::kLong).device(device);
-  at::Tensor ids = draw::create_empty({3, total}, opts);
+  const TensorOptions opts = TensorOptions().dtype_(kLong).device_(device);
+  Tensor ids = empty({3, total}, opts);
 
   // Text [0, 4): the prefix plus <|vision_start|> (skip=0 keeps it out of the grid).
-  ids.slice(1, 0, 4) = draw::create_arange(4, opts).unsqueeze(0).expand({3, 4});
+  ids.slice(1, 0, 4).copy_(arange(4, opts).unsqueeze(0).expand({3, 4}));
   // ViT grid [4, 4 + n_vit): +text_len(4) + st_idx(0), row-major.
-  at::Tensor vh = draw::create_arange(vit_gh, opts).view({-1, 1}).expand({vit_gh, vit_gw}).reshape(-1);
-  at::Tensor vw = draw::create_arange(vit_gw, opts).view({1, -1}).expand({vit_gh, vit_gw}).reshape(-1);
+  Tensor vh = arange(vit_gh, opts).view({-1, 1}).expand({vit_gh, vit_gw}).reshape(-1);
+  Tensor vw = arange(vit_gw, opts).view({1, -1}).expand({vit_gh, vit_gw}).reshape(-1);
   ids.slice(1, 4, 4 + n_vit).select(0, 0).fill_(4);
-  ids.slice(1, 4, 4 + n_vit).select(0, 1) = vh + 4;
-  ids.slice(1, 4, 4 + n_vit).select(0, 2) = vw + 4;
+  ids.slice(1, 4, 4 + n_vit).select(0, 1).copy_(vh + static_cast<double>(4));
+  ids.slice(1, 4, 4 + n_vit).select(0, 2).copy_(vw + static_cast<double>(4));
   // Text [4 + n_vit, txt_len): vend + suffix, restarting at max(ViT grid) + 4.
-  ids.slice(1, 4 + n_vit, txt_len) =
-      (draw::create_arange(m, opts) + (g + 4)).unsqueeze(0).expand({3, m});
+  ids.slice(1, 4 + n_vit, txt_len).copy_((arange(m, opts) + static_cast<double>(g + 4)).unsqueeze(0).expand({3, m}));
   // Target grid [txt_len, txt_len + tgt): the fix point lands the image at +4096
   // regardless of st_idx (fp = 4096 - st_idx, image = stack + fp + st_idx).
-  at::Tensor th = draw::create_arange(h_p, opts).view({-1, 1}).expand({h_p, w_p}).reshape(-1);
-  at::Tensor tw = draw::create_arange(w_p, opts).view({1, -1}).expand({h_p, w_p}).reshape(-1);
+  Tensor th = arange(h_p, opts).view({-1, 1}).expand({h_p, w_p}).reshape(-1);
+  Tensor tw = arange(w_p, opts).view({1, -1}).expand({h_p, w_p}).reshape(-1);
   ids.slice(1, txt_len, txt_len + tgt).select(0, 0).fill_(4096);
-  ids.slice(1, txt_len, txt_len + tgt).select(0, 1) = th + 4096;
-  ids.slice(1, txt_len, txt_len + tgt).select(0, 2) = tw + 4096;
+  ids.slice(1, txt_len, txt_len + tgt).select(0, 1).copy_(th + static_cast<double>(4096));
+  ids.slice(1, txt_len, txt_len + tgt).select(0, 2).copy_(tw + static_cast<double>(4096));
   // Ref patch stream [txt_len + tgt, total): st_idx = 4096 + max(target grid) (the
   // previous segment's max + 1), empty text run in between.
   const int64_t off = 4096 + std::max(h_p, w_p);
-  at::Tensor rh = draw::create_arange(ref_hp, opts).view({-1, 1}).expand({ref_hp, ref_wp}).reshape(-1);
-  at::Tensor rw = draw::create_arange(ref_wp, opts).view({1, -1}).expand({ref_hp, ref_wp}).reshape(-1);
-  ids.slice(1, txt_len + tgt, total).select(0, 0).fill_(off);
-  ids.slice(1, txt_len + tgt, total).select(0, 1) = rh + off;
-  ids.slice(1, txt_len + tgt, total).select(0, 2) = rw + off;
+  Tensor rh = arange(ref_hp, opts).view({-1, 1}).expand({ref_hp, ref_wp}).reshape(-1);
+  Tensor rw = arange(ref_wp, opts).view({1, -1}).expand({ref_hp, ref_wp}).reshape(-1);
+  ids.slice(1, txt_len + tgt, total).select(0, 0).fill_(static_cast<double>(off));
+  ids.slice(1, txt_len + tgt, total).select(0, 1).copy_(rh + static_cast<double>(off));
+  ids.slice(1, txt_len + tgt, total).select(0, 2).copy_(rw + static_cast<double>(off));
   return ids;
 }
 
-at::Tensor flux3_context(const TEOutput &out) {
+Tensor flux3_context(const TEOutput &out) {
   return out.prelayers.movedim(1, 2).flatten(2);
 }
 

@@ -14,9 +14,11 @@
 
 #include <cublasLt.h>
 
+#include "compat.h"
 #include "kernels.h"
 #include "create.h"
 #include "lt.h"
+#include "tensor.h"
 
 #include <cfloat>
 
@@ -30,7 +32,21 @@
 #include <nlohmann/json.hpp>
 
 namespace draw {
+
+// Body-side internals over the ATen types the GEMM work was verified against;
+// declared ahead of the public wrappers that hand-draw-to-aten into them.
+at::Tensor int8_mm_impl(const at::Tensor &a, const at::Tensor &bT);
+at::Tensor scaled_mm_bf16_impl(const at::Tensor &a, const at::Tensor &w,
+                               const at::Tensor &a_scale, const at::Tensor &w_scale, int config);
+at::Tensor int8_gemm_lt_impl(const at::Tensor &a, const at::Tensor &w);
+
 namespace {
+
+// Body-side shims: the GEMM internals stay on the ATen types they were
+// verified against; the public surface is the fat Tensor.
+at::Tensor A(const Tensor &t) { return compat::to_aten(t); }
+Tensor DA(const at::Tensor &t) { return compat::from_aten(t); }
+
 
 // int8_utils.py:16-18: a regular Hadamard size must be a power of four, at least 4.
 void check_hadamard_size(int size) {
@@ -108,17 +124,15 @@ at::Tensor pad_cols(const at::Tensor &t, int64_t cols) {
 
 }  // namespace
 
-at::Tensor hadamard(int n, at::Device device) {
-  return hadamard(n, device, at::kFloat);
-}
+Tensor hadamard(int n, Device device) { return hadamard(n, device, DType::Float); }
 
-at::Tensor hadamard(int n, at::Device device, at::ScalarType dtype) {
+Tensor hadamard(int n, Device device, DType dtype) {
   check_hadamard_size(n);
-  const auto key = std::make_tuple(n, static_cast<int8_t>(device.type()),
-                                   static_cast<int8_t>(device.index()), static_cast<int8_t>(dtype));
+  const auto key = std::make_tuple(n, static_cast<int8_t>(device.type),
+                                   static_cast<int8_t>(device.index), static_cast<int8_t>(dtype));
   auto &cache = hadamard_cache();
   const auto it = cache.find(key);
-  if (it != cache.end()) return it->second;
+  if (it != cache.end()) return DA(it->second);
 
   // int8_utils.py:24-36: H4 kroned up to size, then divided by sqrt(size). Every entry is
   // +-1/sqrt(n), which is exact in both fp32 and bf16 for n a power of four, so building in
@@ -127,27 +141,27 @@ at::Tensor hadamard(int n, at::Device device, at::ScalarType dtype) {
   at::Tensor h = h4;
   for (int size = 4; size < n; size *= 4) h = at::kron(h, h4);
   h = h / std::sqrt(static_cast<double>(n));
-  h = h.to(dtype).to(device).contiguous();
+  h = h.to(compat::to_aten_dtype(dtype)).to(compat::to_aten_device(device)).contiguous();
   cache[key] = h;
-  return h;
+  return DA(h);
 }
 
-at::Tensor hadamard_t(int n, at::Device device, at::ScalarType dtype) {
+Tensor hadamard_t(int n, Device device, DType dtype) {
   // The fused swiglu kernel walks the Hadamard by columns (its B fragments pair
   // consecutive k values of one output column), so it wants [n][k]; cached like hadamard().
-  const auto key = std::make_tuple(n, static_cast<int8_t>(device.type()),
-                                   static_cast<int8_t>(device.index()), static_cast<int8_t>(dtype));
+  const auto key = std::make_tuple(n, static_cast<int8_t>(device.type),
+                                   static_cast<int8_t>(device.index), static_cast<int8_t>(dtype));
   // Same never-destroyed static as hadamard_cache(): its CUDA tensors must not be
   // cudaFreed during exit teardown ("driver shutting down").
   static auto *const cache = new std::map<std::tuple<int, int8_t, int8_t, int8_t>, at::Tensor>;
   const auto it = cache->find(key);
-  if (it != cache->end()) return it->second;
-  at::Tensor ht = hadamard(n, device, dtype).t().contiguous();
+  if (it != cache->end()) return DA(it->second);
+  at::Tensor ht = A(hadamard(n, device, dtype)).t().contiguous();
   (*cache)[key] = ht;
-  return ht;
+  return DA(ht);
 }
 
-at::Tensor rotate_act(const at::Tensor &x, const at::Tensor &h) {
+Tensor rotate_act(const Tensor &x, const Tensor &h) {
   const int64_t g = h.size(0);
   const int64_t features = x.size(-1);
   if (features % g != 0) {
@@ -155,11 +169,13 @@ at::Tensor rotate_act(const at::Tensor &x, const at::Tensor &h) {
                              std::to_string(g));
   }
   // int8_utils.py:56-74: reshape to (-1, groups, g) and matmul by h, in x's dtype.
-  at::Tensor grouped = x.reshape({-1, features / g, g});
-  return lt_matmul(grouped, h.to(grouped.dtype())).reshape(x.sizes());
+  at::Tensor xa = A(x), ha = A(h);
+  at::Tensor grouped = xa.reshape({-1, features / g, g});
+  return DA(lt_matmul(grouped, ha.to(grouped.dtype())).reshape(xa.sizes()));
 }
 
-std::pair<at::Tensor, at::Tensor> quant_rowwise(const at::Tensor &x) {
+std::pair<Tensor, Tensor> quant_rowwise(const Tensor &x_pub) {
+  const at::Tensor x = A(x_pub);
   // quantization.py:873-876. max(|row|) equals max(|row min|, |row max|) because abs is
   // exact in this dtype, so one aminmax reduction replaces abs()+amax() and their two
   // extra full-tensor passes without moving a single value.
@@ -176,10 +192,14 @@ std::pair<at::Tensor, at::Tensor> quant_rowwise(const at::Tensor &x) {
   at::Tensor t = x / s_math;
   t.round_();
   t.clamp_(-128.0, 127.0);
-  return {t.to(at::kChar), scale};
+  return {DA(t.to(at::kChar)), DA(scale)};
 }
 
-at::Tensor int8_mm(const at::Tensor &a, const at::Tensor &bT) {
+Tensor int8_mm(const Tensor &a, const Tensor &bT) {
+  return DA(int8_mm_impl(A(a), A(bT)));
+}
+
+at::Tensor int8_mm_impl(const at::Tensor &a, const at::Tensor &bT) {
   TORCH_CHECK(a.dim() == 2 && bT.dim() == 2, "int8_mm needs 2D inputs");
   TORCH_CHECK(a.scalar_type() == at::kChar && bT.scalar_type() == at::kChar, "int8_mm needs int8");
   // quantization.py:750-783.
@@ -375,7 +395,7 @@ double time_scaled(int config, const at::Tensor &a, const at::Tensor &w, const a
   const int64_t m = a.size(0), k = a.size(1), n = w.size(0);
   const auto run = [&]() -> bool {
     if (config < 0) {
-      at::Tensor acc = int8_gemm_lt(a, w);
+      at::Tensor acc = int8_gemm_lt_impl(a, w);
       draw_rescale_int32(acc.const_data_ptr(), xs.const_data_ptr(), ws.const_data_ptr(),
                          out.data_ptr(), m * n, n, stream);
       return true;
@@ -407,8 +427,13 @@ double time_scaled(int config, const at::Tensor &a, const at::Tensor &w, const a
 
 }  // namespace
 
-at::Tensor scaled_mm_bf16(const at::Tensor &a, const at::Tensor &w, const at::Tensor &a_scale,
-                          const at::Tensor &w_scale, int config) {
+Tensor scaled_mm_bf16(const Tensor &a, const Tensor &w, const Tensor &a_scale,
+                      const Tensor &w_scale, int config) {
+  return DA(scaled_mm_bf16_impl(A(a), A(w), A(a_scale), A(w_scale), config));
+}
+
+at::Tensor scaled_mm_bf16_impl(const at::Tensor &a, const at::Tensor &w, const at::Tensor &a_scale,
+                               const at::Tensor &w_scale, int config) {
   TORCH_CHECK(a.dim() == 2 && w.dim() == 2, "scaled_mm_bf16 needs 2D inputs");
   TORCH_CHECK(a.scalar_type() == at::kChar && w.scalar_type() == at::kChar,
               "scaled_mm_bf16 needs int8 operands");
@@ -451,7 +476,7 @@ at::Tensor scaled_mm_bf16(const at::Tensor &a, const at::Tensor &w, const at::Te
   }
 
   if (config < 0) {
-    at::Tensor acc = int8_gemm_lt(a, w);
+    at::Tensor acc = int8_gemm_lt_impl(a, w);
     draw_rescale_int32(acc.const_data_ptr(), xs.const_data_ptr(), ws.const_data_ptr(),
                        out.data_ptr(), m * n, n, at::cuda::getCurrentCUDAStream());
   } else {
@@ -463,14 +488,18 @@ at::Tensor scaled_mm_bf16(const at::Tensor &a, const at::Tensor &w, const at::Te
   return out;
 }
 
-at::Tensor int8_gemm_lt(const at::Tensor &a, const at::Tensor &w) {
+Tensor int8_gemm_lt(const Tensor &a, const Tensor &w) {
+  return DA(int8_gemm_lt_impl(A(a), A(w)));
+}
+
+at::Tensor int8_gemm_lt_impl(const at::Tensor &a, const at::Tensor &w) {
   TORCH_CHECK(a.dim() == 2 && w.dim() == 2, "int8_gemm_lt needs 2D inputs");
   TORCH_CHECK(a.scalar_type() == at::kChar && w.scalar_type() == at::kChar,
               "int8_gemm_lt needs int8");
   TORCH_CHECK(a.size(1) == w.size(1), "K mismatch between activation and weight");
   if (!a.is_cuda()) {
     // CPU keeps the plain ATen path: exact, and small shapes never justify the LT setup.
-    return int8_mm(a, w.t().contiguous());
+    return int8_mm_impl(a, w.t().contiguous());
   }
   TORCH_CHECK(a.is_contiguous() && w.is_contiguous(), "int8_gemm_lt needs contiguous inputs");
 
@@ -491,35 +520,34 @@ at::Tensor int8_gemm_lt(const at::Tensor &a, const at::Tensor &w) {
       lt_matmul(padded, k, n, apad.const_data_ptr(), w.const_data_ptr(), out.data_ptr());
       return out.slice(0, 0, m);
     } catch (const std::runtime_error &) {
-      return int8_mm(a, w.t().contiguous());
+      return int8_mm_impl(a, w.t().contiguous());
     }
   }
 }
 
-at::Tensor dequant_convrot_weight(const at::Tensor &q, const at::Tensor &scale, int group,
-                                  at::ScalarType out) {
+Tensor dequant_convrot_weight(const Tensor &q, const Tensor &scale, int group, DType out) {
   // quantization.py:916-919: dequantize in fp32, then _rotate_weight, which multiplies by h.T.
-  at::Tensor w = q.to(at::kFloat) * scale.to(at::kFloat);
+  at::Tensor w = A(q).to(at::kFloat) * A(scale).to(at::kFloat);
   const int64_t n = w.size(0);
   const int64_t k = w.size(1);
   if (k % group != 0) {
     throw std::runtime_error("in_features " + std::to_string(k) + " not divisible by group size " +
                              std::to_string(group));
   }
-  at::Tensor h = hadamard(group, w.device(), at::kFloat);
+  at::Tensor h = A(hadamard(group, compat::from_aten_device(w.device()), DType::Float));
   w = lt_matmul(w.reshape({n, k / group, group}), h.t()).reshape({n, k});
-  return w.to(out);
+  return DA(w.to(compat::to_aten_dtype(out)));
 }
 
-at::Tensor dequant_embedding(const at::Tensor &q, const at::Tensor &scale, const at::Tensor &ids,
-                             int group) {
+Tensor dequant_embedding(const Tensor &q, const Tensor &scale, const Tensor &ids, int group) {
+  at::Tensor qa = A(q), sa = A(scale), ida = A(ids);
   // quantization.py:942-964: gather first, then scale, then un-rotate only the gathered rows.
   // ATen's C++ embedding takes (weight, indices), the reverse of F.embedding(indices, weight).
-  at::Tensor x = draw::create_embedding(q, ids).to(at::kFloat);
-  if (scale.dim() >= 2) {
-    x = x * draw::create_embedding(scale, ids).to(at::kFloat);
+  at::Tensor x = draw::create_embedding(qa, ida).to(at::kFloat);
+  if (sa.dim() >= 2) {
+    x = x * draw::create_embedding(sa, ida).to(at::kFloat);
   } else {
-    x = x * scale.to(at::kFloat);
+    x = x * sa.to(at::kFloat);
   }
   if (group > 0) {
     const int64_t dim = x.size(-1);
@@ -527,10 +555,10 @@ at::Tensor dequant_embedding(const at::Tensor &q, const at::Tensor &scale, const
       throw std::runtime_error("embedding dim " + std::to_string(dim) +
                                " not divisible by group size " + std::to_string(group));
     }
-    at::Tensor h = hadamard(group, x.device(), at::kFloat);
+    at::Tensor h = A(hadamard(group, compat::from_aten_device(x.device()), DType::Float));
     x = lt_matmul(x.reshape({-1, dim / group, group}), h.t()).reshape(x.sizes());
   }
-  return x;
+  return DA(x);
 }
 
 QuantLinear pack_qkv(const QuantLinear &q, const QuantLinear &k, const QuantLinear &v) {
@@ -541,24 +569,24 @@ QuantLinear pack_qkv(const QuantLinear &q, const QuantLinear &k, const QuantLine
   QuantLinear out;
   out.group = q.group;
   out.mode = QuantMode::INT8_MM;
-  out.w = draw::create_cat({q.w, k.w, v.w}, 0).contiguous();
-  out.w_scale = draw::create_cat({q.w_scale, k.w_scale, v.w_scale}, 0).contiguous();
+  out.w = cat({q.w, k.w, v.w}, 0).contiguous();
+  out.w_scale = cat({q.w_scale, k.w_scale, v.w_scale}, 0).contiguous();
   return out;
 }
 
-at::Tensor swiglu(const at::Tensor &x) {
+Tensor swiglu(const Tensor &x) {
   // _activations.py:44-46: the last dimension carries [gate | up].
-  const auto halves = draw::create_chunk(x, 2, -1);
-  return at::silu(halves[0]).mul_(halves[1]);
+  const auto halves = A(x).chunk(2, -1);
+  return DA(at::silu(halves[0]).mul_(halves[1]));
 }
 
-at::Tensor QuantLinear::forward(const at::Tensor &x) const {
+Tensor QuantLinear::forward(const Tensor &x) const {
   const int64_t n = w.size(0);
   const int64_t k = w.size(1);
   // The bias enters after the bf16 rescale in the reference's own dtype (int8_linear's
   // tail add), so the int8 branches below funnel through this one call site. DEQUANT's
   // reference is a plain linear instead: its bias rides inside the addmm.
-  const auto finish = [this](at::Tensor out) {
+  const auto finish = [this](Tensor out) {
     if (bias.defined())
       out = out + bias.reshape({1, -1});
     return out;
@@ -567,55 +595,57 @@ at::Tensor QuantLinear::forward(const at::Tensor &x) const {
   if (mode == QuantMode::DEQUANT) {
     // full_precision_mm (comfy.ops cast_bias_weight) dequantizes and runs one
     // F.linear: handing the bias to both the linear and finish() would add it twice.
-    at::Tensor w_d = w_deq.to(x.dtype());
-    return lt_linear(x, w_d, bias.defined() ? bias.to(x.dtype()) : at::Tensor());
+    Tensor w_d = w_deq.to(x.scalar_type());
+    return DA(lt_linear(A(x), A(w_d),
+                        bias.defined() ? A(bias.to(x.scalar_type())) : at::Tensor()));
   }
   // The fused CUDA kernels read bf16 payloads; anything else stays on the ATen chain,
   // same guard as forward_swiglu.
-  if (!x.is_cuda() || x.scalar_type() != at::kBFloat16) {
-    at::Tensor x_rot = rotate_act(x.reshape({-1, k}), hadamard(group, x.device(), x.scalar_type()));
-
+  if (!x.is_cuda() || x.scalar_type() != DType::BFloat16) {
+    Tensor x_rot = rotate_act(x.reshape({-1, k}),
+                              hadamard(group, x.device(), x.scalar_type()));
     auto [q, x_scale] = quant_rowwise(x_rot);
-    at::Tensor result = int8_gemm_lt(q, w);
-    at::Tensor out = (result.to(at::kFloat) * (x_scale * w_scale.reshape({1, -1}))).to(x.dtype());
+    Tensor result = int8_gemm_lt(q, w);
+    Tensor out = (result.to(DType::Float) * (x_scale * w_scale.reshape({1, -1})))
+                     .to(x.scalar_type());
     std::vector<int64_t> out_shape = x.sizes().vec();
     out_shape.back() = n;
-    return finish(out.reshape(out_shape));
+    return finish(out.reshape(IntArrayRef(out_shape)));
   }
 
   // int8_linear (quantization.py:1036-1042): rotate the activation into the weight's basis.
-  at::Tensor x2d = x.reshape({-1, k});
-  if (x2d.size(0) == 0) return x2d.reshape({-1, n}).to(x.dtype());
+  Tensor x2d = x.reshape({-1, k});
+  if (x2d.size(0) == 0) return x2d.reshape({-1, n}).to(x.scalar_type());
 
   const int64_t m = x2d.size(0);
-  at::Tensor q = draw::create_empty({m, k}, x.options().dtype(at::kChar));
-  at::Tensor x_scale = draw::create_empty({m, 1}, x.options().dtype(at::kFloat));
+  Tensor q = empty({m, k}, TensorOptions().dtype_(DType::Char).device_(x.device()));
+  Tensor x_scale = empty({m, 1}, TensorOptions().dtype_(DType::Float).device_(x.device()));
   // The fused kernels compute the identical value sequence in one pass where the ATen
   // chain would spend several; test_quant.cpp pins them bitwise to that chain. The
   // rescale rides in the GEMM epilogue when the autotuned backend wins that way.
   // Same mma-order guard as forward_swiglu: below m*groups ~ 4096 cuBLAS switches the
   // rotate bmm to a different reduction order and the fused kernel stops matching.
   const bool fused_rotate_safe = m * (k / group) >= 4096;
-  if (fused_rotate_safe && k == 4096 && group == 256 && x.is_contiguous() && w.is_contiguous() &&
-      cuda_has_bf16_mma(x.device().index())) {
+  if (fused_rotate_safe && k == 4096 && group == 256 && x.is_contiguous() &&
+      w.is_contiguous() && cuda_has_bf16_mma(static_cast<c10::DeviceIndex>(x.device().index))) {
     draw_rotate_quant_fused(x2d.const_data_ptr(),
-                            hadamard_t(group, x.device(), x.scalar_type()).const_data_ptr(),
+                            A(hadamard_t(group, x.device(), x.scalar_type())).const_data_ptr(),
                             q.data_ptr(), x_scale.data_ptr(), m,
                             at::cuda::getCurrentCUDAStream());
   } else {
-    at::Tensor x_rot = rotate_act(x2d, hadamard(group, x.device(), x.scalar_type()));
+    Tensor x_rot = rotate_act(x2d, hadamard(group, x.device(), x.scalar_type()));
     draw_quant_rowwise(x_rot.const_data_ptr(), q.data_ptr(), x_scale.data_ptr(), m, k,
                        at::cuda::getCurrentCUDAStream());
   }
-  at::Tensor out = scaled_mm_bf16(q, w, x_scale, w_scale);
+  Tensor out = scaled_mm_bf16(q, w, x_scale, w_scale);
 
   std::vector<int64_t> out_shape = x.sizes().vec();
   out_shape.back() = n;
-  return finish(out.reshape(out_shape));
+  return finish(out.reshape(IntArrayRef(out_shape)));
 }
 
-at::Tensor QuantLinear::forward_swiglu(const at::Tensor &x) const {
-  if (!x.is_cuda() || x.scalar_type() != at::kBFloat16) return forward(swiglu(x));
+Tensor QuantLinear::forward_swiglu(const Tensor &x) const {
+  if (!x.is_cuda() || x.scalar_type() != DType::BFloat16) return forward(swiglu(x));
 
   // SwiGLUFeedForward.forward (model.py:62-64): the activation rides in one kernel, then
   // the ordinary rotate -> quantize -> GEMM -> rescale. The fused kernel covers the
@@ -625,12 +655,12 @@ at::Tensor QuantLinear::forward_swiglu(const at::Tensor &x) const {
   const int64_t n = w.size(0), k = w.size(1);
   TORCH_CHECK(x.size(-1) == 2 * k, "forward_swiglu needs [gate | up] rows of width 2K");
   const int64_t m = x.numel() / (2 * k);
-  at::Tensor x2d = x.reshape({m, 2 * k});
-  if (m == 0) return x2d.reshape({-1, n}).to(x.dtype());
+  Tensor x2d = x.reshape({m, 2 * k});
+  if (m == 0) return x2d.reshape({-1, n}).to(x.scalar_type());
 
   const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
-  at::Tensor q = draw::create_empty({m, k}, x.options().dtype(at::kChar));
-  at::Tensor x_scale = draw::create_empty({m, 1}, x.options().dtype(at::kFloat));
+  Tensor q = empty({m, k}, TensorOptions().dtype_(DType::Char).device_(x.device()));
+  Tensor x_scale = empty({m, 1}, TensorOptions().dtype_(DType::Float).device_(x.device()));
   // The fused kernel's mma.sync rotate is bitwise the cuBLAS bmm only on the
   // large-M kernel; below m*48 ~ 2784 (measured switch zone on sm_89) cuBLAS picks a
   // different algo for the (m*48, 256) @ (256, 256) rotate and the fused order stops
@@ -638,25 +668,25 @@ at::Tensor QuantLinear::forward_swiglu(const at::Tensor &x) const {
   // those on the ATen-mirror branch, which calls the very same matmul.
   const bool fused_rotate_safe = m * (k / group) >= 4096;
   if (fused_rotate_safe && k == 12288 && group == 256 && x.is_contiguous() &&
-      w.is_contiguous() && cuda_has_bf16_mma(x.device().index())) {
+      w.is_contiguous() && cuda_has_bf16_mma(static_cast<c10::DeviceIndex>(x.device().index))) {
     draw_swiglu_quant_fused(x2d.const_data_ptr(),
-                            hadamard_t(group, x.device(), x.scalar_type()).const_data_ptr(),
+                            A(hadamard_t(group, x.device(), x.scalar_type())).const_data_ptr(),
                             q.data_ptr(), x_scale.data_ptr(), m, stream);
   } else {
-    at::Tensor act = draw::create_empty({m, k}, x.options());
+    Tensor act = empty({m, k}, x.options());
     draw_swiglu_act(x2d.const_data_ptr(), act.data_ptr(), m * k, k, stream);
-    at::Tensor h = hadamard(group, x.device(), x.scalar_type());
-    at::Tensor x_rot = rotate_act(act, h);
+    Tensor h = hadamard(group, x.device(), x.scalar_type());
+    Tensor x_rot = rotate_act(act, h);
     draw_quant_rowwise(x_rot.const_data_ptr(), q.data_ptr(), x_scale.data_ptr(), m, k, stream);
   }
-  at::Tensor out = scaled_mm_bf16(q, w, x_scale, w_scale);
+  Tensor out = scaled_mm_bf16(q, w, x_scale, w_scale);
 
   std::vector<int64_t> out_shape = x.sizes().vec();
   out_shape.back() = n;
-  return out.reshape(out_shape);
+  return out.reshape(IntArrayRef(out_shape));
 }
 
-QuantLinear load_quant_linear(const SafeFile &file, const std::string &layer, at::Device device,
+QuantLinear load_quant_linear(const SafeFile &file, const std::string &layer, Device device,
                               QuantMode mode) {
   const std::optional<std::string> blob = file.comfy_quant(layer);
   if (!blob) throw std::runtime_error(layer + ": expected an int8 convrot layer, found none");
@@ -671,15 +701,15 @@ QuantLinear load_quant_linear(const SafeFile &file, const std::string &layer, at
   out.group = conf.value("convrot_groupsize", 256);
   out.mode = mode;
   if (file.has(layer + ".bias")) {
-    out.bias = file.load(layer + ".bias").to(at::kBFloat16).contiguous().to(device);
+    out.bias = file.load(layer + ".bias").to(DType::BFloat16).contiguous().to(device);
   }
-  at::Tensor w = file.load(layer + ".weight");
-  at::Tensor s = file.load(layer + ".weight_scale").to(at::kFloat);
+  Tensor w = file.load(layer + ".weight");
+  Tensor s = file.load(layer + ".weight_scale").to(DType::Float);
   if (mode == QuantMode::INT8_MM) {
     out.w = w.contiguous().to(device);
     out.w_scale = s.to(device);
   } else {
-    out.w_deq = dequant_convrot_weight(w, s, out.group, at::kBFloat16).to(device);
+    out.w_deq = dequant_convrot_weight(w, s, out.group, DType::BFloat16).to(device);
   }
   return out;
 }

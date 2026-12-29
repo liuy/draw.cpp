@@ -8,6 +8,7 @@
 
 #include <torch/torch.h>
 
+#include "compat.h"
 #include "quant.h"
 #include "safetensors.h"
 
@@ -134,8 +135,11 @@ class DiT {
     at::Tensor norm_q, norm_k;
     /** [.., inner] -> [.., 3*inner] with the last dimension ordered q|k|v. */
     at::Tensor qkv(const at::Tensor &x) const {
-      if (to_qkv.w.defined()) return to_qkv.forward(x);
-      return at::cat({to_q.forward(x), to_k.forward(x), to_v.forward(x)}, -1);
+      if (to_qkv.w.defined()) return compat::to_aten(to_qkv.forward(compat::from_aten(x)));
+      return at::cat({compat::to_aten(to_q.forward(compat::from_aten(x))),
+                      compat::to_aten(to_k.forward(compat::from_aten(x))),
+                      compat::to_aten(to_v.forward(compat::from_aten(x)))},
+                     -1);
     }
   };
 

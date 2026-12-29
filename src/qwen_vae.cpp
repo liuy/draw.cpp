@@ -1,6 +1,8 @@
 // Ported from ComfyUI comfy/ldm/wan/vae2_2.py + comfy/ldm/wan/vae.py (GPL-3.0).
 #include "qwen_vae.h"
 
+#include "compat.h"
+
 #include <algorithm>
 #include <stdexcept>
 
@@ -16,7 +18,7 @@ namespace {
 
 at::Tensor param(SafeFile &file, const std::string &key, at::Device device, at::ScalarType dtype) {
   if (!file.has(key)) throw std::runtime_error("VAE checkpoint is missing " + key);
-  return file.load(key).to(device).to(dtype);
+  return compat::to_aten(file.load(key)).to(device).to(dtype);
 }
 
 at::Tensor optional_param(SafeFile &file, const std::string &key, at::Device device,

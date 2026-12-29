@@ -6,6 +6,7 @@
 // the index_select row gather - because every kernel arm on the ATen side is a
 // deterministic byte move, so layout + gather order carry all the bits.
 #include "create.h"
+#include "compat.h"
 
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAException.h>
@@ -242,8 +243,10 @@ at::MemoryFormat cat_out_mf(at::TensorList tensors) {
 bool cat_should_skip(const at::Tensor &t) { return t.numel() == 0 && t.dim() == 1; }
 
 std::vector<int64_t> out_strides_for(at::IntArrayRef sizes, at::MemoryFormat mf) {
-  return mf == at::MemoryFormat::ChannelsLast ? draw::channels_last_strides(sizes)
-                                              : draw::contiguous_strides(sizes);
+  // draw::IntArrayRef takes the plain span; .vec() keeps the old call shape.
+  return mf == at::MemoryFormat::ChannelsLast
+             ? draw::channels_last_strides(draw::IntArrayRef(sizes.data(), sizes.size()))
+             : draw::contiguous_strides(draw::IntArrayRef(sizes.data(), sizes.size()));
 }
 
 /** The copy engine: one strided view into another of identical logical shape.
@@ -452,7 +455,7 @@ at::Tensor create_cat(at::TensorList tensors, int64_t dim) {
     int64_t numel = 1;
     for (int64_t s : out_sizes) numel *= s;
     const Storage storage = alloc_storage(numel * elem_bytes(dtype), static_cast<int>(dev));
-    const at::Tensor out = to_aten(storage, out_sizes, strides, dtype);
+    const at::Tensor out = compat::to_aten(storage, out_sizes, strides, dtype);
     char *out_base = static_cast<char *>(storage->data);
     cudaStream_t stream =
         dev >= 0 ? at::cuda::getCurrentCUDAStream(static_cast<c10::DeviceIndex>(dev)).stream() : static_cast<cudaStream_t>(nullptr);
@@ -612,7 +615,7 @@ at::Tensor arange_out(const at::Scalar &start, const at::Scalar &end,
     CreateProfile &prof = profile();
     prof.arange.calls++;
     const at::Tensor out =
-        to_aten(storage, {n}, {1}, is_long ? at::kLong : at::kFloat);
+        compat::to_aten(storage, {n}, {1}, is_long ? at::kLong : at::kFloat);
     if (n == 0) return out;
     const cudaStream_t stream =
         cuda ? at::cuda::getCurrentCUDAStream(static_cast<c10::DeviceIndex>(dev_index)).stream()
@@ -689,7 +692,7 @@ at::Tensor create_linspace(const at::Scalar &start, const at::Scalar &end, int64
   const bool cuda = device.type() == at::kCUDA;
   const int dev_index = cuda ? static_cast<int>(device.index()) : -1;
   const Storage storage = alloc_storage(steps * 4, dev_index);
-  const at::Tensor out = to_aten(storage, {steps}, {1}, at::kFloat);
+  const at::Tensor out = compat::to_aten(storage, {steps}, {1}, at::kFloat);
   if (steps == 0) return out;
   const float fstart = start.to<float>(), fend = end.to<float>();
   if (steps == 1) {
@@ -783,7 +786,7 @@ at::Tensor create_pad(const at::Tensor &self, at::IntArrayRef pad,
     const int64_t fill_numel = std::accumulate(new_shape.begin(), new_shape.end(),
                                                int64_t{1}, std::multiplies<>());
     const Storage storage = alloc_storage(fill_numel * elem_bytes(dtype), dev);
-    const at::Tensor output = to_aten(storage, new_shape, strides, dtype);
+    const at::Tensor output = compat::to_aten(storage, new_shape, strides, dtype);
     cudaStream_t stream = self.is_cuda()
                               ? at::cuda::getCurrentCUDAStream(static_cast<c10::DeviceIndex>(dev)).stream()
                               : static_cast<cudaStream_t>(nullptr);
@@ -840,7 +843,8 @@ at::Tensor create_index_select(const at::Tensor &self, int64_t dim,
       const Storage storage = alloc_storage(out_total * elem_bytes(self.scalar_type()),
                                             static_cast<int>(self.get_device()));
       const at::Tensor out =
-          to_aten(storage, sizes, draw::contiguous_strides(sizes), self.scalar_type());
+          compat::to_aten(storage, sizes, draw::contiguous_strides(
+              draw::IntArrayRef(sizes.data(), sizes.size())), self.scalar_type());
       if (out_total > 0) {
         const cudaStream_t stream =
             at::cuda::getCurrentCUDAStream(self.get_device()).stream();
@@ -877,10 +881,10 @@ at::Device options_device(const at::TensorOptions &options) {
 std::optional<std::vector<int64_t>> mf_strides(at::IntArrayRef sizes,
                                                std::optional<at::MemoryFormat> mf) {
   if (!mf.has_value() || mf.value() == at::MemoryFormat::Contiguous) {
-    return draw::contiguous_strides(sizes);
+    return draw::contiguous_strides(draw::IntArrayRef(sizes.data(), sizes.size()));
   }
   if (mf.value() == at::MemoryFormat::ChannelsLast && sizes.size() == 4) {
-    return draw::channels_last_strides(sizes);
+    return draw::channels_last_strides(draw::IntArrayRef(sizes.data(), sizes.size()));
   }
   return std::nullopt;
 }
@@ -899,7 +903,7 @@ std::optional<at::Tensor> empty_walk(at::IntArrayRef sizes, at::IntArrayRef stri
   for (int64_t s : sizes) numel *= s;
   const int dev = device.type() == at::kCUDA ? static_cast<int>(device.index()) : -1;
   const Storage storage = alloc_storage(numel * elem_bytes(dtype), dev);
-  return to_aten(storage, sizes, strides, dtype);
+  return compat::to_aten(storage, sizes, strides, dtype);
 }
 
 at::Tensor empty_or_fallback(at::IntArrayRef sizes,
@@ -1090,7 +1094,7 @@ at::Tensor tensor_walk(at::ArrayRef<T> values, const at::TensorOptions &options,
   const int dev = cuda ? static_cast<int>(device.index()) : -1;
   const int64_t n = static_cast<int64_t>(values.size());
   const Storage storage = alloc_storage(n * elem_bytes(dtype), dev);
-  const at::Tensor out = to_aten(storage, {n}, {1}, dtype);
+  const at::Tensor out = compat::to_aten(storage, {n}, {1}, dtype);
   if (n == 0) return out;
   stats().tensor++;
   profile().tensor.calls++;
@@ -1226,7 +1230,7 @@ at::Tensor tril_triu_walk(const at::Tensor &self, int64_t k, bool upper) {
   const at::ScalarType dtype = self.scalar_type();
   const int64_t total = self.numel();
   std::optional<at::Tensor> out =
-      empty_walk(self.sizes(), draw::contiguous_strides(self.sizes()), self.options());
+      empty_walk(self.sizes(), draw::contiguous_strides(draw::IntArrayRef(self.sizes().data(), self.sizes().size())), self.options());
   if (!out.has_value()) {
     stats().fallback++;
     profile().tril.fallbacks++;

@@ -2,6 +2,8 @@
 // qwen3vl.py:25-67 (GPL-3.0). Line references point at those files unless noted.
 #include "vision.h"
 
+#include "compat.h"
+
 #include "elt.h"
 #include "create.h"
 #include "upsample.h"
@@ -39,8 +41,9 @@ void vision_dbg(const std::string &name, const at::Tensor &t) {
     return true;
   }();
   (void)dir_ok;
-  save_safetensors(std::string(vision_bisect_dir()) + "/" + name + ".safetensors",
-                   {{name, t.cpu().contiguous()}});
+  std::map<std::string, Tensor> out;
+  out.emplace(name, compat::from_aten(t.cpu().contiguous()));
+  save_safetensors(std::string(vision_bisect_dir()) + "/" + name + ".safetensors", out);
 }
 
 }  // namespace
@@ -144,8 +147,10 @@ Qwen3VLVisionModel::Qwen3VLVisionModel(VisionConfig cfg, at::Device device, cons
   // The plain tower weights: fp32-cast for the TE stream (CastWeightBiasOp follows the
   // input dtype) or the checkpoint's own bf16 for the O1 ref path, where the pixel
   // values arrive already bf16 and every layer keeps that dtype.
+  // The tower body keeps the ATen types it was aligned under; the loader surface
+  // (SafeFile / QuantLinear) speaks the fat Tensor, so these borrow through the shim.
   const auto plain = [&](const std::string &key) {
-    at::Tensor t = weights.load(key).to(device_);
+    at::Tensor t = compat::to_aten(weights.load(key)).to(device_);
     return load == VisionLoad::FP32Cast ? t.to(at::kFloat) : t;
   };
   patch_w_ = plain(v + "patch_embed.proj.weight");
@@ -153,7 +158,7 @@ Qwen3VLVisionModel::Qwen3VLVisionModel(VisionConfig cfg, at::Device device, cons
   // bf16 on purpose: the interpolated position table takes the module weight's dtype
   // (qwen35.py:652), unlike every other tower weight, which the reference casts to the
   // input dtype before use.
-  pos_embed_ = weights.load(v + "pos_embed.weight").to(device_);
+  pos_embed_ = compat::to_aten(weights.load(v + "pos_embed.weight")).to(device_);
   blocks_.reserve(cfg_.depth);
   for (int i = 0; i < cfg_.depth; i++) {
     const std::string p = v + "blocks." + std::to_string(i) + ".";
@@ -178,8 +183,10 @@ Qwen3VLVisionModel::Qwen3VLVisionModel(VisionConfig cfg, at::Device device, cons
     // The O1 checkpoint stores the merger pair as int8 convrot (the only quantized
     // tower layers); with bf16 inputs the reference's cast gate keeps them quantized,
     // so they run the int8 linear instead of a dequantized F.linear.
-    merger_fc1_ = load_quant_linear(weights, v + "merger.linear_fc1", device_, qmode);
-    merger_fc2_ = load_quant_linear(weights, v + "merger.linear_fc2", device_, qmode);
+    merger_fc1_ = load_quant_linear(weights, v + "merger.linear_fc1",
+                                    compat::from_aten_device(device_), qmode);
+    merger_fc2_ = load_quant_linear(weights, v + "merger.linear_fc2",
+                                    compat::from_aten_device(device_), qmode);
   } else {
     merger_.fc1_w = plain(v + "merger.linear_fc1.weight");
     merger_.fc1_b = plain(v + "merger.linear_fc1.bias");
@@ -361,7 +368,12 @@ VisionOutput Qwen3VLVisionModel::forward(const at::Tensor &patches, const at::Te
     // NativeBf16's int8 convrot pair: the O1 checkpoint's own storage for the merger.
     // fc2 is always present when fc1 is (the convrot pair stores both); the optional
     // check above covers the pair, not each half.
-    out.merged = merger_fc2_->forward(draw::elt_gelu_erf(merger_fc1_->forward(normed)));  // NOLINT(bugprone-unchecked-optional-access)
+    // fc2 is always present when fc1 is (the convrot pair stores both halves); the
+    // pair-level check above covers it.
+    // NOLINTNEXTLINE(bugprone-unchecked-optional-access)
+    out.merged = compat::to_aten(merger_fc2_->forward(compat::from_aten(
+        draw::elt_gelu_erf(compat::to_aten(
+            merger_fc1_->forward(compat::from_aten(normed)))))));
   } else {
     out.merged = lt_linear(draw::elt_gelu_erf(lt_linear(normed, merger_.fc1_w, merger_.fc1_b)),
                             merger_.fc2_w, merger_.fc2_b);

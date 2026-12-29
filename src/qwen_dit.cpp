@@ -2,6 +2,8 @@
 // body point at that file.
 #include "qwen_dit.h"
 
+#include "compat.h"
+
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -89,24 +91,27 @@ int convrot_group(const SafeFile &file, const std::string &layer) {
 
 at::Tensor load_bf16(const SafeFile &file, const std::string &key) {
   if (!file.has(key)) throw std::runtime_error(file.path() + ": missing weight " + key);
-  return file.load(key).to(at::kBFloat16).contiguous();
+  return compat::to_aten(file.load(key)).to(at::kBFloat16).contiguous();
 }
 
 QuantLinear load_quant(const SafeFile &file, const std::string &layer, at::Device device,
                        QuantMode mode) {
   const int group = convrot_group(file, layer);
-  at::Tensor w = file.load(layer + ".weight");  // [N, K] int8, still the mmap view
-  at::Tensor s = file.load(layer + ".weight_scale").to(at::kFloat);
+  at::Tensor w = compat::to_aten(file.load(layer + ".weight"));  // [N, K] int8, the mmap view
+  at::Tensor s = compat::to_aten(file.load(layer + ".weight_scale")).to(at::kFloat);
   QuantLinear out;
   out.group = group;
   out.mode = mode;
   if (mode == QuantMode::INT8_MM) {
     // int8_gemm_lt consumes the stored [N, K] layout directly, so no transposed copy is
     // ever built - unlike the Python reference, which transposes inside every forward.
-    out.w = w.contiguous().to(device);
-    out.w_scale = s.to(device);
+    out.w = compat::from_aten(w.contiguous().to(device));
+    out.w_scale = compat::from_aten(s.to(device));
   } else {
-    out.w_deq = dequant_convrot_weight(w, s, group, at::kBFloat16).to(device);
+    out.w_deq = compat::from_aten(
+        compat::to_aten(dequant_convrot_weight(compat::from_aten(w), compat::from_aten(s),
+                                               group, DType::BFloat16))
+            .to(device));
   }
   return out;
 }
@@ -311,7 +316,7 @@ at::Tensor DiT::attention(const Block &block, const at::Tensor &x, const at::Ten
     outs.push_back(o.permute({0, 2, 1, 3}).reshape({B, seg.end - seg.start, int64_t{heads} * hd}));
   }
   at::Tensor merged = outs.size() == 1 ? outs[0] : draw::create_cat(outs, 1);
-  return block.to_out.forward(merged);
+  return compat::to_aten(block.to_out.forward(compat::from_aten(merged)));
 }
 
 at::Tensor DiT::attention_cached(const Block &block, const at::Tensor &x, const at::Tensor &pe,
@@ -337,7 +342,7 @@ at::Tensor DiT::attention_cached(const Block &block, const at::Tensor &x, const 
   at::Tensor qs = q.permute({0, 2, 1, 3});
   at::Tensor o = draw::sdpa_flash(qs, ks, vs, 0.0, false, std::nullopt, false);
   at::Tensor merged = o.permute({0, 2, 1, 3}).reshape({B, N, int64_t{heads} * hd});
-  return block.to_out.forward(merged);
+  return compat::to_aten(block.to_out.forward(compat::from_aten(merged)));
 }
 
 at::Tensor DiT::modulated_norm(const at::Tensor &x, const std::pair<at::Tensor, at::Tensor> &scale,
@@ -505,8 +510,8 @@ at::Tensor DiT::forward_impl(const at::Tensor &x, const at::Tensor &t, const at:
   const auto mlp_residual = [&](const Block &block, const at::Tensor &h, int64_t plen) {
     // SwiGLUFeedForward.forward (model.py:62-64): the SiLU gate is folded into the down
     // projection's input quantizer.
-    return gated_residual(h, block.out.forward_swiglu(block.gate_up.forward(
-                                  modulated_norm(h, scale2, plen, zero))),
+    return gated_residual(h, compat::to_aten(block.out.forward_swiglu(block.gate_up.forward(
+                                  compat::from_aten(modulated_norm(h, scale2, plen, zero))))),
                           gate2, plen);
   };
 
