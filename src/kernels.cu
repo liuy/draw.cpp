@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <cfloat>
+#include <cmath>
 #include <cstdint>
 
 namespace {
@@ -866,5 +867,424 @@ extern "C" void draw_affine_add(const void *x_bf16, const void *s_bf16, const vo
       static_cast<const __nv_bfloat16 *>(x_bf16), static_cast<const __nv_bfloat16 *>(s_bf16),
       static_cast<const __nv_bfloat16 *>(sh_bf16), static_cast<__nv_bfloat16 *>(out_bf16),
       total, d);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+// ---------------------------------------------------------------------------
+// Elementwise C family (de-libtorch round 6). Every functor below is a line-by-line
+// replica of the ATen v2.14.0 CUDA elementwise kernel it replaces; the receipts and
+// the archaeology notes live in elt.cpp / docs/de-libtorch.md. Vector width is a
+// performance detail - the per-element arithmetic (function choice + rounding
+// boundaries) is the value contract.
+
+namespace {
+
+constexpr int kEltThreads = 256;
+
+__device__ __forceinline__ float bf(const __nv_bfloat16 v) { return __bfloat162float(v); }
+__device__ __forceinline__ __nv_bfloat16 bf16(float v) { return __float2bfloat16(v); }
+
+// ATen silu (ActivationSiluKernel.cu): x_acc / (1 + exp(-x_acc)) in opmath fp32.
+__device__ __forceinline__ __nv_bfloat16 silu_val(const __nv_bfloat16 x) {
+  const float xf = bf(x);
+  return bf16(xf / (1.0f + expf(-xf)));
+}
+
+// ATen gelu erf (ActivationGeluKernel.cu): x*0.5f*(1+erf(x*M_SQRT1_2)), all fp32.
+__device__ __forceinline__ float gelu_erf_val(float x) {
+  constexpr float kAlpha = M_SQRT1_2;
+  return x * 0.5f * (1.0f + erff(x * kAlpha));
+}
+
+// ATen gelu tanh: inner = kBeta * (x + kKappa*x^3). ATen's torch_cuda build runs the
+// default nvcc -fmad, so the kKappa*x^3 + x pair is one single-rounding FMA; the
+// explicit __fmaf_rn pins that rounding boundary. The remaining steps are pure
+// multiplies (no mul+add pair) so contraction cannot move any other rounding.
+__device__ __forceinline__ float gelu_tanh_val(float x) {
+  constexpr float kBeta = M_SQRT2 * M_2_SQRTPI * 0.5f;
+  constexpr float kKappa = 0.044715f;
+  const float x_cube = x * x * x;
+  const float inner = kBeta * __fmaf_rn(kKappa, x_cube, x);
+  return 0.5f * x * (1.0f + tanhf(inner));
+}
+
+__device__ __forceinline__ __nv_bfloat16 gelu_val(const __nv_bfloat16 x, int tanh) {
+  const float xf = bf(x);
+  return bf16(tanh ? gelu_tanh_val(xf) : gelu_erf_val(xf));
+}
+
+// ATen addcmul with value=1 (DeviceAddCmulCdiv.cuh pointwise_op_impl): the explicit
+// std::fma(tensor1, tensor2, self) branch - single rounding over t1*t2+self.
+__device__ __forceinline__ __nv_bfloat16 addcmul_val(const __nv_bfloat16 s, const __nv_bfloat16 t1,
+                                                     const __nv_bfloat16 t2) {
+  return bf16(__fmaf_rn(bf(t1), bf(t2), bf(s)));
+}
+
+}  // namespace
+
+// addcmul bf16: x [b, mid, d] dense, t2 either [b, 1, d] dense (index b*d + c) or
+// the full-length dense form [b, mid, 1] (t2_dense, index i) - the ones_like form.
+namespace {
+__global__ void addcmul_bf16_scalar_kernel(const __nv_bfloat16 *__restrict__ self,
+                                           const __nv_bfloat16 *__restrict__ t1,
+                                           const __nv_bfloat16 *__restrict__ t2,
+                                           __nv_bfloat16 *__restrict__ out, int64_t total,
+                                           int mid, int64_t d, int t2_dense) {
+  const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+  for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < total;
+       i += stride) {
+    const int64_t b = i / (static_cast<int64_t>(mid) * d);
+    const int64_t gi = t2_dense ? i : b * d + i % d;
+    out[i] = addcmul_val(self[i], t1[i], t2[gi]);
+  }
+}
+
+__global__ void addcmul_bf16_vec_kernel(const __nv_bfloat16 *__restrict__ self,
+                                        const __nv_bfloat16 *__restrict__ t1,
+                                        const __nv_bfloat16 *__restrict__ t2,
+                                        __nv_bfloat16 *__restrict__ out, int64_t units,
+                                        int mid, int64_t d, int t2_dense) {
+  const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+  const int64_t row = static_cast<int64_t>(mid) * d;
+  for (int64_t u = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; u < units;
+       u += stride) {
+    const int64_t i = u * 8;
+    const int64_t b = i / row;
+    const int64_t c = i % d;  // d % 8 == 0 and i % 8 == 0, so all 8 share b and stay in row
+    const uint4 sv = *reinterpret_cast<const uint4 *>(self + i);
+    const uint4 tv = *reinterpret_cast<const uint4 *>(t1 + i);
+    const uint4 gv = *reinterpret_cast<const uint4 *>(t2 + (t2_dense ? i : b * d + c));
+    const __nv_bfloat16 *s8 = reinterpret_cast<const __nv_bfloat16 *>(&sv);
+    const __nv_bfloat16 *t8 = reinterpret_cast<const __nv_bfloat16 *>(&tv);
+    const __nv_bfloat16 *g8 = reinterpret_cast<const __nv_bfloat16 *>(&gv);
+    uint4 ov;
+    __nv_bfloat16 *o8 = reinterpret_cast<__nv_bfloat16 *>(&ov);
+#pragma unroll
+    for (int j = 0; j < 8; j++) o8[j] = addcmul_val(s8[j], t8[j], g8[j]);
+    *reinterpret_cast<uint4 *>(out + i) = ov;
+  }
+}
+}  // namespace
+
+extern "C" void draw_elt_addcmul_bf16(const void *self_bf16, const void *t1_bf16,
+                                      const void *t2_bf16, void *out_bf16, int64_t b,
+                                      int64_t mid, int64_t d, int t2_dense, cudaStream_t stream) {
+  const int64_t total = b * mid * d;
+  const auto p = [](const void *v) { return reinterpret_cast<uintptr_t>(v) & 0xF; };
+  if ((p(self_bf16) | p(t1_bf16) | p(t2_bf16) | p(out_bf16)) == 0 && total % 8 == 0 && d % 8 == 0) {
+    const int64_t units = total / 8;
+    const int64_t blocks = std::min<int64_t>((units + kEltThreads - 1) / kEltThreads, 32768);
+    addcmul_bf16_vec_kernel<<<static_cast<unsigned int>(blocks), kEltThreads, 0, stream>>>(
+        static_cast<const __nv_bfloat16 *>(self_bf16), static_cast<const __nv_bfloat16 *>(t1_bf16),
+        static_cast<const __nv_bfloat16 *>(t2_bf16), static_cast<__nv_bfloat16 *>(out_bf16),
+        units, static_cast<int>(mid), d, t2_dense);
+  } else {
+    const int64_t blocks = std::min<int64_t>((total + kEltThreads - 1) / kEltThreads, 32768);
+    addcmul_bf16_scalar_kernel<<<static_cast<unsigned int>(blocks), kEltThreads, 0, stream>>>(
+        static_cast<const __nv_bfloat16 *>(self_bf16), static_cast<const __nv_bfloat16 *>(t1_bf16),
+        static_cast<const __nv_bfloat16 *>(t2_bf16), static_cast<__nv_bfloat16 *>(out_bf16),
+        total, static_cast<int>(mid), d, t2_dense);
+  }
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+// silu, both dtypes: scalar grid-stride (the ATen functor per element).
+namespace {
+__global__ void silu_bf16_kernel(const __nv_bfloat16 *__restrict__ x,
+                                 __nv_bfloat16 *__restrict__ out, int64_t total) {
+  const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+  for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < total;
+       i += stride) {
+    out[i] = silu_val(x[i]);
+  }
+}
+
+__global__ void silu_f32_kernel(const float *__restrict__ x, float *__restrict__ out,
+                                int64_t total) {
+  const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+  for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < total;
+       i += stride) {
+    const float v = x[i];
+    out[i] = v / (1.0f + expf(-v));
+  }
+}
+}  // namespace
+
+extern "C" void draw_elt_silu_bf16(const void *x_bf16, void *out_bf16, int64_t total,
+                                   cudaStream_t stream) {
+  const int64_t blocks = std::min<int64_t>((total + kEltThreads - 1) / kEltThreads, 32768);
+  silu_bf16_kernel<<<static_cast<unsigned int>(blocks), kEltThreads, 0, stream>>>(
+      static_cast<const __nv_bfloat16 *>(x_bf16), static_cast<__nv_bfloat16 *>(out_bf16), total);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+extern "C" void draw_elt_silu_f32(const void *x_f32, void *out_f32, int64_t total,
+                                  cudaStream_t stream) {
+  const int64_t blocks = std::min<int64_t>((total + kEltThreads - 1) / kEltThreads, 32768);
+  silu_f32_kernel<<<static_cast<unsigned int>(blocks), kEltThreads, 0, stream>>>(
+      static_cast<const float *>(x_f32), static_cast<float *>(out_f32), total);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+// silu(gate) * up: the ATen chain's two roundings (silu store, then mul store).
+namespace {
+__global__ void silu_mul_bf16_kernel(const __nv_bfloat16 *__restrict__ gate,
+                                     const __nv_bfloat16 *__restrict__ up,
+                                     __nv_bfloat16 *__restrict__ out, int64_t total) {
+  const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+  for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < total;
+       i += stride) {
+    const __nv_bfloat16 sil = silu_val(gate[i]);
+    out[i] = bf16(bf(sil) * bf(up[i]));
+  }
+}
+
+__global__ void silu_mul_f32_kernel(const float *__restrict__ gate, const float *__restrict__ up,
+                                    float *__restrict__ out, int64_t total) {
+  const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+  for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < total;
+       i += stride) {
+    const float g = gate[i];
+    out[i] = (g / (1.0f + expf(-g))) * up[i];
+  }
+}
+}  // namespace
+
+extern "C" void draw_elt_silu_mul_bf16(const void *gate_bf16, const void *up_bf16,
+                                       void *out_bf16, int64_t total, cudaStream_t stream) {
+  const int64_t blocks = std::min<int64_t>((total + kEltThreads - 1) / kEltThreads, 32768);
+  silu_mul_bf16_kernel<<<static_cast<unsigned int>(blocks), kEltThreads, 0, stream>>>(
+      static_cast<const __nv_bfloat16 *>(gate_bf16), static_cast<const __nv_bfloat16 *>(up_bf16),
+      static_cast<__nv_bfloat16 *>(out_bf16), total);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+extern "C" void draw_elt_silu_mul_f32(const void *gate_f32, const void *up_f32, void *out_f32,
+                                      int64_t total, cudaStream_t stream) {
+  const int64_t blocks = std::min<int64_t>((total + kEltThreads - 1) / kEltThreads, 32768);
+  silu_mul_f32_kernel<<<static_cast<unsigned int>(blocks), kEltThreads, 0, stream>>>(
+      static_cast<const float *>(gate_f32), static_cast<const float *>(up_f32),
+      static_cast<float *>(out_f32), total);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+// gelu, both dtypes and both approximations.
+namespace {
+__global__ void gelu_bf16_kernel(const __nv_bfloat16 *__restrict__ x,
+                                 __nv_bfloat16 *__restrict__ out, int64_t total, int tanh) {
+  const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+  for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < total;
+       i += stride) {
+    out[i] = gelu_val(x[i], tanh);
+  }
+}
+
+__global__ void gelu_f32_kernel(const float *__restrict__ x, float *__restrict__ out,
+                                int64_t total, int tanh) {
+  const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+  for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < total;
+       i += stride) {
+    out[i] = tanh ? gelu_tanh_val(x[i]) : gelu_erf_val(x[i]);
+  }
+}
+}  // namespace
+
+extern "C" void draw_elt_gelu_bf16(const void *x_bf16, void *out_bf16, int64_t total, int tanh,
+                                   cudaStream_t stream) {
+  const int64_t blocks = std::min<int64_t>((total + kEltThreads - 1) / kEltThreads, 32768);
+  gelu_bf16_kernel<<<static_cast<unsigned int>(blocks), kEltThreads, 0, stream>>>(
+      static_cast<const __nv_bfloat16 *>(x_bf16), static_cast<__nv_bfloat16 *>(out_bf16), total,
+      tanh);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+extern "C" void draw_elt_gelu_f32(const void *x_f32, void *out_f32, int64_t total, int tanh,
+                                  cudaStream_t stream) {
+  const int64_t blocks = std::min<int64_t>((total + kEltThreads - 1) / kEltThreads, 32768);
+  gelu_f32_kernel<<<static_cast<unsigned int>(blocks), kEltThreads, 0, stream>>>(
+      static_cast<const float *>(x_f32), static_cast<float *>(out_f32), total, tanh);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+namespace {
+__global__ void tanh_bf16_kernel(const __nv_bfloat16 *__restrict__ x,
+                                 __nv_bfloat16 *__restrict__ out, int64_t total) {
+  const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+  for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < total;
+       i += stride) {
+    out[i] = bf16(tanhf(bf(x[i])));
+  }
+}
+
+__global__ void add_bf16_kernel(const __nv_bfloat16 *__restrict__ a,
+                                const __nv_bfloat16 *__restrict__ b,
+                                __nv_bfloat16 *__restrict__ out, int64_t total) {
+  const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+  for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < total;
+       i += stride) {
+    out[i] = bf16(__fadd_rn(bf(a[i]), bf(b[i])));
+  }
+}
+
+__global__ void where_bf16_kernel(const uint8_t *__restrict__ mask,
+                                  const __nv_bfloat16 *__restrict__ a,
+                                  const __nv_bfloat16 *__restrict__ b,
+                                  __nv_bfloat16 *__restrict__ out, int64_t total, int mid,
+                                  int64_t d) {
+  const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+  const int64_t row = static_cast<int64_t>(mid) * d;
+  for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < total;
+       i += stride) {
+    // mask is [b, mid] (one byte per (b, m) row), a is [b, 1, d] (b*d + c) - the
+    // <|tms|> injection layout (mask (1,S,1), t_emb (1,1,D)).
+    const int64_t brow = i / d;  // b * mid + m
+    const int64_t bb = brow / mid;
+    out[i] = mask[brow] ? a[bb * d + i % d] : b[i];
+  }
+}
+}  // namespace
+
+extern "C" void draw_elt_tanh_bf16(const void *x_bf16, void *out_bf16, int64_t total,
+                                   cudaStream_t stream) {
+  const int64_t blocks = std::min<int64_t>((total + kEltThreads - 1) / kEltThreads, 32768);
+  tanh_bf16_kernel<<<static_cast<unsigned int>(blocks), kEltThreads, 0, stream>>>(
+      static_cast<const __nv_bfloat16 *>(x_bf16), static_cast<__nv_bfloat16 *>(out_bf16), total);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+extern "C" void draw_elt_add_bf16(const void *a_bf16, const void *b_bf16, void *out_bf16,
+                                  int64_t total, cudaStream_t stream) {
+  const int64_t blocks = std::min<int64_t>((total + kEltThreads - 1) / kEltThreads, 32768);
+  add_bf16_kernel<<<static_cast<unsigned int>(blocks), kEltThreads, 0, stream>>>(
+      static_cast<const __nv_bfloat16 *>(a_bf16), static_cast<const __nv_bfloat16 *>(b_bf16),
+      static_cast<__nv_bfloat16 *>(out_bf16), total);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+extern "C" void draw_elt_where_bf16(const void *mask_u8, const void *a_bf16, const void *b_bf16,
+                                    void *out_bf16, int64_t b, int64_t mid, int64_t d,
+                                    cudaStream_t stream) {
+  const int64_t total = b * mid * d;
+  const int64_t blocks = std::min<int64_t>((total + kEltThreads - 1) / kEltThreads, 32768);
+  where_bf16_kernel<<<static_cast<unsigned int>(blocks), kEltThreads, 0, stream>>>(
+      static_cast<const uint8_t *>(mask_u8), static_cast<const __nv_bfloat16 *>(a_bf16),
+      static_cast<const __nv_bfloat16 *>(b_bf16), static_cast<__nv_bfloat16 *>(out_bf16), total,
+      static_cast<int>(mid), d);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+// The fp32 sampler family: TensorIterator binary ops on contiguous fp32, IEEE
+// per-element semantics (no fast math anywhere in this TU).
+namespace {
+__global__ void add_f32_kernel(const float *__restrict__ a, const float *__restrict__ b,
+                               float *__restrict__ out, int64_t total) {
+  const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+  for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < total;
+       i += stride) {
+    out[i] = __fadd_rn(a[i], b[i]);
+  }
+}
+
+__global__ void sub_f32_kernel(const float *__restrict__ a, const float *__restrict__ b,
+                               float *__restrict__ out, int64_t total) {
+  const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+  for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < total;
+       i += stride) {
+    out[i] = __fsub_rn(a[i], b[i]);
+  }
+}
+
+// Either operand may broadcast from [1] (the 0-dim sigma / clip tensors).
+__global__ void mul_f32_kernel(const float *__restrict__ a, const float *__restrict__ b,
+                               float *__restrict__ out, int64_t total, int64_t da, int64_t db) {
+  const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+  for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < total;
+       i += stride) {
+    out[i] = __fmul_rn(a[da == 1 ? 0 : i], b[db == 1 ? 0 : i]);
+  }
+}
+
+// True IEEE division: the divisor is a CUDA tensor, so ATen takes the DivFunctor
+// branch (never the CPU-scalar reciprocal fold).
+__global__ void div_f32_kernel(const float *__restrict__ a, const float *__restrict__ b,
+                               float *__restrict__ out, int64_t total, int64_t db) {
+  const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+  for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < total;
+       i += stride) {
+    out[i] = __fdiv_rn(a[i], b[db == 1 ? 0 : i]);
+  }
+}
+
+__global__ void mul_scalar_f32_kernel(const float *__restrict__ a, float s,
+                                      float *__restrict__ out, int64_t total) {
+  const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+  for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < total;
+       i += stride) {
+    out[i] = __fmul_rn(a[i], s);
+  }
+}
+
+__global__ void clamp_f32_kernel(const float *__restrict__ x, const float *__restrict__ lo,
+                                 const float *__restrict__ hi, float *__restrict__ out,
+                                 int64_t total) {
+  const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+  for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < total;
+       i += stride) {
+    out[i] = fminf(fmaxf(x[i], lo[0]), hi[0]);
+  }
+}
+}  // namespace
+
+extern "C" void draw_elt_add_f32(const void *a_f32, const void *b_f32, void *out_f32,
+                                 int64_t total, cudaStream_t stream) {
+  const int64_t blocks = std::min<int64_t>((total + kEltThreads - 1) / kEltThreads, 32768);
+  add_f32_kernel<<<static_cast<unsigned int>(blocks), kEltThreads, 0, stream>>>(
+      static_cast<const float *>(a_f32), static_cast<const float *>(b_f32),
+      static_cast<float *>(out_f32), total);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+extern "C" void draw_elt_sub_f32(const void *a_f32, const void *b_f32, void *out_f32,
+                                 int64_t total, cudaStream_t stream) {
+  const int64_t blocks = std::min<int64_t>((total + kEltThreads - 1) / kEltThreads, 32768);
+  sub_f32_kernel<<<static_cast<unsigned int>(blocks), kEltThreads, 0, stream>>>(
+      static_cast<const float *>(a_f32), static_cast<const float *>(b_f32),
+      static_cast<float *>(out_f32), total);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+extern "C" void draw_elt_mul_f32(const void *a_f32, const void *b_f32, void *out_f32,
+                                 int64_t total, int64_t da, int64_t db, cudaStream_t stream) {
+  const int64_t blocks = std::min<int64_t>((total + kEltThreads - 1) / kEltThreads, 32768);
+  mul_f32_kernel<<<static_cast<unsigned int>(blocks), kEltThreads, 0, stream>>>(
+      static_cast<const float *>(a_f32), static_cast<const float *>(b_f32),
+      static_cast<float *>(out_f32), total, da, db);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+extern "C" void draw_elt_div_f32(const void *a_f32, const void *b_f32, void *out_f32,
+                                 int64_t total, int64_t db, cudaStream_t stream) {
+  const int64_t blocks = std::min<int64_t>((total + kEltThreads - 1) / kEltThreads, 32768);
+  div_f32_kernel<<<static_cast<unsigned int>(blocks), kEltThreads, 0, stream>>>(
+      static_cast<const float *>(a_f32), static_cast<const float *>(b_f32),
+      static_cast<float *>(out_f32), total, db);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+extern "C" void draw_elt_mul_scalar_f32(const void *a_f32, double s, void *out_f32,
+                                        int64_t total, cudaStream_t stream) {
+  const int64_t blocks = std::min<int64_t>((total + kEltThreads - 1) / kEltThreads, 32768);
+  mul_scalar_f32_kernel<<<static_cast<unsigned int>(blocks), kEltThreads, 0, stream>>>(
+      static_cast<const float *>(a_f32), static_cast<float>(s), static_cast<float *>(out_f32),
+      total);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+extern "C" void draw_elt_clamp_f32(const void *x_f32, const void *lo_f32, const void *hi_f32,
+                                   void *out_f32, int64_t total, cudaStream_t stream) {
+  const int64_t blocks = std::min<int64_t>((total + kEltThreads - 1) / kEltThreads, 32768);
+  clamp_f32_kernel<<<static_cast<unsigned int>(blocks), kEltThreads, 0, stream>>>(
+      static_cast<const float *>(x_f32), static_cast<const float *>(lo_f32),
+      static_cast<const float *>(hi_f32), static_cast<float *>(out_f32), total);
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }

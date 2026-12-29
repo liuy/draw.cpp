@@ -61,6 +61,77 @@ void draw_swiglu_quant_fused(const void *x_bf16, const void *h_bf16, void *q_int
 void draw_rotate_quant_fused(const void *x_bf16, const void *h_bf16, void *q_int8,
                              void *scale_f32, int64_t rows, cudaStream_t stream);
 
+// ---------------------------------------------------------------------------
+// The elementwise C family (de-libtorch round 6). Each kernel replicates the
+// arithmetic of one ATen CUDA elementwise functor element for element; see
+// elt.cpp for the exact ATen receipts and elt_route_stats() for the routing
+// counters. All payloads dense row-major unless a comment says otherwise.
+
+/** addcmul with value=1: ATen's pointwise_op_impl takes the explicit
+ *  std::fma(tensor1, tensor2, self) branch - one rounding on the whole
+ *  t1*t2+self expression, which mul-then-add cannot reproduce. bf16 math in
+ *  fp32 (accscalar_t), one bf16 round on the store. t2 broadcasts over the
+ *  middle dimension: x [B, mid, d] dense, t2 either [B, 1, d] dense
+ *  (t2_dense=0, index b*d + c) or the full-length dense [B, mid, 1] form
+ *  (t2_dense=1, the ones_like case). */
+void draw_elt_addcmul_bf16(const void *self_bf16, const void *t1_bf16, const void *t2_bf16,
+                           void *out_bf16, int64_t b, int64_t mid, int64_t d, int t2_dense,
+                           cudaStream_t stream);
+
+/** silu: ATen ActivationSiluKernel.cu = x / (1 + exp(-x)) in opmath fp32, one
+ *  round on the store. */
+void draw_elt_silu_bf16(const void *x_bf16, void *out_bf16, int64_t total, cudaStream_t stream);
+void draw_elt_silu_f32(const void *x_f32, void *out_f32, int64_t total, cudaStream_t stream);
+
+/** silu(gate) * up with gate/up separate tensors (the o1 llama MLP / TE MLP form):
+ *  the ATen chain rounds silu to the tensor dtype before the mul, so the kernel
+ *  keeps both roundings. */
+void draw_elt_silu_mul_bf16(const void *gate_bf16, const void *up_bf16, void *out_bf16,
+                            int64_t total, cudaStream_t stream);
+void draw_elt_silu_mul_f32(const void *gate_f32, const void *up_f32, void *out_f32,
+                           int64_t total, cudaStream_t stream);
+
+/** gelu: ActivationGeluKernel.cu. erf = x*0.5*(1+erf(x*M_SQRT1_2)); tanh uses
+ *  kBeta*(x + kKappa*x^3) where ATen's default -fmad contracts the inner
+ *  mul+add into a single-rounding FMA - __fmaf_rn pins that. tanh selects the
+ *  approximate branch when nonzero. */
+void draw_elt_gelu_bf16(const void *x_bf16, void *out_bf16, int64_t total, int tanh,
+                        cudaStream_t stream);
+void draw_elt_gelu_f32(const void *x_f32, void *out_f32, int64_t total, int tanh,
+                       cudaStream_t stream);
+
+/** tanh in opmath fp32 (UnaryGeometricTanhKernel.cu ::tanh), one bf16 round. */
+void draw_elt_tanh_bf16(const void *x_bf16, void *out_bf16, int64_t total, cudaStream_t stream);
+
+/** Dense a + b, bf16 math in fp32, one round (TensorIterator binary add). */
+void draw_elt_add_bf16(const void *a_bf16, const void *b_bf16, void *out_bf16, int64_t total,
+                       cudaStream_t stream);
+void draw_elt_add_f32(const void *a_f32, const void *b_f32, void *out_f32, int64_t total,
+                      cudaStream_t stream);
+void draw_elt_sub_f32(const void *a_f32, const void *b_f32, void *out_f32, int64_t total,
+                      cudaStream_t stream);
+
+/** a * b with either operand optionally broadcast from [1] (the 0-dim sigma /
+ *  clip_val operands of the sampler), IEEE fp32 mul. da/db are 1 or total. */
+void draw_elt_mul_f32(const void *a_f32, const void *b_f32, void *out_f32, int64_t total,
+                      int64_t da, int64_t db, cudaStream_t stream);
+/** a / b, IEEE fp32 division (DivFunctor - the divisor is a CUDA tensor, so no
+ *  reciprocal fold). db is 1 (the (1,1,1,1) sigma view) or total. */
+void draw_elt_div_f32(const void *a_f32, const void *b_f32, void *out_f32, int64_t total,
+                      int64_t db, cudaStream_t stream);
+/** a * s with s a host double converted to fp32 like ATen's scalar_value<float>. */
+void draw_elt_mul_scalar_f32(const void *a_f32, double s, void *out_f32, int64_t total,
+                             cudaStream_t stream);
+/** min(max(x, lo), hi) with lo/hi device [1] broadcasts - the sampler's
+ *  step_noise.clamp(-clip_val, clip_val). min/max only, no rounding. */
+void draw_elt_clamp_f32(const void *x_f32, const void *lo_f32, const void *hi_f32,
+                        void *out_f32, int64_t total, cudaStream_t stream);
+
+/** where(mask, a, b): b dense [B, mid, d], a dense [B, 1, d] (b*d + c), mask
+ *  dense [B, mid] bytes (i / d) - the o1 <|tms|> injection layout. Pure select. */
+void draw_elt_where_bf16(const void *mask_u8, const void *a_bf16, const void *b_bf16,
+                         void *out_bf16, int64_t b, int64_t mid, int64_t d,
+                         cudaStream_t stream);
 
 /** Number of compiled CUTLASS tile configs for the fused-scale int8 GEMM. */
 int draw_scaled_mm_num_configs(void);

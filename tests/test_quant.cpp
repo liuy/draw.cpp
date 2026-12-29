@@ -12,7 +12,10 @@
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <doctest/doctest.h>
 
+#include <array>
+
 #include "kernels.h"
+#include "elt.h"
 #include "cudnn_sdpa.h"
 #include "lt.h"
 #include "ops.h"
@@ -1517,4 +1520,231 @@ TEST_CASE("sdpa_memeff is bitwise at::SDPA's mem-efficient branch at the census 
   const draw::SdpaMemeffRouteStats after = draw::sdpa_memeff_route_stats();
   CHECK_EQ(after.direct - before.direct, direct_calls + 1);
   CHECK_EQ(after.fallback - before.fallback, fallback_calls);
+}
+
+namespace {
+at::Tensor elt_randn(at::IntArrayRef shape, at::ScalarType dt) {
+  return at::randn(shape, at::TensorOptions().dtype(at::kFloat)).to(dt);
+}
+}  // namespace
+
+TEST_CASE("elt_addcmul is bitwise at::addcmul at the gate/residual shapes") {
+  // qwen gated_residual: (1, seq, 4096) with a (1, 1, 4096) t=0/sampled-t gate pair;
+  // flux3 residual: (2, N, 12288) with (2, 1, 12288) gates, the ones_like
+  // addcmul(out, mlp_act, ones) with a (B, N, 1) t2, and the scalar-tail shape.
+  for (const auto &sh : {std::array<int64_t, 3>{1, 4146, 4096}, std::array<int64_t, 3>{2, 4096, 12288},
+                         std::array<int64_t, 3>{1, 4101, 4096}}) {
+    at::Tensor x = elt_randn(sh, at::kBFloat16).cuda().contiguous();
+    at::Tensor y = elt_randn(sh, at::kBFloat16).cuda().contiguous();
+    at::Tensor g = at::randn({sh[0], 1, sh[2]}, at::TensorOptions().dtype(at::kFloat))
+                       .mul(0.1)
+                       .to(at::kBFloat16)
+                       .cuda()
+                       .contiguous();
+    at::Tensor want = at::addcmul(x, y, g);
+    at::Tensor got = draw::elt_addcmul(x, y, g);
+    CHECK(at::equal(got, want));
+    // The in-place form on a dense slice view (the flux3 span write).
+    const int64_t a = sh[1] / 4, len = sh[1] / 2;
+    at::Tensor xs = x.slice(1, a, a + len);
+    at::Tensor base = x.clone();
+    base.slice(1, a, a + len).addcmul_(y.slice(1, a, a + len), g);
+    draw::elt_addcmul_into(xs, y.slice(1, a, a + len), g);
+    CHECK(at::equal(xs, base.slice(1, a, a + len)));
+    CHECK(at::equal(x, base));
+  }
+  // The non-contiguous gate (the mod3 chunk view of a (B, 1, 3*d) linear output).
+  at::Tensor v = elt_randn({1, 1, 12288}, at::kBFloat16).cuda().contiguous();
+  at::Tensor lin = elt_randn({1, 1, 3 * 4096}, at::kFloat).mul(0.05).to(at::kBFloat16).cuda();
+  auto gate_parts = lin.chunk(3, -1);
+  at::Tensor xg = elt_randn({1, 256, 4096}, at::kBFloat16).cuda().contiguous();
+  at::Tensor yg = elt_randn({1, 256, 4096}, at::kBFloat16).cuda().contiguous();
+  CHECK(at::equal(draw::elt_addcmul(xg, yg, gate_parts[0]), at::addcmul(xg, yg, gate_parts[0])));
+  // The dense (B, mid, 1) t2 form: addcmul(out, mlp_act, ones_like(out[..., :1])).
+  at::Tensor o = elt_randn({2, 1024, 12288}, at::kBFloat16).cuda().contiguous();
+  at::Tensor m = elt_randn({2, 1024, 12288}, at::kBFloat16).cuda().contiguous();
+  at::Tensor ones = at::ones_like(o.slice(-1, 0, 1));
+  at::Tensor want = at::addcmul(o, m, ones);
+  CHECK(at::equal(draw::elt_addcmul(o, m, ones), want));
+  // Scalar kernel path: a shape whose total is not a multiple of the 8-wide vector.
+  at::Tensor xs = elt_randn({1, 7, 4095}, at::kBFloat16).cuda().contiguous();
+  at::Tensor ys = elt_randn({1, 7, 4095}, at::kBFloat16).cuda().contiguous();
+  at::Tensor gs = at::randn({1, 1, 4095}, at::TensorOptions().dtype(at::kFloat))
+                      .mul(0.1)
+                      .to(at::kBFloat16)
+                      .cuda()
+                      .contiguous();
+  CHECK(at::equal(draw::elt_addcmul(xs, ys, gs), at::addcmul(xs, ys, gs)));
+  // Out of the claimed regime (fp32) -> the ATen fallback, same values.
+  at::Tensor xf = elt_randn({2, 5, 64}, at::kFloat).cuda().contiguous();
+  at::Tensor yf = elt_randn({2, 5, 64}, at::kFloat).cuda().contiguous();
+  at::Tensor gf = elt_randn({2, 1, 64}, at::kFloat).cuda().contiguous();
+  CHECK(at::equal(draw::elt_addcmul(xf, yf, gf), at::addcmul(xf, yf, gf)));
+}
+
+TEST_CASE("elt_silu and elt_silu_mul are bitwise the ATen chains") {
+  for (const auto &sh : {std::vector<int64_t>{2, 4096}, {1, 4101, 4096}, {1, 2, 128, 128},
+                         {1, 32, 2048, 2048}, {1, 4, 2, 2, 3}}) {
+    at::Tensor x = elt_randn(sh, at::kBFloat16).cuda().contiguous();
+    CHECK(at::equal(draw::elt_silu(x), at::silu(x)));
+  }
+  at::Tensor xf = elt_randn({1, 58, 12288}, at::kFloat).cuda().contiguous();
+  CHECK(at::equal(draw::elt_silu(xf), at::silu(xf)));
+  for (const auto &sh : {std::vector<int64_t>{1, 4101, 4096}, {1, 4097, 4096}}) {
+    at::Tensor g = elt_randn(sh, at::kBFloat16).cuda().contiguous();
+    at::Tensor u = elt_randn(sh, at::kBFloat16).cuda().contiguous();
+    CHECK(at::equal(draw::elt_silu_mul(g, u), at::silu(g).mul_(u)));
+  }
+  at::Tensor gf = elt_randn({1, 226, 12288}, at::kFloat).cuda().contiguous();
+  at::Tensor uf = elt_randn({1, 226, 12288}, at::kFloat).cuda().contiguous();
+  CHECK(at::equal(draw::elt_silu_mul(gf, uf), at::silu(gf).mul_(uf)));
+  // Out of the dtype claim (fp16) -> ATen, same values.
+  at::Tensor h = elt_randn({1, 2, 3, 4}, at::kHalf).cuda().contiguous();
+  CHECK(at::equal(draw::elt_silu(h), at::silu(h)));
+}
+
+TEST_CASE("elt_gelu erf/tanh and elt_tanh are bitwise the ATen activations") {
+  for (const auto &sh : {std::vector<int64_t>{1, 50, 4096}, {1720, 4864}, {2, 1024, 4096},
+                         {1, 3, 64, 8192}}) {
+    at::Tensor xb = elt_randn(sh, at::kBFloat16).cuda().contiguous();
+    CHECK(at::equal(draw::elt_gelu_erf(xb), at::gelu(xb)));
+    CHECK(at::equal(draw::elt_gelu_tanh(xb), at::gelu(xb, "tanh")));
+    at::Tensor xf = xb.to(at::kFloat).contiguous();
+    CHECK(at::equal(draw::elt_gelu_erf(xf), at::gelu(xf)));
+    CHECK(at::equal(draw::elt_gelu_tanh(xf), at::gelu(xf, "tanh")));
+  }
+  at::Tensor t = elt_randn({2, 4096}, at::kBFloat16).cuda().contiguous();
+  CHECK(at::equal(draw::elt_tanh(t), t.tanh()));
+}
+
+TEST_CASE("elt_add is bitwise the ATen add at the residual shapes") {
+  for (const auto &sh : {std::vector<int64_t>{1, 4096, 4096}, {1, 4097, 4096},
+                         {2, 1024, 4096}}) {
+    at::Tensor a = elt_randn(sh, at::kBFloat16).cuda().contiguous();
+    at::Tensor b = elt_randn(sh, at::kBFloat16).cuda().contiguous();
+    at::Tensor want = a + b;
+    at::Tensor got = draw::elt_add(a, b);
+    CHECK(at::equal(got, want));
+    // The in-place form (qwen_vae's h.add_(sc)).
+    at::Tensor ha = a.clone();
+    ha.add_(b);
+    draw::elt_add_into(a, b);
+    CHECK(at::equal(a, ha));
+  }
+  at::Tensor af = elt_randn({1, 16, 128, 128}, at::kFloat).cuda().contiguous();
+  at::Tensor bf_ = elt_randn({1, 16, 128, 128}, at::kFloat).cuda().contiguous();
+  CHECK(at::equal(draw::elt_add(af, bf_), af + bf_));
+}
+
+TEST_CASE("the fp32 sampler ops are bitwise the ATen TensorIterator ops") {
+  const auto sh = std::vector<int64_t>{1, 16, 128, 128};
+  at::Tensor x = elt_randn(sh, at::kFloat).cuda().contiguous();
+  at::Tensor y = elt_randn(sh, at::kFloat).cuda().contiguous();
+  CHECK(at::equal(draw::elt_sub_f32(x, y), x - y));
+  CHECK(at::equal(draw::elt_add(x, y), x + y));
+  CHECK(at::equal(draw::elt_mul_scalar_f32(x, 2.5), x * 2.5));
+  CHECK(at::equal(draw::elt_mul_scalar_f32(x, 7.6), x * 7.6));
+  CHECK(at::equal(draw::elt_mul_f32(x, y), x * y));
+  // The (1,1,1,1) sigma divisor view: a true division, no reciprocal fold.
+  at::Tensor sig =
+      at::tensor({0.7}, at::TensorOptions().dtype(at::kFloat).device(at::kCUDA)).view({1, 1, 1, 1});
+  CHECK(at::equal(draw::elt_div_f32(x, sig), x / sig));
+  // The 0-dim sigma broadcast on the left (sample_lcm's noise_scaling).
+  at::Tensor s0 = at::tensor({0.3}, at::TensorOptions().dtype(at::kFloat).device(at::kCUDA));
+  CHECK(at::equal(draw::elt_mul_f32(s0, x), s0 * x));
+  // The step_noise clamp with 0-dim CUDA bounds.
+  at::Tensor lo = (-s0).contiguous();
+  at::Tensor hi = s0.contiguous();
+  at::Tensor cl = elt_randn(sh, at::kFloat).cuda().contiguous();
+  CHECK(at::equal(draw::elt_clamp_f32(cl, lo, hi), cl.clamp(lo, hi)));
+  // Non-contiguous input (a transposed view) falls back and stays bitwise.
+  at::Tensor xt = elt_randn({1, 16, 128, 128}, at::kFloat).cuda().transpose(2, 3);
+  CHECK(at::equal(draw::elt_sub_f32(xt, xt), xt - xt));
+}
+
+TEST_CASE("elt_where replicates the <|tms|> injection bitwise") {
+  const int64_t s = 31, d = 4096;
+  at::Tensor b = elt_randn({1, s, d}, at::kBFloat16).cuda().contiguous();
+  at::Tensor a = elt_randn({1, 1, d}, at::kBFloat16).cuda().contiguous();
+  at::Tensor mask = at::zeros({1, s, 1}, at::TensorOptions().dtype(at::kBool).device(at::kCUDA));
+  mask.slice(1, 0, 4).fill_(true);
+  at::Tensor want = at::where(mask.expand_as(b), a.expand_as(b), b);
+  at::Tensor got = draw::elt_where(mask, a, b);
+  CHECK(at::equal(got, want));
+  // The select must actually select: masked rows equal a, unmasked equal b.
+  CHECK(at::equal(got.slice(1, 0, 4), a.expand_as(b).slice(1, 0, 4)));
+  CHECK(at::equal(got.slice(1, 4, s), b.slice(1, 4, s)));
+}
+
+TEST_CASE("the elementwise route counters pin the paths and the DRAW_OPS_ELEM hatch") {
+  const auto sh = std::vector<int64_t>{1, 64, 512};
+  at::Tensor x = elt_randn(sh, at::kBFloat16).cuda().contiguous();
+  at::Tensor y = elt_randn(sh, at::kBFloat16).cuda().contiguous();
+  at::Tensor g = at::randn({1, 1, 512}, at::TensorOptions().dtype(at::kFloat))
+                     .mul(0.1)
+                     .to(at::kBFloat16)
+                     .cuda()
+                     .contiguous();
+  at::Tensor mask = at::zeros({1, 64, 1}, at::TensorOptions().dtype(at::kBool).device(at::kCUDA));
+  mask.slice(1, 0, 3).fill_(true);
+  at::Tensor xf = elt_randn({1, 64, 512}, at::kFloat).cuda().contiguous();
+  auto before = draw::elt_route_stats();
+  (void)draw::elt_addcmul(x, y, g);
+  (void)draw::elt_silu(x);
+  (void)draw::elt_silu_mul(x, y);
+  (void)draw::elt_gelu_tanh(x);
+  (void)draw::elt_gelu_erf(xf);
+  (void)draw::elt_tanh(x);
+  (void)draw::elt_add(x, y);
+  (void)draw::elt_sub_f32(xf, xf);
+  (void)draw::elt_mul_f32(xf, xf);
+  (void)draw::elt_div_f32(xf, xf);
+  (void)draw::elt_mul_scalar_f32(xf, 2.5);
+  (void)draw::elt_clamp_f32(xf, xf.select(0, 0).select(0, 0).select(0, 0).view({1}),
+                            xf.select(0, 0).select(0, 0).select(0, 0).view({1}));
+  (void)draw::elt_where(mask, g, y);
+  const auto after = draw::elt_route_stats();
+  CHECK_EQ(after.addcmul - before.addcmul, 1);
+  CHECK_EQ(after.silu - before.silu, 1);
+  CHECK_EQ(after.silu_mul - before.silu_mul, 1);
+  CHECK_EQ(after.gelu - before.gelu, 2);
+  CHECK_EQ(after.tanh - before.tanh, 1);
+  CHECK_EQ(after.add - before.add, 1);
+  CHECK_EQ(after.sub - before.sub, 1);
+  CHECK_EQ(after.mul - before.mul, 1);
+  CHECK_EQ(after.div - before.div, 1);
+  CHECK_EQ(after.mul_scalar - before.mul_scalar, 1);
+  CHECK_EQ(after.clamp - before.clamp, 1);
+  CHECK_EQ(after.where - before.where, 1);
+  CHECK_EQ(after.fallback - before.fallback, 0);
+
+  // The escape hatch: every wrapper routes to the ATen op (which the earlier cases
+  // proved bitwise identical), nothing lands in the direct counters.
+  ::setenv("DRAW_OPS_ELEM", "0", 1);
+  auto before_off = draw::elt_route_stats();
+  CHECK(at::equal(draw::elt_addcmul(x, y, g), at::addcmul(x, y, g)));
+  CHECK(at::equal(draw::elt_silu(x), at::silu(x)));
+  CHECK(at::equal(draw::elt_silu_mul(x, y), at::silu(x).mul_(y)));
+  CHECK(at::equal(draw::elt_gelu_tanh(x), at::gelu(x, "tanh")));
+  CHECK(at::equal(draw::elt_tanh(x), x.tanh()));
+  CHECK(at::equal(draw::elt_add(x, y), x + y));
+  CHECK(at::equal(draw::elt_sub_f32(xf, xf), xf - xf));
+  CHECK(at::equal(draw::elt_mul_f32(xf, xf), xf * xf));
+  CHECK(at::equal(draw::elt_div_f32(xf, xf), xf / xf));
+  CHECK(at::equal(draw::elt_mul_scalar_f32(xf, 2.5), xf * 2.5));
+  CHECK(at::equal(draw::elt_where(mask, g, y), at::where(mask, g.expand_as(y), y)));
+  const auto after_off = draw::elt_route_stats();
+  ::setenv("DRAW_OPS_ELEM", "1", 1);
+  CHECK_EQ(after_off.addcmul - before_off.addcmul, 0);
+  CHECK_EQ(after_off.silu - before_off.silu, 0);
+  CHECK_EQ(after_off.silu_mul - before_off.silu_mul, 0);
+  CHECK_EQ(after_off.gelu - before_off.gelu, 0);
+  CHECK_EQ(after_off.tanh - before_off.tanh, 0);
+  CHECK_EQ(after_off.add - before_off.add, 0);
+  CHECK_EQ(after_off.sub - before_off.sub, 0);
+  CHECK_EQ(after_off.mul - before_off.mul, 0);
+  CHECK_EQ(after_off.div - before_off.div, 0);
+  CHECK_EQ(after_off.mul_scalar - before_off.mul_scalar, 0);
+  CHECK_EQ(after_off.where - before_off.where, 0);
+  CHECK_GT(after_off.fallback - before_off.fallback, 10);
 }
