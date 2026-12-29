@@ -864,3 +864,7 @@ widget 值、缓存状态），必须显式 pin 语义或拒绝支持该形态�
 `--vae-decode untiled|tiled|auto` 显式 pin（Auto 的兜底触发时字节声明为环境相关）；ISTTP
 非 4MP 恒等形态显式报错（lanczos 正语义未实现）。ViT 整塔 BF16 是 comfy 官方政策，非偶然，
 合法对齐。
+
+## 性能验收规则
+
+迁移/优化轮的 bench 验收必须含**同命令全步口径的 on/off A/B**（完整 25/50 步 gen 各跑一次对比），e2e 车道（2 步锚）与 op 表探不到逐步热路径的回退——判例：creation 轮的 cat 非连续臂标量核慢 6.1 倍（41 vs 250 GB/s），op 表全平、e2e 车道墙钟一致，全步 A/B 才暴露 +4%。搬运类核的健全性检查 = 实测带宽对 memcpy 理论值（连续臂 ~250 GB/s @4060 Ti）。
