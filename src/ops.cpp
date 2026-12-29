@@ -5,6 +5,7 @@
 #include <ATen/cuda/CUDAContext.h>
 
 #include "kernels.h"
+#include "norm.h"
 
 #include <cmath>
 #include <stdexcept>
@@ -123,8 +124,8 @@ std::pair<at::Tensor, at::Tensor> rms_rope(const at::Tensor &q, const at::Tensor
                         static_cast<float>(eps), at::cuda::getCurrentCUDAStream());
     return {q_out, k_out};
   }
-  const at::Tensor q_norm = at::rms_norm(q, {q.size(-1)}, q_scale.to(q.scalar_type()), eps);
-  const at::Tensor k_norm = at::rms_norm(k, {k.size(-1)}, k_scale.to(k.scalar_type()), eps);
+  const at::Tensor q_norm = norm_rms_norm(q, {q.size(-1)}, q_scale.to(q.scalar_type()), eps);
+  const at::Tensor k_norm = norm_rms_norm(k, {k.size(-1)}, k_scale.to(k.scalar_type()), eps);
   return {apply_rope1(q_norm, pe), apply_rope1(k_norm, pe)};
 }
 
@@ -144,7 +145,7 @@ at::Tensor adaln(const at::Tensor &x, const at::Tensor &scale, const at::Tensor 
                      at::cuda::getCurrentCUDAStream());
     return out;
   }
-  at::Tensor ln = at::layer_norm(x, at::IntArrayRef{d}, {}, {}, eps);
+  at::Tensor ln = norm_layer_norm(x, at::IntArrayRef{d}, {}, {}, eps);
   // The mul and the add are two separately rounded ATen ops; one kernel keeps that exact
   // value sequence without the two intermediate full-tensor writes.
   if (ln.is_cuda() && ln.is_contiguous() && s2.is_contiguous() && shift.is_contiguous() &&
@@ -161,7 +162,7 @@ at::Tensor adaln(const at::Tensor &x, const at::Tensor &scale, const at::Tensor 
 at::Tensor zero_centered_rms(const at::Tensor &x, const at::Tensor &w, double eps) {
   // qwen_image21/model.py:23-25: the checkpoint stores scale - 1, and the norm runs in fp32.
   at::Tensor wf = w.to(at::kFloat) + 1.0;
-  return at::rms_norm(x.to(at::kFloat), {wf.size(0)}, wf, eps).to(x.scalar_type());
+  return norm_rms_norm(x.to(at::kFloat), {wf.size(0)}, wf, eps).to(x.scalar_type());
 }
 
 at::Tensor rms_norm_fp32(const at::Tensor &x, const at::Tensor &w, double eps) {

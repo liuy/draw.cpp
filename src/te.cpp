@@ -13,6 +13,7 @@
 
 #include "lt.h"
 #include "elt.h"
+#include "norm.h"
 #include "ops.h"
 #include "sdpa_memeff.h"
 #include "quant.h"
@@ -24,7 +25,7 @@ namespace {
 
 // comfy.ldm.common_dit.rms_norm: F.rms_norm over the last dim with the weight.
 at::Tensor rms(const at::Tensor &x, const at::Tensor &w, double eps) {
-  return at::rms_norm(x, {x.size(-1)}, w, eps);
+  return norm_rms_norm(x, {x.size(-1)}, w, eps);
 }
 
 }  // namespace

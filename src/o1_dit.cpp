@@ -10,6 +10,7 @@
 #include <stdexcept>
 
 #include "elt.h"
+#include "norm.h"
 #include "ops.h"
 #include "sdpa_flash.h"
 #include "te.h"
@@ -225,14 +226,14 @@ at::Tensor HiDreamO1DiT::forward(const at::Tensor &x, const at::Tensor &timestep
 
   for (int i = 0; i < config_.layers; i++) {
     const Layer &l = layers_[i];
-    at::Tensor h = at::rms_norm(hidden, {hidden.size(-1)}, l.ln1, config_.norm_eps);
+    at::Tensor h = norm_rms_norm(hidden, {hidden.size(-1)}, l.ln1, config_.norm_eps);
     at::Tensor q = l.q.forward(h).view({B, seq, config_.heads, config_.head_dim}).transpose(1, 2);
     at::Tensor k =
         l.k.forward(h).view({B, seq, config_.kv_heads, config_.head_dim}).transpose(1, 2);
     at::Tensor v =
         l.v.forward(h).view({B, seq, config_.kv_heads, config_.head_dim}).transpose(1, 2);
-    q = at::rms_norm(q, {config_.head_dim}, l.qn, config_.norm_eps);
-    k = at::rms_norm(k, {config_.head_dim}, l.kn, config_.norm_eps);
+    q = norm_rms_norm(q, {config_.head_dim}, l.qn, config_.norm_eps);
+    k = norm_rms_norm(k, {config_.head_dim}, l.kn, config_.norm_eps);
     q = te_apply_rope_split_half1(q, matrix);
     k = te_apply_rope_split_half1(k, matrix);
 
@@ -258,7 +259,7 @@ at::Tensor HiDreamO1DiT::forward(const at::Tensor &x, const at::Tensor &timestep
     if (i == 0) dbg("dbg_attn_out0", attn_out);
     hidden = draw::elt_add(hidden, attn_out);
 
-    h = at::rms_norm(hidden, {hidden.size(-1)}, l.ln2, config_.norm_eps);
+    h = norm_rms_norm(hidden, {hidden.size(-1)}, l.ln2, config_.norm_eps);
     // llama.py:987-1001 with the separate-projection fallback (the O1 forward calls the
     // block without a prefetch queue, so the CombinedLinear stays unprepared): silu(gate)
     // * up in bf16, then down as a plain int8 linear - the fused-swiglu and split-gate/up
@@ -277,7 +278,7 @@ at::Tensor HiDreamO1DiT::forward(const at::Tensor &x, const at::Tensor &timestep
     cache->valid = true;
   }
 
-  hidden = at::rms_norm(hidden, {hidden.size(-1)}, final_norm_, config_.norm_eps);
+  hidden = norm_rms_norm(hidden, {hidden.size(-1)}, final_norm_, config_.norm_eps);
   dbg("dbg_norm", hidden);
   // model.py:299-302: the target rows sit after the text segment; the hot path shifts by
   // the cached prefix.

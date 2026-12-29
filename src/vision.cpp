@@ -4,6 +4,7 @@
 
 #include "elt.h"
 #include "lt.h"
+#include "norm.h"
 #include "sdpa_flash.h"
 #include "sdpa_memeff.h"
 
@@ -204,7 +205,7 @@ at::Tensor Qwen3VLVisionModel::deepstack_merger(int i, const at::Tensor &x) cons
   const Merger &m = deepstack_mergers_[i];
   const int64_t merge_dim =
       static_cast<int64_t>(cfg_.hidden) * cfg_.spatial_merge * cfg_.spatial_merge;
-  at::Tensor h = at::layer_norm(x.view({-1, merge_dim}), {merge_dim}, m.norm_w, m.norm_b, 1e-6);
+  at::Tensor h = norm_layer_norm(x.view({-1, merge_dim}), {merge_dim}, m.norm_w, m.norm_b, 1e-6);
   return lt_linear(draw::elt_gelu_erf(lt_linear(h, m.fc1_w, m.fc1_b)), m.fc2_w, m.fc2_b);
 }
 
@@ -298,7 +299,7 @@ VisionOutput Qwen3VLVisionModel::forward(const at::Tensor &patches, const at::Te
   VisionOutput out;
   for (int i = 0; i < cfg_.depth; i++) {
     const Block &b = blocks_[i];
-    at::Tensor h = at::layer_norm(x, {cfg_.hidden}, b.norm1_w, b.norm1_b, 1e-6);
+    at::Tensor h = norm_layer_norm(x, {cfg_.hidden}, b.norm1_w, b.norm1_b, 1e-6);
     at::Tensor qkv = lt_linear(h, b.qkv_w, b.qkv_b)
                          .reshape({total, 3, cfg_.heads, cfg_.head_dim()})
                          .permute({1, 0, 2, 3});
@@ -336,7 +337,7 @@ VisionOutput Qwen3VLVisionModel::forward(const at::Tensor &patches, const at::Te
     o = o.transpose(1, 2).reshape({total, int64_t{cfg_.heads} * cfg_.head_dim()});
     x = x + lt_linear(o, b.proj_w, b.proj_b);
 
-    h = at::layer_norm(x, {cfg_.hidden}, b.norm2_w, b.norm2_b, 1e-6);
+    h = norm_layer_norm(x, {cfg_.hidden}, b.norm2_w, b.norm2_b, 1e-6);
     h = lt_linear(draw::elt_gelu_tanh(lt_linear(h, b.fc1_w, b.fc1_b)), b.fc2_w, b.fc2_b);
     x = x + h;
     vision_dbg("vit_block" + std::to_string(i), x);
@@ -352,7 +353,7 @@ VisionOutput Qwen3VLVisionModel::forward(const at::Tensor &patches, const at::Te
   // norm sees single-patch rows; the deepstack mergers norm the reshaped 4608 instead.
   // F.gelu default (erf) here too - only the block MLPs opt into tanh (qwen35.py:479).
   // NativeBf16: the pair runs the int8 convrot linear (the O1 checkpoint's own storage).
-  at::Tensor normed = at::layer_norm(x, {cfg_.hidden}, merger_.norm_w, merger_.norm_b, 1e-6)
+  at::Tensor normed = norm_layer_norm(x, {cfg_.hidden}, merger_.norm_w, merger_.norm_b, 1e-6)
                           .view({-1, cfg_.hidden * ms * ms});
   vision_dbg("vit_merger_in", x);
   if (merger_fc1_) {

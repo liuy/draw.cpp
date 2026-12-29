@@ -9,6 +9,7 @@
 #include <stdexcept>
 
 #include "kitchen_gn.h"
+#include "norm.h"
 #include "ops.h"
 #include "sdpa_memeff.h"
 
@@ -262,7 +263,7 @@ class Flux2VAE::Impl {
    *  (model.py:452-460): the fused path reaches it with channels_last q/k/v, and the
    *  head views force contiguous (B,1,hw,C) tensors before the SDPA. */
   at::Tensor attn_block(const at::Tensor &x) const {
-    at::Tensor h = at::group_norm(x, groups_, attn_.norm_w, attn_.norm_b, eps_, true);
+    at::Tensor h = norm_group_norm(x, groups_, attn_.norm_w, attn_.norm_b, eps_);
     at::Tensor q = conv2d(attn_.q, h, 0);
     at::Tensor k = conv2d(attn_.k, h, 0);
     at::Tensor v = conv2d(attn_.v, h, 0);
@@ -402,7 +403,7 @@ class Flux2VAE::Impl {
    *  differ (model.py:515-528 dispatches both through the same class). */
   at::Tensor attn_block2(const at::Tensor &x) const {
     const Attn &attn = enc_attn_;
-    at::Tensor h = at::group_norm(x, groups_, attn.norm_w, attn.norm_b, eps_, true);
+    at::Tensor h = norm_group_norm(x, groups_, attn.norm_w, attn.norm_b, eps_);
     at::Tensor q = conv2d(attn.q, h, 0);
     at::Tensor k = conv2d(attn.k, h, 0);
     at::Tensor v = conv2d(attn.v, h, 0);
@@ -448,9 +449,7 @@ class Flux2VAE::Impl {
             .view({1, 128, ph / 2, pw / 2});
     // autoencoder.py:211-215: eval batch norm over the running stats, cast to z's dtype
     // (affine=false -> no weight/bias).
-    x = at::batch_norm(x, at::Tensor(), at::Tensor(), bn_mean_.to(at::kHalf),
-                       bn_var_.to(at::kHalf), /*training=*/false, /*momentum=*/0.1, bn_eps_,
-                       /*cudnn_enabled=*/true);
+    x = norm_batch_norm_eval(x, bn_mean_.to(at::kHalf), bn_var_.to(at::kHalf), bn_eps_);
     return x.to(at::kFloat);
   }
 
