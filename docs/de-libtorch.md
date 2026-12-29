@@ -27,8 +27,8 @@ ATen 表面实测（`grep at::` 自由函数，v2.14.0）：**56 个算子**（�
 | RNG | randn(4) Generator/manual_seed(3) | **C** | Philox4_32-10 + normal_distribution 内核复刻 | 种子/offset 递增序 + Box-Muller 序复刻 | 1 |
 | upsample 族 | nearest2d exact2d bilinear bicubic lanczos_aa(5) | **C** | 自写采样核 | 边界/aa 权重与 ATen 逐位（lanczos_aa 最重） | 1-2 |
 | pooling | avg_pool2d(1) adaptive(1) | **C** | 自写 | 窗口求和序 | 0.5 |
-| 内存/布局 | cat(34) stack(8) constant_pad_nd(4) embedding(2) nonzero(2) index_select(7) chunk(8) contiguous/clone | **C** | 自写 gather/scatter/memcpy 核 | 逐位平凡（无算术） | 1 |
-| creation | empty(26) zeros(16) ones(3) full(3) arange(32) linspace(4) tensor(16) …like(5) from_blob(2) | 底座 | 底座 Tensor 自带（CPU+CUDA） | 逐位平凡；arange/linspace 遵守"CPU 查表后上卡"铁律 | 归底座轮 |
+| 内存/布局 | cat(34) stack(8) constant_pad_nd(4) embedding(2) nonzero(2) index_select(7) chunk(8) contiguous/clone | **C** | 自写 gather/scatter/memcpy 核 | 逐位平凡（无算术） | 1（本轮接 cat/stack/pad/index_select；chunk/at::index/embedding 后置） |
+| creation | empty(26) zeros(16) ones(3) full(3) arange(32) linspace(4) tensor(16) …like(5) from_blob(2) | 底座 | 底座 Tensor 自带（CPU+CUDA）；本轮接 arange/linspace 全 dtype 面 + 创建族的输出分配走自有 allocator | 逐位平凡；arange/linspace 遵守"CPU 查表后上卡"铁律（生成公式考古见 §十七） | 归底座轮 |
 | int8 GEMM | _int_mm(5) | **D** | 已有（cutlass_gemm.cu + int8_gemm_lt） | 已位级（int32 精确） | 0（换管道即可） |
 | SAGE attn | klein int8 块 | **D** | 已有（kitchen_sage vendor） | 已位级 | 0 |
 | 融合核 | swiglu/rotate+quant/rms_rope/adaln | **D** | 已有（kernels.cu） | 已位级（test_ops 钉死） | 0 |
@@ -41,7 +41,7 @@ C 9、D 3。调用密度大头：GEMM 族（37 次）+ elementwise（50+ 次）+
 在底座里保留 CPU 实现；"查表先 CPU 算完再上卡"的既定铁律（inv_freq、sigma 表、vision 坐标表）
 意味着相当一部分 arange/linspace/cos/sin 调用留在 CPU 路径，底座的 CPU Tensor 一并覆盖。
 
-## 二、张量底座设计
+## 二、张量底座设计（第十轮实施态定稿）
 
 参考实现取舍（调研结论）：
 
@@ -55,29 +55,40 @@ C 9、D 3。调用密度大头：GEMM 族（37 次）+ elementwise（50+ 次）+
 - **取 candle 的形状**（storage + strided layout，无维数上限），**取 torch/ggml 的内存模型**
   （caching allocator——candle 的逐分配在我们的 1.44 s/it 基线下不可行），流模型自建。
 
-设计（实现轮落 `src/tensor.{h,cpp}` + `src/allocator.cpp`）：
+### 本轮实施态（签名裁决下的最小面）
 
-- `Tensor`：`dtype ∈ {fp32, bf16, fp16, i8, i32, i64, bool, u8}`、`Shape`（int64 向量）、
-  `strides`（元素单位）、`storage_offset`、`std::shared_ptr<Storage>`。`Storage{data, nbytes,
-  device, deleter}`。视图操作（transpose/reshape/slice）纯元数据，与 at::Tensor 同语义
-  （`is_contiguous`/`is_non_overlapping_and_dense` 判定照抄 ATen 语义——GEMM 族直连的
-  cublasCommonArgs 折叠依赖这些判定）。
-- `Device{CPU | CUDA(index)}`；单一 GPU 纪律。
-- **allocator**：自有 caching allocator——段式 cudaMalloc + 尺寸桶空闲表 + **流标签**
-  （块记录分配时所在流；跨流释放走事件栅栏，语义对齐 c10 的 record_stream，原因：TE 权重
-  预取的侧流别名陷阱（AGENTS.md「跨流裸 cudaMemcpy」条目）在生产中已咬过一次）。
-  CUDA Graph 池（`--cuda-graph` 的 capture 语义）后置到 SDPA 族轮——届时 allocator 需要
-  graph pool 通道，接口预留不实现。
-- **streams**：`CudaStream` 薄封装（默认流 + 命名侧流）；`StreamGuard`。迁移期底座侧的
-  "当前流"= `at::cuda::getCurrentCUDAStream()`（shim 层桥接，见下）。
+**签名策略裁决（本轮）**：全局函数签名不改（风险过大，且 60+ 调用点的机械替换会淹没位级
+审查）——底座在本轮以"storage + allocator + shim"的最小实施态落地，**strided-view 自有
+Tensor 类与 from_aten 反向借用随签名大迁移一起落收官轮**（那里才有它的消费者）。本轮
+底座的三件事：
+
+- **Storage**（`src/tensor.h`）：引用计数 byte buffer（`data / nbytes / device_index /
+  alloc_stream`），`std::shared_ptr` 计数。创建族输出经它分配，`to_aten` 包成
+  at::Tensor（见下），ATen 侧从此不再为已迁算子分配。
+- **allocator**（`src/tensor.cpp`）：自有 caching allocator——cudaMalloc 段（2MB 粒度）+
+  每流空闲表（512B 粒度 best-fit）+ **record_stream 等价物**（`storage_record_stream`：
+  块记录外流使用；释放时对每条外流 `cudaEventRecord`，事件未完成的块进 pending 列表
+  不参与复用，alloc/empty_cache 时回收）。语义对齐 c10 的 recordStream/release——
+  TE 权重预取的侧流别名陷阱（AGENTS.md「跨流裸 cudaMemcpy」条目）在生产中已咬过
+  一次，接口现在就有，签名迁移轮的算子必须按 c10 纪律调用。`empty_cache()` 释放
+  事件已完成的空闲块。CPU 面走 64B 对齐的 posix_memalign（c10 CPU allocator 同款）。
+  CUDA Graph 捕获区内分配 = cudaMalloc 会毒化捕获——warmup 先行分配使捕获期命中
+  池（同形状），池未命中时既有捕获失败闩回退 eager 兜底，capture-aware graph pool
+  预留给收官轮。
 - **ATen 互转 shim**（迁移期的关键结构，保证"算子逐个迁移而全局签名不炸"）：
-  - `from_aten(at::Tensor) -> Tensor`：零拷贝（包 data_ptr + shape/stride，ATen 侧持引用）。
-  - `to_aten(Tensor) -> at::Tensor`：`from_blob` + shared_ptr keep-alive 闭包。
-  - **新算子签名保持 at::Tensor 进出**（本轮 lt_linear 即如此：内部直连库，边界零改）。
-    底座类型在算子实现内部生长；全量迁移完成后再做一次性签名切换（最后一轮）。
-- RNG：`PhiloxState`（seed + offset），`randn` 的 offset 递增率复刻
-  distribution_kernel.cu（每个 launch 消耗 `(grid*block/4)*unroll` 个 counter——精确值
-  待 RNG 轮探针定案）。
+  - `to_aten(storage, sizes, strides, dtype)`：`at::from_blob` + keep-alive 闭包
+    （deleter 持 shared_ptr，张量死亡 → Storage 释放 → 块回自有池），**零拷贝**。
+    元数据（shape/stride/dtype/device）仍由 at::Tensor 携带——视图语义
+    （`suggest_memory_format`/`is_contiguous`/narrow 的 stride 数学）直接读 ATen 的
+    判定，不重抄（它们是纯元数据，不进执行面）。
+  - `from_aten`（零拷贝借用自有类型）：**随自有 strided-view Tensor 类一起落收官轮**
+    （本轮无消费者，不造死代码——路线图如实记录）。
+  - 新算子签名保持 at::Tensor 进出。底座类型在算子实现内部生长；全量迁移完成后再做
+    一次性签名切换（最后一轮）。
+
+RNG：`PhiloxState`（seed + offset），`randn` 的 offset 递增率复刻
+distribution_kernel.cu（每个 launch 消耗 `(grid*block/4)*unroll` 个 counter——精确值
+待 RNG 轮探针定案；第九轮已实测钉死，见 §十六）。
 
 ## 三、GEMM 族位保真规格（A 档判例，本轮切片落地）
 
@@ -127,15 +138,18 @@ cuda/CublasHandlePool.cpp）+ venv214 默认值实证（TF32 off、无 workspace
    外积。flag `DRAW_LT_GEMM`。
    普查勘误：VAE 无 GEMM 调用点（conv + SDPA only），路线图原列的"VAE 线性"不存在。
 3. elementwise C 族（raw-ptr 核，无底座依赖，与既有 kernels.cu 并轨）。
-4. **底座轮**：tensor/allocator/streams 落地 + creation 族 + from_aten/to_aten shim；
-   内存/布局族（cat/pad/embedding/nonzero）随之。
-5. norm 族（rms/LN 契约已钉，group_norm/batch_norm 考古）。
-6. conv 族（cuDNN 直连，VAE encode/decode + flux2 strip 语义）——**已完成（§十五）**。
-7. upsample/pooling/RNG/杂项。
-8. SDPA 族（§五/§八-§十二）——cudnn 段已直连（第三轮）；flash 已 vendor（第四轮，
+4. **底座轮（第十轮，本轮）**：Storage + caching allocator（record_stream 等价物）+
+   to_aten shim 落地（§二实施态；自有 strided-view Tensor 类与 from_aten 随收官轮的
+   签名切换落地）+ creation/layout 族（cat/stack/arange/linspace/pad/index_select，
+   §十七）；chunk/…like/zeros-ones-full/at::index/embedding 面后置。norm 族（rms/LN
+   契约已钉，group_norm/batch_norm 考古）——已完成（§十四）。
+5. conv 族（cuDNN 直连，VAE encode/decode + flux2 strip 语义）——**已完成（§十五）**。
+6. upsample/pooling/RNG/杂项——已完成（§十六）。
+7. SDPA 族（§五/§八-§十二）——cudnn 段已直连（第三轮）；flash 已 vendor（第四轮，
    §十一）；mem_efficient 已 vendor（第五轮，§十二）；math 后端零生产调用（普查 §九），
    无需自写。**attention 家族完成：全部生产段脱离 ATen 执行。**
-9. 收官：删 ATen 路径与 libtorch 链接、签名一次性切换、全量 make check + bench。
+8. 收官：删 ATen 路径与 libtorch 链接、签名一次性切换（含自有 strided-view Tensor 类、
+   from_aten、allocator 的 capture-aware graph pool）、全量 make check + bench。
 
 ## 五、attention 专项调查（本轮只调查不实现）
 
@@ -740,3 +754,101 @@ src/*.cpp）+ 可达性判定（沿 o1_prepare_ref 的恒等守卫与 qwen ISTTP
 - 性能：qwen txt2img **1.42-1.44 s/it**（基线 1.44）、te 2168-2211 ms（基线 2255）、vae 1221-1227 ms（基线带 1198-1356）；bench op 表见 `make bench` 复跑记录（噪声带内）。
 
 留 ATen 面（本轮后）：lanczos_aa、vision bilinear、kitchen_gn 内部链、vae_rms_norm 尾链、creation/layout 底座族、CPU 面（PNG/tokenizer）——与 §一 分类账同步。
+
+## 十七、底座轮：tensor/allocator + creation/layout 族（第十轮，2026-12-29）
+
+### 底座实施态（§二定稿的落地）
+
+`src/tensor.{h,cpp}`（draw_ops 层）：`Storage`（引用计数 byte buffer：data/nbytes/
+device_index/alloc_stream + 外流 fence 表）+ 自有 caching allocator——512B/2MB 两级
+尺寸桶（c10 大小池分法）、每流空闲表（块只回生自己的流）、`storage_record_stream`
+（c10 recordStream 等价：外流使用打 `cudaEventDisableTiming` fence，释放时块进
+pending 列表，alloc/empty_cache 前 sweep 已完成事件）+ `allocator_empty_cache()` +
+CPU 面 64B posix_memalign。`to_aten` = `at::from_blob` + keep-alive 闭包（deleter
+持 shared_ptr——张量死亡即块回池），零拷贝；元数据（shape/stride/memory format）仍由
+at::Tensor 携带，walk 层直接读 ATen 的判定（`suggest_memory_format`/narrow 是纯
+元数据，不进执行面）。**签名策略裁决**：本轮不改全局签名；自有 strided-view Tensor
+类与 from_aten 反向借用随收官轮签名切换落地（本轮无消费者，不造死代码）。CUDA Graph
+捕获区内分配 = cudaMalloc 会毒化捕获：warmup 先行使捕获期命中池，池未命中走既有
+闩死回退 eager；capture-aware graph pool 预留收官轮。
+
+### 生成公式考古（ATen v2.14.0，逐函数钉死）
+
+| 算子 | ATen 源 | 契约 |
+|---|---|---|
+| cat | TensorShape.cpp meta::cat + cuda/Shape.cu cat_out_cuda | 输出 = `empty(sizes, mf)`，mf = cat_compute_output_memory_format（任一 suggest Contiguous → Contiguous；分歧 → Contiguous；否则公共 CL）。全部内核臂（CatArrayBatchedCopy*、alignedK/vectorized 变体、narrow+copy_ 兜底）都是确定性字节搬运——位级等价 = 输出布局 + 非连续输入的逻辑 gather 序。skip 规则 = numel==0 ∧ dim==1（legacy）；dim 锚定用 legacy_cat_wrap_dim（1-D 空张量不锚定）。stack = cat 底下：wrapped_dim < ndim 走 cat(原张量, wrapped) + view（快分支），dim==ndim 走 unsqueeze(dim) 再 cat |
+| arange | cpu/RangeFactoriesKernel.cpp + cuda/RangeFactories.cu + RangeUtils.h | 尺寸 = double ceil((end-start)/step)；**int64 全整型分支在 ceil 前做整型除法截断**（`(xend-xstart+xstep-sgn)/xstep` 全 int64——升 double 会把 arange(0,128,2) 的 64 算成 65，红灯实证）。CPU fp32 = accscalar **double** 标量式 + Vectorized 向量填充混跑（向量 lane 对 `float(start+step*idx)+k*step` 再舍入）→ **只有整性 start/step 才两条通道位级一致，claim 限整型**；CUDA fp32 = accscalar float 纯标量核（`inc = xstep*(float)ind; val = xstart+inc` 双语句双舍入）→ verbatim 转录即可位级 |
+| linspace | 同上 | CPU/CUDA 都是逐元素标量核（CPU 注释明言去向量化）。step = (end-start)/(steps-1)（scalar_t 算术），halfway = steps/2 镜像（i<half ? start+step·i : end-step·(steps-i-1)）。**CPU 侧 wheel 构建把 mul+add 收缩成单舍入 FMA**（libtorch CPU 的 -ffp-contract=fast；本项目 TU 的 gcc 不收缩——与 norm 轮"verbatim 即位级"判例相反，此处 verbatim 文本差 1 ulp，必须显式 `std::fmaf`；64 步 0→1023 表 0/64 不匹配 → FMA 后 0/64）；steps==1 走 fill_(start) 臂 |
+| constant_pad_nd | PadNd.cpp | 负 pad 先 narrow（纯元数据）；全非正 → clone 臂（留 ATen）；否则 output = `empty(new_shape, suggest_memory_format)` + **fill_(value) 满填** + 正 pad narrow 视图 copy_。empty+fill+拷贝三步全自写重建；memset 快路径走 pattern==0 |
+| index_select | cuda/Indexing.cu index_select_out_cuda_impl | out = `empty(newSize)` 连续 + 行 gather（out[i,rest]=self[index[i],rest]）；小索引核（numIndices≤16）与 gather_out 臂字节同构，一个行 gather 核覆盖 |
+| nonzero | cuda/Nonzero.cu | **登记留 ATen**（te.cpp context splice，每 prompt 一次，两遍 d2h 扫描冷路径） |
+
+### 接线清单（85 个调用点，13 文件）
+
+- qwen_dit ×11：build_sequence/refs-merged/prefix-KV k+v（每步热）/temb cat、{k,v} stack、
+  rope ids cat、rope arange ×3；flux3_dit ×9：joint/refs/ids/timestep cat、rope arange ×3；
+  o1_dit ×8：KV cache cat、z+ref_patches、out_ar cat、timestep cat/arange
+- sampler ×2：sigma 链 CPU arange(1,1001) + linspace（0-dim 张量重载走 ATen 同款
+  item() 委托）；quant ×4：pad_to 的 cat ×2（每 GEMM 热路径）+ qkv 权重 cat ×2
+- te ×8：rope cat/stack、splice cat、prelayer stack、arange ×2、context index_select
+  （nonzero 留 ATen）；vision ×19：pos-embed index_select ×4、freqs index_select ×2、
+  rope stack/cat、grid arange/linspace ×6；text_encode ×11：grid/position long arange
+- qwen_vae ×2 pad（encode Resample 5D + decode ZeroPad2d）；pipeline ×1 pad
+  （alpha 通道满填 1.0）；pipeline_flux3 ×3 cat（ISTTP tile 链 CPU fp32）；
+  sdpa_memeff ×1 pad（mask pad-8，带 mask SDPA 段每调用热）
+- ops ×6：timestep_embedding cat/arange、rope stack/arange/linspace、adaln 表
+
+### 留 ATen 登记（如实报告）
+
+- **creation 底座面**：zeros/ones/full/tensor/…like/chunk/at::index/embedding/tril
+  （§一分类账 in-family 面的后置项；zeros 作为 create_cat 的输入仍是 ATen 分配——
+  bottom-up 迁移在收官轮随签名切换收口）
+- **kitchen_gn 内部链**（stack/pad/var_mean 链）：norm 轮既定登记（EAGER 后端判例）
+- **nonzero**（te.cpp）、**lanczos_aa**（round-9 登记）、**vision bilinear**（round-9 登记）
+- **CPU arange 非整型表**：无生产调用点（全部调用点 start/step 整型），ATen 兜底保位级
+
+### 验收（三件套 + 性能）
+
+- A/B：test_quant 5 用例 **106 断言位级**——cat（prefix-KV strided select 视图、
+  三段 build_seq、单输入、1-D、legacy 1-D 空张量 skip、负 dim wrap、CL 输出、
+  CL+contig 分歧收敛 Contiguous、八输入、CPU 密集/CPU gather、dtype 提升回退、
+  `DRAW_OPS_CREATE=0` 逃生口计数）；stack（te rope 切片栈、qwen {k,v}、prelayer
+  cat+view 快分支、末维 append 分支、size 失配抛 ATen 同错）；arange/linspace
+  （CPU f32 整型 1000 表、CPU long 默认 dtype、long step-2、CUDA f32 非整型表、
+  CUDA f32 整型、CUDA long、空区间、end-only、非整型 CPU 回退、linspace CPU 采样/
+  vision/奇数步跨 halfway/steps1 fill 臂/steps0、CUDA、f64 回退）；pad（qwen encode
+  5D 前向 pad 带 0 带断言、ZeroPad2d 底右、pipeline 非零值满填、负 pad narrow 链、
+  CL 布局保持、CPU、全非正 clone 臂回退）；index_select（pos-embed 重复行、3D dim1、
+  >16 gather 臂、bf16、非连续/CPU 回退）；底座（同尺寸 4 轮 alloc/free = 1 次
+  cudaMalloc + ≥3 cache hit、to_aten 零拷贝指针同一、CL strides == at::empty 的
+  CL 分配、record_stream fence 计数、empty_cache 后 cudaMalloc 复增、CPU 64B 对齐）。
+  路由计数逐项钉死。
+- 红灯判例（本轮实证）：① linspace CPU 的 FMA 收缩（verbatim 文本 vs wheel 差
+  1 ulp ×4 元素，fmaf 后 0 差）；② arange int64 尺寸公式的整型除法（arange(0,128,2)
+  65 vs 64，两侧 numels 不等 at::equal 假）。
+- memcheck：新核全部过 sanitizer（白名单扩 create_*），**0 error**。
+- e2e：`make check` 四线全绿（unit 22 跑过 + 2 缓存命中 / e2e 6 锚逐字节 /
+  memcheck 0 error / lint 0 告警）；qwen 25 步与 flux3 16 步 gen 的
+  `DRAW_OPS_CREATE=0` 与直连两跑 PNG **逐字节同 md5**（qwen c3349e97…、
+  flux3 ba40ca0b…——逃生口零位差）。
+- 性能：op 表 12 行基线持平（rms_rope 1123.3、adaln 542.7、swiglu_q 1944.6、
+  adaln prefix 283.7 µs）；qwen 25 步 te 2259 ms（基线 2255）/ vae 1240 ms、
+  flux3 vae 1414-1420 ms（基线带 1406-1435）——同会话 flags on/off 三跑
+  1.46-1.53 s/it 无旗差（te 2222-3143 ms 的摆动为环境噪声，两族 PNG 逐字节同）；
+  e2e 车道总墙钟与第九轮完全一致（152.6 vs 152.58 s）。
+
+flag：`DRAW_OPS_CREATE=0` 强制回 ATen 路径（生产逃生口，逐次读 env）。
+
+### 脱链前剩余清单全景（收官轮输入）
+
+- **执行面还在 ATen 的算子**：lanczos_aa（flux3/o1 i2i 锚链，CPU 权重考古独立一轮）、
+  vision bilinear、kitchen_gn 内部链、vae_rms_norm 尾链（x.norm 归约 + dim-1 广播）、
+  creation 底座面（empty/zeros/ones/full/tensor/…like/chunk/at::index/embedding/tril/
+  nonzero——多为分配或元数据 + 两处真核）、silu 融合核未覆盖的 kitchen channels-last 3d
+  步进形态（norm 轮登记）
+- **底座缺口（收官轮）**：自有 strided-view Tensor 类 + from_aten、全局签名切换
+  （85 个接线点改收发自有类型）、allocator 的 capture-aware graph pool、
+  empty/zeros/full 等创建原语收进底座、ATen 路径与 libtorch 链接删除
+- **建议时机**：下一轮 = lanczos_aa 权重考古（最后一个"真算术"锚链算子）；随后
+  creation 底座面（empty/zeros 族 + chunk/index/embedding，纯机械）；最终轮 = 签名
+  切换 + 底座收口 + 全量重验。lanzos 轮前可先插底座面轮（风险更低、为签名切换铺量）。

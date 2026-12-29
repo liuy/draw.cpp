@@ -251,6 +251,20 @@ dtype 提升、查表计算设备、标量语义、张量布局。位级锚定�
   silu = `x/(1+expf(-x))` opmath fp32；exp/cos/sin/tanh/erf 全标准精度（无
   --use_fast_math）。自写核落 `src/elt.{h,cpp}` + kernels.cu（flag `DRAW_OPS_ELEM`，
   路由计数 `elt_route_stats()`），规则与普查表见 docs/de-libtorch.md §十三。
+- **creation/layout 位级 = 输出布局 + 生成公式，搬运本身逐位平凡**（ATen 2.14 源码，
+  第十轮判例）：cat 的所有 CUDA 内核臂（CatArrayBatchedCopy* 与 narrow+copy_ 兜底）
+  都是确定性字节搬运——位级等价只落在 `cat_compute_output_memory_format`（任一输入
+  suggest Contiguous → Contiguous；分歧 → Contiguous；否则公共 CL）与非连续输入的
+  逻辑 gather 序上。**CPU linspace 的 mul+add 在 wheel 构建里被收缩成单舍入 FMA**
+  （libtorch CPU 构建的 -ffp-contract=fast；本项目 TU 的 gcc 不收缩——与 norm 轮
+  "verbatim 转录"判例相反，这里 verbatim 文本反而不等价，必须显式 `std::fmaf`）；
+  CPU arange 的向量化填充对非整数值逐 lane 再舍入（只有整性 start/step 才与 double
+  通道位级一致，非整型 CPU 表留 ATen）；**arange 的 int64 尺寸公式在 ceil 前做整型
+  除法截断**（`(xend-xstart+xstep-sgn)/xstep` 全 int64——改成 double 除法会把
+  arange(0,128,2) 的 64 算成 65）。CUDA arange/linspace 是逐元素标量核，源文本
+  verbatim 即位级。实现落 `src/create.{h,cpp}` + `src/tensor.{h,cpp}`（底座：
+  caching allocator + from_blob shim + record_stream 等价物，`allocator_stats()`），
+  flag `DRAW_OPS_CREATE`，路由计数 `create_route_stats()`。
 
 ### 视觉塔（qwen35.py / qwen_vl.py）
 
@@ -731,7 +745,10 @@ GEMM 序列不变故位级安全），峰值 <3GB；DiT 相 int8 6.9GB 常驻；
   默认直连；`DRAW_OPS_POOL`（第九轮的 CPU 平均池化族：_adaptive_avg_pool2d 的
   CL/NCHW 两路 + avg_pool2d (2,2) 形态，见 §十六），默认直连；`DRAW_OPS_RNG`（第九轮
   的 RNG 族：CUDA philox randn + CPU MT19937 normal_fill，generator 本体留 ATen，
-  见 §十六），默认直连。
+  见 §十六），默认直连；`DRAW_OPS_CREATE`（第十轮的 creation/layout 族：
+  cat/stack/arange/linspace/constant_pad_nd/index_select——输出走自有 caching
+  allocator 经 from_blob 零拷贝 shim，接线清单与生成公式考古见
+  docs/de-libtorch.md §十七），默认直连。
 - **直连 cuDNN conv 必须复刻 ATen 的 v8 walk**（判例 conv.cpp）：`_convolution` 的
   Cudnn 分支逐句（suggest_memory_format → input.contiguous(mf) → cudnn_convolution 的
   mf 布局输出 + weight.contiguous(mf) → **bias 是 conv 后的广播加**，cuDNN conv 不带
