@@ -232,6 +232,14 @@ dtype 提升、查表计算设备、标量语义、张量布局。位级锚定�
   不同（~6e-8），经 freq 表放大成 rope 矩阵、逐 block 放大到输出。
 - **SDPA 输出 (B, heads, T, D) 先 transpose(1,2) 再 reshape**：直接 reshape (T, hid) 会把
   token 打乱（merged rel err 3.5 这种量级基本都是这个病）。
+- **elementwise 位级 = 函数选择 + 舍入边界，不是向量化宽度**：ATen 的逐元素语义由
+  functor 决定，向量化宽度不进值。判例（ATen 2.14 源码，第六轮）：addcmul value=1 是
+  **显式 std::fma(tensor1, tensor2, self) 单舍入**（DeviceAddCmulCdiv.cuh，拆 mul+add
+  必差 ulp——本条铁律的本源收据）；gelu tanh 的 inner `x + kKappa*x^3` 被 torch_cuda
+  默认 nvcc -fmad **收缩成单舍入 FMA**（复刻侧显式拆成 mul+add 即位级红，红灯实证）；
+  silu = `x/(1+expf(-x))` opmath fp32；exp/cos/sin/tanh/erf 全标准精度（无
+  --use_fast_math）。自写核落 `src/elt.{h,cpp}` + kernels.cu（flag `DRAW_OPS_ELEM`，
+  路由计数 `elt_route_stats()`），规则与普查表见 docs/de-libtorch.md §十三。
 
 ### 视觉塔（qwen35.py / qwen_vl.py）
 
@@ -700,7 +708,10 @@ GEMM 序列不变故位级安全），峰值 <3GB；DiT 相 int8 6.9GB 常驻；
   见 docs/de-libtorch.md §十一），默认 vendor；`DRAW_SDPA_MEMEFF`（第五轮的
   mem-efficient vendor，普查表 mem_eff 段：TE 8B/4B 层、fp32 视觉塔、qwen DiT 短
   文本段、qwen/flux2 VAE 中部，见 docs/de-libtorch.md §十二），默认 vendor——
-  **attention 家族自此全脱 ATen 执行（cudnn 直连 + flash/mem_eff vendor，math 零生产调用）**。
+  **attention 家族自此全脱 ATen 执行（cudnn 直连 + flash/mem_eff vendor，math 零生产调用）**；
+  `DRAW_OPS_ELEM`（第六轮的 elementwise C 族自写核：addcmul/silu/silu_mul/gelu/
+  tanh/add/sub/mul/div/clamp/where，调用点接线清单见 docs/de-libtorch.md §十三），
+  默认直连。
 - **直连 cuDNN SDPA 必须复刻图构造与 plan 缓存**（判例 cudnn_sdpa.cpp）：同一
   cudnn-frontend 版本（third_party vendored v1.26.0 = pytorch 2.14 pin）+ 同 libcudnn
   （libtorch 捆绑 stub + 系统 9.26 子库）+ MHA.cpp build_graph 逐句（io/中间/计算

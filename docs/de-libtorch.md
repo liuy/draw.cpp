@@ -488,3 +488,59 @@ vision.cpp fp32 塔（bf16 塔仍走 sdpa_flash）、qwen_dit.cpp 短文本段�
 flag：`DRAW_SDPA_MEMEFF=0` 强制回 ATen 路径（生产逃生口，逐次读 env）。
 
 flag：`DRAW_SDPA_FLASH=0` 强制回 ATen 路径（生产逃生口，逐次读 env）。
+
+## 十三、elementwise C 族（第六轮，2026-12-29）
+
+调用点普查（grep `src/*.cpp` 的逐元素 at:: 调用 + 方法式调用）登记为热（DiT 采样相，每步跑）/温（每 forward 一次）/冷（TE/VAE 相，每任务一次）三档。热档与采样链全部自写核接管，冷档按形状核覆盖面顺带接管，查表与 CPU 面不动。
+
+### 数值考古结论（ATen v2.14.0 源码，逐函数钉死）
+
+位级契约 = **函数选择 + 舍入边界**，向量化宽度（float4/uint4）不进值。每算子的 ATen 收据：
+
+| 算子 | ATen 源 | 契约 |
+|---|---|---|
+| addcmul (value=1) | PointwiseOpsKernel.cu → DeviceAddCmulCdiv.cuh `pointwise_op_impl` | **显式 `std::fma(tensor1, tensor2, self)`**——单舍入覆盖 t1*t2+self 全式，t1*t2 不先舍入；拆 mul+add 必差 ulp（AGENTS 铁律的本源）。bf16/fp16 经 accscalar_t=float。alpha≠1 走 `fma(alpha, op(t1,t2), input)`（乘积先舍入）——本项目全部调用点 value=1 |
+| silu | ActivationSiluKernel.cu | `x_acc / (1 + ::exp(-x_acc))`，opmath fp32（::exp = expf 标准精度；torch 2.14 CUDA_FLAGS 无 --use_fast_math，flash 轮已考古） |
+| gelu erf | ActivationGeluKernel.cu | `(x*0.5f) * (1 + erff(x*M_SQRT1_2))`，左结合先乘 0.5f；无 mul+add 相邻对，收缩免疫 |
+| gelu tanh | 同上 | kBeta=M_SQRT2*M_2_SQRTPI*0.5（double 常量折叠后转 float）、`inner = kBeta * (x + kKappa*x^3)`——**torch_cuda 默认 nvcc -fmad 把 `kKappa*x^3 + x` 收缩成单舍入 FMA**。红灯实证：复刻侧用显式 `__fadd_rn(__fmul_rn(kKappa,x^3),x)` 拆开 → fp32 形状 4 断言当场红；`__fmaf_rn` 写死即绿。其余步骤纯乘法链，无收缩面 |
+| tanh/cos/sin/exp/erf | UnaryGeometric*/UnaryOps/UnarySpecialOps | `::tanh/::cos/::sin/::exp/::erf` 直接作用在标量（bf16/fp16 隐式升 fp32 再舍回）——标准精度 libdevice 序列，跨编译单元确定 |
+| mul | BinaryMulKernel.cu | MulFunctor<opmath>（bf16→fp32），一次舍入 |
+| div (tensor÷tensor) | BinaryDivTrueKernel.cu | DivFunctor<scalar_t> 真除；**CPU scalar 除数走倒数乘分支**（既有铁律：除数物化成 CUDA 张量） |
+| where / clamp / abs | （select / TensorCompare） | 无算术，逐位平凡；clamp = min/max |
+| sub/add (value=1) | TensorIterator binary | 一次 IEEE 加/减 |
+
+### 实现
+
+- `src/elt.{h,cpp}`（draw_ops 层宿主：guard/逃生口/路由计数）+ `src/kernels.cu` 逐元素段（extern "C" raw-ptr，与既有融合核同段同 flags）。flag **`DRAW_OPS_ELEM=0`**（逐次读 env，全族回 ATen）。
+- 广播形状声明（核只 claim 这些模式，其余原样回 ATen）：addcmul t2 ∈ {[B,1,d] 门控（非连续的 mod3 chunk 视图由宿主 contiguous 化，B*d 微小）、[B,mid,1] ones_like 密集（t2_dense 索引=i）}；where mask [B,mid] bool + a [B,1,d]（<|tms|> 布局，调用点传未 expand 的视图）；fp32 mul/div 允许 0-dim [1] 广播（sigma/clip 张量）；其余 dense same-shape。bf16 大核（addcmul）带 uint4×8 向量主循环 + 16B 对齐/8 整除 guard，失败落标量核——两条路径都过 A/B。
+- in-place 形态（addcmul_ 的 span 写、h.add_(sc)）由宿主把 self 的存储指针直接作 out，调用点语义不变。
+
+### 接线清单（热→冷）
+
+qwen_dit：gated_residual addcmul×2×32 块（本轮最大头，(1,~4.2K,4096) bf16×25 步）、temb/modulation 的 silu×2+tanh×2、build_sequence 的 gelu-tanh、norm_out silu；flux3_dit：block_forward 的 addcmul+addcmul_×30 块、mod3/mlp_embed/final silu；o1_dit：MLP silu_mul×36 层×28 步、hidden 加链×2×36×28、where <|tms|>、终速 sub/div；sampler：sample()/sample_batched() 的 cfg+to_d+euler 全链、sample_lcm() 的 noise_scaling+clamp（16.7M/12.6M fp32×步）；te.cpp：MLP silu_mul fp32 + 残差加×2；vision.cpp：三处 merger gelu（erf，fp32+bf16 两态）+ block MLP gelu-tanh；qwen_vae.cpp：silu×6 + 残差加×2（bf16 大张量）。
+
+### 剩余清单（如实报告，冷路径/小表，判例已立待接管）
+
+- kitchen_gn 的 fp32 addcmul + fp16 silu——channels-last 3d 布局需要步进索引核（归 norm/conv 轮顺带）
+- flux2_vae 的 bn `sqrt(var+eps)` + `z*s+m` fp16 通道广播、tiled decode 的加权平均（后者 CPU 面，不迁）
+- qwen_latent process_in/out 的通道广播（(1,C,1,1) 对 (1,C,H,W)）
+- ops.cpp vae_rms_norm 的 `div/clamp_min*sqrt*gamma` 尾链（dim-1 广播）+ `x.norm` 归约归 norm 轮
+- te_apply_rope_split_half1 的 mul+addcmul_（strided 4D 视图）
+- 查表类：timestep_embedding / rope_pos / te_freqs_cis / vision inv_freq 的 exp/pow/cos/sin（≤(N,128) 小表；受"CPU 查表后上卡"铁律与 fp64 pow 考古约束，随底座轮）
+- 微小张量：o1 sigma 的 clamp_min/rsub/mul(1000)、quant scale 的 clamp_min/where、ops.cpp adaln 的 1+scale
+- sdpa wrapper 的 convert_boolean_attn_mask where（一次性小转换）、pipeline process_output 全 CPU 面（不迁）、PNG encode CPU 面（不迁）
+
+### 验收
+
+- A/B：test_quant 7 用例 **95 断言位级**（普查形状族：qwen 门控 4146/4101 前缀两态、flux3 B=2 12288 宽、ones_like 密集 t2、非连续门控视图、4095 标量尾形状、silu/gelu 的 bf16+fp32×4 形状含 5D、o1 4097 行、<|tms|> 31×4096、fp32 采样器全家含 0-dim 广播与转置视图回退；vec/scalar 两条核路径都过）；路由计数 12 项 direct 全 +1 且 fallback=0；`DRAW_OPS_ELEM=0` 11 断言全走 ATen 且 fallback 计数 >10。
+- 红灯判例：gelu tanh 的 FMA 契约（见考古表）。
+- memcheck：7 用例 0 error（Makefile 白名单已扩 elt_*）。
+- e2e：`make check` 四线全绿（unit 24 套件 / e2e 6 锚逐字节 / memcheck 0 error / lint 0 告警）；
+  qwen 25 步 gen 的 `DRAW_OPS_ELEM=0` 与直连同会话三跑（default/flag-off/default）PNG
+  逐字节同 md5（逃生口零位差；另证一轮两构建五个 fresh 进程全程同一 md5——单次
+  first-run 异值不复现、与 flag 无关，疑为分配器地址运气改写 cublasLt heuristic 的
+  既有环境风险，记录在案）。
+- 性能（vs docs/bench.md 基线）：qwen txt2img **1.41–1.45 s/it**（基线 1.44，te
+  1954–2634 ms / vae 1217–1304 ms，噪声带内）；flux3 dev **0.69 s/it**（0.67–0.68）；
+  o1 **0.90 s/it**（基线 0.94–1.00——36 层 MLP 的 silu_mul + 残差加链是本轮核的
+  受益方向）；op 表 12 行与第二十九轮基线持平（bench_ops 全绿）。
