@@ -21,7 +21,7 @@ ATen 表面实测（`grep at::` 自由函数，v2.14.0）：**56 个算子**（�
 |---|---|---|---|---|---|
 | **GEMM/linear** | linear(33) matmul(4) mm/bmm(隐含) | **A** | cuBLASLt/cuBLAS 直连 | 复刻 ATen 调用参数（§三、§七） | 2（fp32 TE 切片 + 全量）**已完成** |
 | SDPA | scaled_dot_product_attention(12) | A/B/C 拆 | cudnn 后端=直连（**已落地**，§十）；flash=vendor（**已落地**，§十一）；mem_eff=vendor（**已落地**，§十二）；math=零生产调用（§九普查），无需自写 | 见 §五/§八-§十二 | **已完成**（attention 家族全脱 ATen 执行） |
-| conv 族 | conv2d(7) conv3d(1) | **A** | cuDNN v9 graph API 直连 | 复刻 ATen 图构造 + engine heuristic | 2 |
+| conv 族 | conv2d(7) conv3d(1) | **A** | cuDNN v9 graph API 直连（**已落地**，§十五：v8 backend-API 形态） | 复刻 ATen 图构造 + engine heuristic | **已完成** |
 | norm 族 | rms_norm(10) layer_norm(5) group_norm(2) var_mean(1) batch_norm(1) | **C** | 自写核（rms/LN 契约已逐位钉死，见 AGENTS.md）；batch_norm 待查（cudnn or native） | 归约序复刻（vectorized_layer_norm_kernel 契约） | 2 |
 | elementwise | silu(17) gelu(5) sin/cos/pow/exp/sqrt/rsqrt/abs(11) where(2) addcmul(4) div(2) clamp_min(2) rsub/add/mul(9) | **C** | 自写核（raw ptr 签名，与现有 kernels.cu 同模式） | 探针对拍（probe_native_eager.py 设施） | 2 |
 | RNG | randn(4) Generator/manual_seed(3) | **C** | Philox4_32-10 + normal_distribution 内核复刻 | 种子/offset 递增序 + Box-Muller 序复刻 | 1 |
@@ -130,7 +130,7 @@ cuda/CublasHandlePool.cpp）+ venv214 默认值实证（TF32 off、无 workspace
 4. **底座轮**：tensor/allocator/streams 落地 + creation 族 + from_aten/to_aten shim；
    内存/布局族（cat/pad/embedding/nonzero）随之。
 5. norm 族（rms/LN 契约已钉，group_norm/batch_norm 考古）。
-6. conv 族（cuDNN 直连，VAE encode/decode + flux2 strip 语义，独立调查先行）。
+6. conv 族（cuDNN 直连，VAE encode/decode + flux2 strip 语义）——**已完成（§十五）**。
 7. upsample/pooling/RNG/杂项。
 8. SDPA 族（§五/§八-§十二）——cudnn 段已直连（第三轮）；flash 已 vendor（第四轮，
    §十一）；mem_efficient 已 vendor（第五轮，§十二）；math 后端零生产调用（普查 §九），
@@ -612,3 +612,81 @@ qwen_dit：gated_residual addcmul×2×32 块（本轮最大头，(1,~4.2K,4096) 
   adaln prefix 281.6 µs）；qwen txt2img 1.42–1.43 s/it（基线 1.44）、te 1978–2239 ms、
   vae 1216–1356 ms，噪声带内。norm 单算子在本项目占比小（每样本 <0.5 s DiT 预算），
   本轮定位是脱 ATen 执行面而非提速。
+
+## 十五、conv A 族：cuDNN backend-API 直连（第八轮，2026-12-29）
+
+调用点普查（grep `at::conv2d|at::conv3d`，src/*.cpp + 运行时形状探针）：全部 groups=1、
+无 conv_transpose、无 1D。`src/*.cpp` 至此零 ATen conv 调用（conv.cpp 的回退分支除外）。
+
+| 调用点 | 家族/链 | dtype | 形态 | kernel/stride/pad | 布局 |
+|---|---|---|---|---|---|
+| qwen_vae causal_conv（decode 全部 CausalConv3d：conv2/decoder.conv1/head.2/middle c2 c6/shortcut + encode 同族） | qwen VAE dec+enc | bf16 | 5D squeeze(2) + 5D 权重 select(2,kt-1)（3c786618 t=1 折叠） | 3x3 s1 pad1 / shortcut 1x1 pad0（in≠out） | NCHW（res 链窗口经 rms_norm 物化 contiguous；shortcut 吃非连续窗口视图） |
+| qwen_vae VAE::conv（dec_resample 3x3 + AttentionBlock qkv/proj 1x1） | qwen VAE decode | bf16 | 4D | 3x3 s1 p1 / 1x1 p0 | NCHW |
+| qwen_vae enc_attention qkv/proj | qwen VAE encode | bf16 | 4D | 1x1 p0 | NCHW |
+| qwen_vae encoder Resample | qwen VAE encode | bf16 | 4D 折叠 (b·t) | 3x3 s2 p0（ZeroPad2d 在 conv 外） | NCHW |
+| flux2_vae conv2d helper（post_quant/conv_in/mid/up 全 resnet/nin_shortcut/conv_out/attn q k v proj/quant_conv/enc_conv_in/enc_conv_out） | flux2 VAE dec+enc | fp16 | 4D | 1x1+3x3 s1 p0（pad 折进 kitchen fused GN 核） | channels-last（NCHW 权重每次 .contiguous(CL)——与 ATen 同构） |
+| flux2_vae strip_down | flux2 VAE encode | fp16 | 4D | 3x3 s2 p0 | CL（窗口 CL-contig 非 NCHW-contig） |
+| flux2_vae strip_conv→Upsample | flux2 VAE decode | fp16 | 4D | 3x3 s1 p0（nearest2x 在 strip_fn 内） | CL contig |
+| vision PatchEmbed | qwen fp32 塔 / o1 bf16 塔 | fp32 / bf16 | 5D | kernel=(tps,ps,ps)=(2,14,14)/(2,16,16) stride=kernel p0 | NCHW |
+
+生产形状普查（运行时探针，fixture decode+encode 全链）：qwen 2D bf16 共 80+ 形状——decode
+strip 窗口 (1,1152,66,128)/(1,288,61,1024)/(1,144,{114,116,118},1024)、encode strip 窗口
+(1,96,{171,173,175},1024)/(1,192,{172,173,175},512)、stride2 重采样、1x1 attention、
+非连续 shortcut 窗口 (1,288,{59,61},1024)+(144,288,1,1)；flux2 fp16 CL 共 211 形状
+（t2i 全链 + tiled i2i 的三 pass strip 窗口，如 (1,128,105,1249)/(1,128,130,706)）；
+vision 5D (576,3,2,16,16) bf16 与 (N,3,2,14,14) fp32。**分条循环原样保留**（AGENTS.md
+VAE 编码/解码节铁律）：cudnn 看到的每个 conv 问题形状来自分条窗口，heuristic 按形状选
+engine——A/B 表覆盖 strip 窗口形状族。
+
+### 调用形态考古（ATen v2.14.0 源码，逐句钉死）
+
+`at::conv2d → convolution → _convolution`（Convolution.cpp）的 Cudnn 分支：
+`cudnn_conv_suggest_memory_format(input, weight)`（input/weight 的 suggest_memory_format
+任一 CL→CL、5D CL3d）→ `input.contiguous(mf)` → `at::cudnn_convolution`（输出
+`empty_cuda(conv_output_size(...), mf)`；forward_out 内 `weight.contiguous(mf)` 再入
+raw 层）→ **bias 是 conv 之后的广播加**（cuDNN conv 不带 bias；`reshape_bias` =
+(1,C,1,1[,1])，通道广播加留在 ATen elementwise——与既有"通道广播不迁"登记一致）。
+backend 选择（`_select_conv_backend`）逐条进 claim 门：is_cuda、4D/5D、groups==1（ Census
+全 groups=1；分组 conv 留 ATen）、benchmark=false（benchmark=true 的 timed-FIND 路不
+转录，回退即 ATen 原路）、dtype ∈ {fp32,f16,bf16}（bf16 加
+supportsBFloat16ConvolutionWithCuDNNv8 门）、int32-safe 尺寸、dilation=1。
+`raw_cudnn_convolution_forward_out → run_single_conv`（Conv_v8.cpp，benchmark=false）：
+CacheKeyWrapper（ConvolutionParams POD + x/y/w 指针对齐 + operation，FNV-1a 哈希 +
+memcmp 相等，LRU 10000 thread-local 泄漏式）→ 未命中走 heuristic-A INSTANT top-1
+（TORCH_CUDNN_USE_HEURISTIC_MODE_B 可切 B）→ filterEngineConfigs（DOWN_CONVERT_INPUTS
+恒滤；fp32 && !allow_tf32 滤 TENSOR_CORE——allow_tf32 缺省 true 故 fp32 conv3d 不过滤）
+→ try_configs（errata 硬编码规则逐条带上：188288 / sm120(CUBLAS_VERSION<130601) /
+3d 规则，本机 cudnn 9.26 全部不在窗口内）→ 全 heuristic（跳过已试首条）→ fallback
+list（EngineFallbackListBuilder）→ 抛 "GET was unable to find an engine"。描述符：
+fixSizeOneDimStride 的 conv 变体（Descriptor.h，nhwc 时通道维最先扫）、
+getConvDescriptor 对 bf16/fp16 把 conv data type 折 CUDNN_DATA_FLOAT、CROSS_CORRELATION、
+uid 集合 {'x','y','w'}、alignment 取 ≤32 最大 2 幂。plan 缓存命中即
+run_conv_plan（workspace 从 caching allocator 按 plan.getWorkspaceSize() 取，
+cudnnBackendExecute 一次）。
+
+**位级论证**：同一 libcudnn（third_party/libtorch stub → 系统 9.26）、同一 frontend
+v1.26.0、同一 opgraph（描述符逐字段同）、同一 heuristic 输入 → 同 engine config →
+同 plan → 同 kernel 归约序。形状两侧一致（claim 门只接 ATen 会送进 cudnn 的形状，
+其余回退 at::conv2d/conv3d 原路），故 cudnn 按形状换 engine 的行为自动同轨。
+
+### 验收（三件套 + 性能）
+
+- A/B：test_quant 4 用例 **30 断言位级**（普查形状族：qwen bf16 NCHW 6 形态（strip 窗口
+  contiguous、middle 整帧、1x1 qkv、非连续 shortcut 窗口、encode strip、stride2）、
+  flux2 fp16 CL 6 形态（contig CL、CL-contig 非连续窗口、conv_out、nin_shortcut、
+  stride2 down、upsample contig）、conv3d bf16 o1 生产形状 + fp32 TE 形状 + fp32 2D
+  TF32 分支、groups=2 回退逐位 + `DRAW_OPS_CONV=0` 逃生口 on/off/on 三跑路由计数钉死：
+  direct 17+2 / fallback 2）。
+- memcheck：白名单扩 conv2d/conv3d/escape 3 用例，**27 用例 0 error**。
+- e2e：`make check` 四线全绿（unit 24 套件 / e2e 6 锚逐字节——VAE 解码在锚链上，本族
+  直接过锚 / memcheck 0 error / lint 0 告警）。
+- 性能（vs docs/bench.md 基线）：qwen txt2img **1.42/1.43/1.42 s/it**（基线 1.44）、
+  **vae 1239/1240/1240 ms**（基线带 1198–1356——VAE 相持平，直连零开销）；flux3 dev
+  **0.69/0.69 s/it**（基线 0.67–0.68）、vae 1427/1424 ms（基线 1.40）。逃生口零位差：
+  qwen 三跑 on/off/on PNG 同 md5 `a22516fc…`，flux3 on/off 同 md5 `31ae44f2…`。op 表
+  12 行基线 ±1.1% 内（rms_rope 1123.3、adaln 549.7、swiglu_q 1944.4、adaln prefix 281.6 µs）。
+
+flag：`DRAW_OPS_CONV=0` 强制回 ATen 路径（生产逃生口，逐次读 env）。
+
+留 ATen 登记：conv 的伴生链不重做（group_norm/batch_norm 第七轮已直连）；conv 后的 bias
+广播加与 flux2 bn 的 z*s+m 通道广播留 ATen elementwise（第六轮登记的形状）。

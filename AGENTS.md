@@ -127,7 +127,7 @@ mv_out 搜索前缀跟图内容走、落盘名带 `_2step`。
 | stb_image_write | master | nothings/stb (MIT/PD) | 5d89edc8bffd848f |
 | stb_image | v2.28 | nothings/stb (MIT/PD) | 38e08c1c5ab8869a |
 | comfy-kitchen SAGE attention | v0.2.45 | Comfy-Org/comfy-kitchen (Apache-2.0) | tag v0.2.45（tag 校验，勿混 main）|
-| cudnn-frontend | v1.26.0 | NVIDIA/cudnn-frontend (Apache-2.0) | 35fd7b0（= pytorch 2.14 submodule pin；头库，cudnn_sdpa.cpp 专用） |
+| cudnn-frontend | v1.26.0 | NVIDIA/cudnn-frontend (Apache-2.0) | 35fd7b0（= pytorch 2.14 submodule pin；头库，cudnn_sdpa.cpp 与 conv.cpp 专用） |
 | flash-attention（ATen flash SDPA vendor）| 14c3779 | Dao-AILab/flash-attention (BSD-3) | = pytorch v2.14.0 third_party pin；third_party/flash-attn（见 NOTICE）|
 | mem-eff-attention（ATen mem_eff SDPA vendor）| v2.14.0 | pytorch aten 子树（Meta BSD-style）| = pytorch v2.14.0 tag 2b3ec348（= venv214 wheel 08187d9e 的 transformers 子树，git diff 为空）；third_party/mem-eff-attn（见 NOTICE）|
 | cutlass（flash + mem_eff 共用）| v4.6.1 | NVIDIA/cutlass (BSD-3/Apache-2.0) | e05f953a（= pytorch v2.14.0 pin；tools/fetch-cutlass-flash.sh，非 git 入库）|
@@ -722,7 +722,21 @@ GEMM 序列不变故位级安全），峰值 <3GB；DiT 相 int8 6.9GB 常驻；
   `DRAW_OPS_ELEM`（第六轮的 elementwise C 族自写核：addcmul/silu/silu_mul/gelu/
   tanh/add/sub/mul/div/clamp/where，调用点接线清单见 docs/de-libtorch.md §十三），
   默认直连；`DRAW_OPS_NORM`（第七轮的 norm C 族自写核：rms_norm/layer_norm/group_norm/
-  batch_norm eval，调用点接线与留 ATen 清单见 docs/de-libtorch.md §十四），默认直连。
+  batch_norm eval，调用点接线与留 ATen 清单见 docs/de-libtorch.md §十四），默认直连；
+  `DRAW_OPS_CONV`（第八轮的 conv 族 cuDNN backend-API 直连：qwen/flux2 两 VAE 全部
+  conv2d + vision PatchEmbed conv3d，调用形态复刻规则与普查表见 docs/de-libtorch.md
+  §十五），默认直连。
+- **直连 cuDNN conv 必须复刻 ATen 的 v8 walk**（判例 conv.cpp）：`_convolution` 的
+  Cudnn 分支逐句（suggest_memory_format → input.contiguous(mf) → cudnn_convolution 的
+  mf 布局输出 + weight.contiguous(mf) → **bias 是 conv 后的广播加**，cuDNN conv 不带
+  bias）+ `run_single_conv` benchmark=false 三段（heuristic-A INSTANT top-1 → 全
+  heuristic 跳首条 → fallback list，filterEngineConfigs 的 DOWN_CONVERT_INPUTS 恒滤、
+  fp32&&!allow_tf32 滤 TENSOR_CORE）+ CacheKeyWrapper（ConvolutionParams POD + x/y/w
+  对齐，FNV-1a + memcmp，LRU 10000 thread-local）+ errata 硬编码规则。claim 门镜像
+  `_select_conv_backend` 的 Cudnn 结论（groups==1、benchmark=false、bf16 加
+  supportsBFloat16ConvolutionWithCuDNNv8 门、int32-safe、dilation=1），其余回退
+  at::conv2d/conv3d 原路。**VAE 的分条循环是 load-bearing**（cudnn 的 engine 按
+  strip 窗口形状选——AGENTS「VAE 编码/解码」节铁律在本轮的直接执行面上仍然成立）。
 - **直连 cuDNN SDPA 必须复刻图构造与 plan 缓存**（判例 cudnn_sdpa.cpp）：同一
   cudnn-frontend 版本（third_party vendored v1.26.0 = pytorch 2.14 pin）+ 同 libcudnn
   （libtorch 捆绑 stub + 系统 9.26 子库）+ MHA.cpp build_graph 逐句（io/中间/计算
