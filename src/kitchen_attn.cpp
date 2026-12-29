@@ -2,6 +2,7 @@
 // _select_cta_k, workspace byte layout) and dlpack_bindings.cpp (launch_sage_sdpa's
 // stride packing). Line references name those files.
 #include "kitchen_attn.h"
+#include "create.h"
 
 #include <ATen/cuda/CUDAContext.h>
 #include <cuda_runtime.h>
@@ -100,7 +101,7 @@ at::Tensor kitchen_int8_attention(const at::Tensor &q, const at::Tensor &k, cons
   const int64_t channels = B * H * D;
   const int64_t nbytes = q.numel() + k.numel() + channels * padded_Lk +
                          4 * (query_scales + key_scales + channels + B * H);
-  at::Tensor scratch = at::empty({nbytes}, q.options().dtype(at::kByte));
+  at::Tensor scratch = draw::create_empty({nbytes}, q.options().dtype(at::kByte));
   uint8_t *base = scratch.data_ptr<uint8_t>();
   const auto take = [&](int64_t bytes) {
     TORCH_CHECK(bytes <= nbytes - (base - scratch.data_ptr<uint8_t>()), "workspace overrun");
@@ -139,7 +140,7 @@ at::Tensor kitchen_int8_attention(const at::Tensor &q, const at::Tensor &k, cons
   const int v_st_d = static_cast<int>(padded_Lk);
   const int64_t v_st_h = D * padded_Lk;
   const int64_t v_st_bz = H * v_st_h;
-  at::Tensor out = at::empty({B, H, Lq, D}, q.options());
+  at::Tensor out = draw::create_empty({B, H, Lq, D}, q.options());
   launch_sage_attn_kernel(
       q_int8, k_int8, v_int8, out.data_ptr(), q_scale, k_scale, v_scale,
       nullptr /* mask */, 0, 0, 0, 0, -1 /* mask dtype */, cta_k,

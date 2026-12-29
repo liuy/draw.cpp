@@ -591,7 +591,7 @@ at::Tensor VAE::encode(const at::Tensor &image, const StageSink &sink) const {
   emit(sink, "encoder", x);  // Encoder3d's forward ends at the head
   x = conv3(mu_conv_, x, 0, 0);           // WanVAE.conv1 (vae2_2.py:702)
   emit(sink, "conv1", x);
-  x = x.chunk(2, 1)[0].squeeze(2);        // the mean half
+  x = draw::create_chunk(x, 2, 1)[0].squeeze(2);  // the mean half
   emit(sink, "mu", x);
   return x;
 }

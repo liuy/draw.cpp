@@ -55,7 +55,7 @@ at::Tensor mmdit_timestep_embedding(const at::Tensor &t, int dim, double max_per
                              half);
   at::Tensor args = t.unsqueeze(1) * freqs.unsqueeze(0);
   at::Tensor embedding = draw::create_cat({at::cos(args), at::sin(args)}, -1);
-  if (dim % 2) embedding = draw::create_cat({embedding, at::zeros_like(embedding.slice(-1, 0, 1))}, -1);
+  if (dim % 2) embedding = draw::create_cat({embedding, draw::create_zeros_like(embedding.slice(-1, 0, 1))}, -1);
   return embedding;
 }
 
@@ -145,7 +145,7 @@ at::Tensor HiDreamO1DiT::forward(const at::Tensor &x, const at::Tensor &timestep
   const int64_t h_p = H / config_.patch, w_p = W / config_.patch;
   const int64_t tgt = h_p * w_p;
   const int64_t txt_len = static_cast<int64_t>(tokens.size());
-  dbg("dbg_forward_start", at::zeros({1}, x.options()));
+  dbg("dbg_forward_start", draw::create_zeros({1}, x.options()));
 
   if (cache != nullptr && cache->valid && cache->cache_len != ar_len) {
     throw std::runtime_error("O1 cache length " + std::to_string(cache->cache_len) +
@@ -162,7 +162,7 @@ at::Tensor HiDreamO1DiT::forward(const at::Tensor &x, const at::Tensor &timestep
   at::Tensor vinputs =
       ref_patches.defined() ? draw::create_cat({z, ref_patches.to(z.scalar_type())}, 1) : z;
 
-  at::Tensor ids = at::tensor(tokens, at::TensorOptions().dtype(at::kLong)).to(device_);
+  at::Tensor ids = draw::create_tensor(tokens, at::TensorOptions().dtype(at::kLong)).to(device_);
   // The embedding keeps the checkpoint granularity like every int8 table: dequant in fp32,
   // then the stream's bf16 cast (model.py:163 .to(x.dtype)).
   at::Tensor inputs_embeds =

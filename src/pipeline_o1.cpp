@@ -7,6 +7,7 @@
 
 #include "upsample.h"
 #include "pool.h"
+#include "create.h"
 
 #include <algorithm>
 #include <chrono>
@@ -207,7 +208,7 @@ GenResult Pipeline::generate_o1(const SampleParams &params) {
     // _apply_model feeds the timestep sigma*1000 (a CUDA mul.Scalar) while
     // calculate_denoised rescales by sigma itself; the two conversions stay separate -
     // tensor({sigma*1000}) would round differently.
-    at::Tensor ts = at::tensor({sigma}, x.options());
+    at::Tensor ts = draw::create_tensor({sigma}, x.options());
     at::Tensor t = ts.mul(1000.0);
     at::Tensor out = o1_dit_->forward(x.to(at::kBFloat16), t, tokens, position_ids,
                                       txt_len - 1, &cache, ref.patches, image_embeds);

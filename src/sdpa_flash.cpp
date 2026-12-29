@@ -26,6 +26,7 @@
 #include <c10/cuda/CUDAGuard.h>
 
 #include "ops.h"
+#include "create.h"
 
 #include <cutlass/numeric_types.h>
 #include <flash.h>
@@ -300,9 +301,9 @@ at::Tensor sdpa_flash(const at::Tensor &query, const at::Tensor &key, const at::
   const int seqlen_k_rounded = round_multiple(static_cast<int>(seqlen_k), 128);
   // Otherwise the kernel would be launched from cuda:0.
   const c10::cuda::CUDAGuard device_guard{static_cast<signed char>(q_t.get_device())};
-  at::Tensor out = at::empty_like(q_t);
+  at::Tensor out = draw::create_empty_like(q_t);
   at::Tensor softmax_lse =
-      at::empty({batch_size, num_heads, seqlen_q}, q_t.options().dtype(at::kFloat));
+      draw::create_empty({batch_size, num_heads, seqlen_q}, q_t.options().dtype(at::kFloat));
 
   pytorch_flash::Flash_fwd_params params;
   set_params_fprop(params, batch_size, seqlen_q, seqlen_k, seqlen_q_rounded, seqlen_k_rounded,

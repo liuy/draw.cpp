@@ -27,6 +27,7 @@
 #include "te.h"
 #include "text_encode.h"
 #include "version.h"
+#include "create.h"
 
 namespace {
 
@@ -206,7 +207,7 @@ void cmd_dump_dit(const GenArgs &a, const nlohmann::json &prompts, const std::st
   at::Tensor x = draw::rng_randn_cpu({1, 64, side, side})
                      .to(at::kBFloat16)
                      .to(at::kCUDA);
-  at::Tensor t = at::full({1}, 1.0, at::TensorOptions().dtype(at::kFloat).device(at::kCUDA));
+  at::Tensor t = draw::create_full({1}, 1.0, at::TensorOptions().dtype(at::kFloat).device(at::kCUDA));
   at::Tensor out = dit.forward(x, t, context);
   auto seq = dit.build_sequence(x, context, {}, {});
   draw::save_safetensors(a.out_dir + "/dit_step.safetensors",

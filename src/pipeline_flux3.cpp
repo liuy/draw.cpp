@@ -3,6 +3,7 @@
 // batched-CFG (base) sampling legs, and the FLUX.2 VAE decode.
 #include "pipeline.h"
 #include "create.h"
+#include "tensor.h"
 
 #include "text_encode.h"
 
@@ -128,7 +129,7 @@ GenResult Pipeline::generate_flux3(const SampleParams &params) {
   }
   if (flow_map) {
     auto denoise = [&](const at::Tensor &x, double sigma, const at::Tensor &ctx) {
-      at::Tensor t = at::tensor({sigma}, x.options());
+      at::Tensor t = draw::create_tensor({sigma}, x.options());
       at::Tensor out =
           flux3_dit_->forward(x.to(at::kBFloat16), t, ctx.to(at::kBFloat16), sigmas, ref_latents);
       return x - out.to(at::kFloat) * sigma;  // CONST.calculate_denoised
@@ -138,7 +139,7 @@ GenResult Pipeline::generate_flux3(const SampleParams &params) {
     // sampling_function drops the uncond branch at cfg 1.0 (samplers.py:621), so the
     // surviving cond runs batch 1 through the same euler loop.
     auto denoise = [&](const at::Tensor &x, double sigma, const at::Tensor &ts) {
-      at::Tensor t = at::tensor({sigma}, x.options());
+      at::Tensor t = draw::create_tensor({sigma}, x.options());
       at::Tensor out = flux3_dit_->forward(x.to(at::kBFloat16), t, at::Tensor(), sigmas,
                                            ref_latents, ts, ref_states, ref_shapes);
       return x - out.to(at::kFloat) * sigma;
@@ -157,7 +158,7 @@ GenResult Pipeline::generate_flux3(const SampleParams &params) {
     // cond_cat sees two identical ref_states entries and stacks them as-is.
     auto denoise_pair = [&](const at::Tensor &x, double sigma) {
       at::Tensor x2 = draw::create_cat({x, x});
-      at::Tensor t2 = at::tensor({sigma, sigma}, x.options());
+      at::Tensor t2 = draw::create_tensor({sigma, sigma}, x.options());
       at::Tensor ts2 = draw::create_cat({ts_neg, ts_pos});
       at::Tensor rs2 = ref_states.defined() ? draw::create_cat({ref_states, ref_states}) : ref_states;
       at::Tensor out = flux3_dit_->forward(x2.to(at::kBFloat16), t2, at::Tensor(), sigmas,
@@ -192,6 +193,7 @@ GenResult Pipeline::generate_flux3(const SampleParams &params) {
       try {
         img = flux2_vae_->decode(res.latent_raw);
       } catch (const c10::OutOfMemoryError &) {
+        draw::allocator_empty_cache();
         c10::cuda::CUDACachingAllocator::emptyCache();
         img = flux2_vae_->decode_tiled(res.latent_raw);
       }

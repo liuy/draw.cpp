@@ -119,7 +119,7 @@ at::Tensor o1_position_ids(int64_t txt_len, int64_t h_p, int64_t w_p, at::Device
   // == len(input_tokens) exactly).
   const int64_t image_len = h_p * w_p;
   const int64_t total = txt_len + image_len;
-  at::Tensor ids = at::empty({3, total}, at::TensorOptions().dtype(at::kLong).device(device));
+  at::Tensor ids = draw::create_empty({3, total}, at::TensorOptions().dtype(at::kLong).device(device));
   ids.slice(1, 0, txt_len) = draw::create_arange(txt_len, at::TensorOptions().dtype(at::kLong)
                                                               .device(device))
                                  .unsqueeze(0)
@@ -163,7 +163,7 @@ at::Tensor o1_position_ids_ref(int64_t txt_len, int64_t vit_gh, int64_t vit_gw, 
   const int64_t rl = ref_hp * ref_wp;
   const int64_t total = txt_len + tgt + rl;
   const auto opts = at::TensorOptions().dtype(at::kLong).device(device);
-  at::Tensor ids = at::empty({3, total}, opts);
+  at::Tensor ids = draw::create_empty({3, total}, opts);
 
   // Text [0, 4): the prefix plus <|vision_start|> (skip=0 keeps it out of the grid).
   ids.slice(1, 0, 4) = draw::create_arange(4, opts).unsqueeze(0).expand({3, 4});

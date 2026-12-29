@@ -98,12 +98,12 @@ int64_t round_up(int64_t value, int64_t alignment) { return ((value + alignment 
 
 at::Tensor pad_rows(const at::Tensor &t, int64_t rows) {
   if (rows == 0) return t;
-  return draw::create_cat({t, at::zeros({rows, t.size(1)}, t.options())}, 0);
+  return draw::create_cat({t, draw::create_zeros({rows, t.size(1)}, t.options())}, 0);
 }
 
 at::Tensor pad_cols(const at::Tensor &t, int64_t cols) {
   if (cols == 0) return t;
-  return draw::create_cat({t, at::zeros({t.size(0), cols}, t.options())}, 1);
+  return draw::create_cat({t, draw::create_zeros({t.size(0), cols}, t.options())}, 1);
 }
 
 }  // namespace
@@ -123,7 +123,7 @@ at::Tensor hadamard(int n, at::Device device, at::ScalarType dtype) {
   // int8_utils.py:24-36: H4 kroned up to size, then divided by sqrt(size). Every entry is
   // +-1/sqrt(n), which is exact in both fp32 and bf16 for n a power of four, so building in
   // fp32 and casting is the same tensor as building in the target dtype.
-  auto h4 = at::tensor({1, 1, 1, -1, 1, 1, -1, 1, 1, -1, 1, 1, -1, 1, 1, 1}, at::kFloat).reshape({4, 4});
+  auto h4 = draw::create_tensor({1, 1, 1, -1, 1, 1, -1, 1, 1, -1, 1, 1, -1, 1, 1, 1}, at::kFloat).reshape({4, 4});
   at::Tensor h = h4;
   for (int size = 4; size < n; size *= 4) h = at::kron(h, h4);
   h = h / std::sqrt(static_cast<double>(n));
@@ -170,7 +170,7 @@ std::pair<at::Tensor, at::Tensor> quant_rowwise(const at::Tensor &x) {
   // _int8_scale_for_math: the division happens in x's dtype, with the fp32 scale cast down
   // first. Doing it in fp32 instead would round the quotient differently.
   at::Tensor s_math = scale.to(x.dtype());
-  s_math = at::where(s_math == 0, at::full_like(s_math, dtype_tiny(x.scalar_type())), s_math);
+  s_math = at::where(s_math == 0, draw::create_full_like(s_math, dtype_tiny(x.scalar_type())), s_math);
   // _round_int8: torch.round is round-half-to-even, then clamp to the int8 range. The
   // in-place variants are the same ops on the freshly-owned quotient.
   at::Tensor t = x / s_math;
@@ -416,7 +416,7 @@ at::Tensor scaled_mm_bf16(const at::Tensor &a, const at::Tensor &w, const at::Te
               "scaled_mm_bf16 needs contiguous CUDA operands");
   TORCH_CHECK(a.size(1) == w.size(1), "K mismatch between activation and weight");
   const int64_t m = a.size(0), k = a.size(1), n = w.size(0);
-  at::Tensor out = at::empty({m, n}, a.options().dtype(at::kBFloat16));
+  at::Tensor out = draw::create_empty({m, n}, a.options().dtype(at::kBFloat16));
   if (m == 0 || n == 0 || k == 0) return out;
   at::Tensor xs = a_scale.reshape({-1}).contiguous();
   at::Tensor ws = w_scale.reshape({-1}).contiguous();
@@ -475,9 +475,9 @@ at::Tensor int8_gemm_lt(const at::Tensor &a, const at::Tensor &w) {
   TORCH_CHECK(a.is_contiguous() && w.is_contiguous(), "int8_gemm_lt needs contiguous inputs");
 
   const int64_t m = a.size(0), k = a.size(1), n = w.size(0);
-  if (m == 0 || n == 0 || k == 0) return at::empty({m, n}, a.options().dtype(at::kInt));
+  if (m == 0 || n == 0 || k == 0) return draw::create_empty({m, n}, a.options().dtype(at::kInt));
   try {
-    at::Tensor out = at::empty({m, n}, a.options().dtype(at::kInt));
+    at::Tensor out = draw::create_empty({m, n}, a.options().dtype(at::kInt));
     lt_matmul(m, k, n, a.const_data_ptr(), w.const_data_ptr(), out.data_ptr());
     return out;
   } catch (const std::runtime_error &) {
@@ -487,7 +487,7 @@ at::Tensor int8_gemm_lt(const at::Tensor &a, const at::Tensor &w) {
     try {
       const int64_t padded = round_up(m, 32);
       at::Tensor apad = pad_rows(a, padded - m);
-      at::Tensor out = at::empty({padded, n}, a.options().dtype(at::kInt));
+      at::Tensor out = draw::create_empty({padded, n}, a.options().dtype(at::kInt));
       lt_matmul(padded, k, n, apad.const_data_ptr(), w.const_data_ptr(), out.data_ptr());
       return out.slice(0, 0, m);
     } catch (const std::runtime_error &) {
@@ -515,9 +515,9 @@ at::Tensor dequant_embedding(const at::Tensor &q, const at::Tensor &scale, const
                              int group) {
   // quantization.py:942-964: gather first, then scale, then un-rotate only the gathered rows.
   // ATen's C++ embedding takes (weight, indices), the reverse of F.embedding(indices, weight).
-  at::Tensor x = at::embedding(q, ids).to(at::kFloat);
+  at::Tensor x = draw::create_embedding(q, ids).to(at::kFloat);
   if (scale.dim() >= 2) {
-    x = x * at::embedding(scale, ids).to(at::kFloat);
+    x = x * draw::create_embedding(scale, ids).to(at::kFloat);
   } else {
     x = x * scale.to(at::kFloat);
   }
@@ -548,7 +548,7 @@ QuantLinear pack_qkv(const QuantLinear &q, const QuantLinear &k, const QuantLine
 
 at::Tensor swiglu(const at::Tensor &x) {
   // _activations.py:44-46: the last dimension carries [gate | up].
-  const auto halves = x.chunk(2, -1);
+  const auto halves = draw::create_chunk(x, 2, -1);
   return at::silu(halves[0]).mul_(halves[1]);
 }
 
@@ -588,8 +588,8 @@ at::Tensor QuantLinear::forward(const at::Tensor &x) const {
   if (x2d.size(0) == 0) return x2d.reshape({-1, n}).to(x.dtype());
 
   const int64_t m = x2d.size(0);
-  at::Tensor q = at::empty({m, k}, x.options().dtype(at::kChar));
-  at::Tensor x_scale = at::empty({m, 1}, x.options().dtype(at::kFloat));
+  at::Tensor q = draw::create_empty({m, k}, x.options().dtype(at::kChar));
+  at::Tensor x_scale = draw::create_empty({m, 1}, x.options().dtype(at::kFloat));
   // The fused kernels compute the identical value sequence in one pass where the ATen
   // chain would spend several; test_quant.cpp pins them bitwise to that chain. The
   // rescale rides in the GEMM epilogue when the autotuned backend wins that way.
@@ -629,8 +629,8 @@ at::Tensor QuantLinear::forward_swiglu(const at::Tensor &x) const {
   if (m == 0) return x2d.reshape({-1, n}).to(x.dtype());
 
   const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
-  at::Tensor q = at::empty({m, k}, x.options().dtype(at::kChar));
-  at::Tensor x_scale = at::empty({m, 1}, x.options().dtype(at::kFloat));
+  at::Tensor q = draw::create_empty({m, k}, x.options().dtype(at::kChar));
+  at::Tensor x_scale = draw::create_empty({m, 1}, x.options().dtype(at::kFloat));
   // The fused kernel's mma.sync rotate is bitwise the cuBLAS bmm only on the
   // large-M kernel; below m*48 ~ 2784 (measured switch zone on sm_89) cuBLAS picks a
   // different algo for the (m*48, 256) @ (256, 256) rotate and the fused order stops
@@ -643,7 +643,7 @@ at::Tensor QuantLinear::forward_swiglu(const at::Tensor &x) const {
                             hadamard_t(group, x.device(), x.scalar_type()).const_data_ptr(),
                             q.data_ptr(), x_scale.data_ptr(), m, stream);
   } else {
-    at::Tensor act = at::empty({m, k}, x.options());
+    at::Tensor act = draw::create_empty({m, k}, x.options());
     draw_swiglu_act(x2d.const_data_ptr(), act.data_ptr(), m * k, k, stream);
     at::Tensor h = hadamard(group, x.device(), x.scalar_type());
     at::Tensor x_rot = rotate_act(act, h);

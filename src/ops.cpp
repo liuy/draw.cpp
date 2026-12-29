@@ -30,7 +30,7 @@ at::Tensor timestep_embedding(const at::Tensor &t, int dim, double max_period, d
   at::Tensor args = ts.unsqueeze(-1).to(at::kFloat) * freqs.unsqueeze(0);
   at::Tensor embedding = draw::create_cat({at::cos(args), at::sin(args)}, -1);
   if (dim % 2) {
-    embedding = draw::create_cat({embedding, at::zeros_like(embedding.slice(-1, 0, 1))}, -1);
+    embedding = draw::create_cat({embedding, draw::create_zeros_like(embedding.slice(-1, 0, 1))}, -1);
   }
   if (t.is_floating_point()) embedding = embedding.to(t.options());
   return embedding;
@@ -117,8 +117,8 @@ std::pair<at::Tensor, at::Tensor> rms_rope(const at::Tensor &q, const at::Tensor
     // (whose order is part of the value) runs in-register per warp, so the fused values
     // are bitwise the ATen chain with a single memory pass. The outputs are dense, like
     // the ATen chain's, so the downstream SDPA layout is unchanged.
-    at::Tensor q_out = at::empty(q.sizes(), q.options());
-    at::Tensor k_out = at::empty(k.sizes(), k.options());
+    at::Tensor q_out = draw::create_empty(q.sizes(), q.options());
+    at::Tensor k_out = draw::create_empty(k.sizes(), k.options());
     draw_rms_rope_fused(q.const_data_ptr(), k.const_data_ptr(), pe.const_data_ptr(),
                         q_scale.const_data_ptr(), k_scale.const_data_ptr(), q_out.data_ptr(),
                         k_out.data_ptr(), q.size(1) * q.size(2), q.size(2), q.stride(1),
@@ -140,7 +140,7 @@ at::Tensor adaln(const at::Tensor &x, const at::Tensor &scale, const at::Tensor 
   if (x.is_cuda() && x.is_contiguous() && s2.is_contiguous() && shift.is_contiguous() &&
       x.scalar_type() == at::kBFloat16 && s2.scalar_type() == at::kBFloat16 &&
       shift.scalar_type() == at::kBFloat16 && d == 4096) {
-    at::Tensor out = at::empty_like(x);
+    at::Tensor out = draw::create_empty_like(x);
     draw_adaln_fused(x.const_data_ptr(), s2.const_data_ptr(), shift.const_data_ptr(),
                      out.data_ptr(), x.numel() / d, static_cast<float>(eps),
                      at::cuda::getCurrentCUDAStream());
@@ -152,7 +152,7 @@ at::Tensor adaln(const at::Tensor &x, const at::Tensor &scale, const at::Tensor 
   if (ln.is_cuda() && ln.is_contiguous() && s2.is_contiguous() && shift.is_contiguous() &&
       ln.scalar_type() == at::kBFloat16 && s2.scalar_type() == at::kBFloat16 &&
       shift.scalar_type() == at::kBFloat16) {
-    at::Tensor out = at::empty_like(ln);
+    at::Tensor out = draw::create_empty_like(ln);
     draw_affine_add(ln.const_data_ptr(), s2.const_data_ptr(), shift.const_data_ptr(),
                     out.data_ptr(), ln.numel(), d, at::cuda::getCurrentCUDAStream());
     return out;

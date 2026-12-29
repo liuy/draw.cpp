@@ -1,4 +1,5 @@
 #include "image.h"
+#include "create.h"
 
 #include <stdexcept>
 
@@ -10,7 +11,7 @@ namespace {
 
 at::Tensor decode_impl(const unsigned char *bytes, int w, int h, int comps) {
   // LoadImage keeps three channels (nodes.py LoadImage defaults to RGB output).
-  at::Tensor img = at::empty({h, w, 3}, at::TensorOptions().dtype(at::kFloat));
+  at::Tensor img = draw::create_empty({h, w, 3}, at::TensorOptions().dtype(at::kFloat));
   float *out = img.data_ptr<float>();
   for (int y = 0; y < h; y++) {
     for (int x = 0; x < w; x++) {

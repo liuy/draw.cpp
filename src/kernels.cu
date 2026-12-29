@@ -2086,3 +2086,94 @@ extern "C" void draw_create_index_select(void *out, const void *src,
       static_cast<const int64_t *>(index), index_num, run_bytes);
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
+
+/** tril/triu mask: one thread per element of the contiguous [.., h, w] view,
+ *  mask = upper ? (col - row >= k) : (col - row <= k). Each output byte is an
+ *  independent decision on its own coordinates, so any geometry lands the same
+ *  bytes as ATen's TriangularOps.cu kernel. */
+__global__ void create_tril_triu_kernel(char *__restrict__ out,
+                                        const char *__restrict__ in, int64_t total,
+                                        int64_t h, int64_t w, int64_t k, int upper,
+                                        int elem) {
+  const int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i >= total) return;
+  const int64_t col = i % w;
+  const int64_t row = (i / w) % h;
+  const bool mask = upper ? (col - row >= k) : (col - row <= k);
+  char *d = out + i * elem;
+  const char *s = in + i * elem;
+  for (int b = 0; b < elem; b++) d[b] = mask ? s[b] : static_cast<char>(0);
+}
+
+extern "C" void draw_create_tril_triu(void *out, const void *in, int64_t total, int64_t h,
+                                      int64_t w, int64_t k, int upper, int elem_size,
+                                      cudaStream_t stream) {
+  const int64_t threads = 256;
+  const int64_t blocks = (total + threads - 1) / threads;
+  create_tril_triu_kernel<<<static_cast<unsigned int>(std::min<int64_t>(blocks, 2147483647)),
+                            static_cast<unsigned int>(threads), 0, stream>>>(
+      static_cast<char *>(out), static_cast<const char *>(in), total, h, w, k, upper,
+      elem_size);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+/** bilinear2d generic frame kernel, verbatim UpSampleBilinear2d.cu's
+ *  upsample_bilinear2d_out_frame for fp32 NCHW: nthreads = oh*ow pixel threads,
+ *  the (batch, channels) pair looped inside, source index = rheight*(i+0.5)-0.5
+ *  with the four corner products in the source expression order (nvcc -fmad
+ *  contracts them identically to the reference build). */
+__global__ void upsample_bilinear2d_frame_kernel(const float *__restrict__ idata,
+                                                 float *__restrict__ odata, int nthreads,
+                                                 int batchsize, int channels, int height1,
+                                                 int width1, int height2, int width2,
+                                                 float rheight, float rwidth) {
+  const int index = static_cast<int>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (index >= nthreads) return;
+  const int w2 = index % width2;
+  const int h2 = index / width2;
+  // area_pixel_compute_source_index: negative src_idx clamps to 0 for the
+  // linear modes (the !cubic arm of the OpenCV-note return).
+  const float h1r_raw = rheight * (static_cast<float>(h2) + 0.5f) - 0.5f;
+  const float h1r = h1r_raw < 0.0f ? 0.0f : h1r_raw;
+  const int h1 = static_cast<int>(h1r);
+  const int h1p = (h1 < height1 - 1) ? 1 : 0;
+  const float h1lambda = h1r - static_cast<float>(h1);
+  const float h0lambda = 1.0f - h1lambda;
+  const float w1r_raw = rwidth * (static_cast<float>(w2) + 0.5f) - 0.5f;
+  const float w1r = w1r_raw < 0.0f ? 0.0f : w1r_raw;
+  const int w1 = static_cast<int>(w1r);
+  const int w1p = (w1 < width1 - 1) ? 1 : 0;
+  const float w1lambda = w1r - static_cast<float>(w1);
+  const float w0lambda = 1.0f - w1lambda;
+  const int64_t in_plane = static_cast<int64_t>(height1) * width1;
+  const int64_t out_plane = static_cast<int64_t>(height2) * width2;
+  for (int n = 0; n < batchsize; n++) {
+    for (int c = 0; c < channels; ++c) {
+      const int64_t in_off = (static_cast<int64_t>(n) * channels + c) * in_plane;
+      const int64_t out_off = (static_cast<int64_t>(n) * channels + c) * out_plane;
+      odata[out_off + static_cast<int64_t>(h2) * width2 + w2] =
+          h0lambda *
+              (w0lambda * idata[in_off + static_cast<int64_t>(h1) * width1 + w1] +
+               w1lambda * idata[in_off + static_cast<int64_t>(h1) * width1 + w1 + w1p]) +
+          h1lambda *
+              (w0lambda * idata[in_off + static_cast<int64_t>(h1 + h1p) * width1 + w1] +
+               w1lambda * idata[in_off + static_cast<int64_t>(h1 + h1p) * width1 + w1 + w1p]);
+    }
+  }
+}
+
+extern "C" void draw_upsample_bilinear2d_f32(const void *in, void *out, int64_t batch,
+                                             int64_t channels, int64_t ih, int64_t iw,
+                                             int64_t oh, int64_t ow, float rheight,
+                                             float rwidth, cudaStream_t stream) {
+  const int64_t nthreads = oh * ow;
+  const int64_t threads = 1024;
+  const int64_t blocks = (nthreads + threads - 1) / threads;
+  upsample_bilinear2d_frame_kernel<<<static_cast<unsigned int>(blocks),
+                                     static_cast<unsigned int>(threads), 0, stream>>>(
+      static_cast<const float *>(in), static_cast<float *>(out),
+      static_cast<int>(nthreads), static_cast<int>(batch), static_cast<int>(channels),
+      static_cast<int>(ih), static_cast<int>(iw), static_cast<int>(oh),
+      static_cast<int>(ow), rheight, rwidth);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}

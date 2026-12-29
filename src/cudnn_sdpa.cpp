@@ -18,6 +18,7 @@
 #include <c10/cuda/CUDACachingAllocator.h>
 
 #include "ops.h"
+#include "create.h"
 
 #include <cudnn.h>
 #include <cudnn_frontend.h>
@@ -205,7 +206,7 @@ std::vector<int64_t> fix_size_one_dim_stride(at::IntArrayRef sizes, std::vector<
 void alloc_with_matching_layout(const at::Tensor &q, at::Tensor &output,
                                 const std::vector<int64_t> &shape) {
   if (std::equal(q.sizes().begin(), q.sizes().end(), shape.begin())) {
-    output = at::empty_like(q);
+    output = draw::create_empty_like(q);
     return;
   }
   std::vector<int64_t> fill_order(shape.size());
@@ -222,7 +223,7 @@ void alloc_with_matching_layout(const at::Tensor &q, at::Tensor &output,
     ordered_strides[static_cast<size_t>(dim_idx)] = current_stride;
     current_stride *= shape[static_cast<size_t>(dim_idx)];
   }
-  output = at::empty_strided(at::IntArrayRef(shape), at::IntArrayRef(ordered_strides),
+  output = draw::create_empty_strided(at::IntArrayRef(shape), at::IntArrayRef(ordered_strides),
                              q.options());
 }
 

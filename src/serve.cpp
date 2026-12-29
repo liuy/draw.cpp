@@ -21,6 +21,7 @@
 #include "image.h"
 #include "pipeline.h"
 #include "version.h"
+#include "create.h"
 
 namespace draw {
 namespace {
@@ -124,7 +125,7 @@ int serve(const std::string &models_dir, const std::string &tokenizer_dir,
   Pipeline pipeline(models_dir, tokenizer_dir, at::kCUDA);
   // The caching allocator initializes lazily; /health reads stats before any generation,
   // so touch the device once or getDeviceStats throws "Invalid device argument".
-  at::Tensor warm = at::empty({1}, at::TensorOptions().dtype(at::kFloat).device(at::kCUDA));
+  at::Tensor warm = draw::create_empty({1}, at::TensorOptions().dtype(at::kFloat).device(at::kCUDA));
 
   httplib::Server http;
   http.set_tcp_nodelay(true);

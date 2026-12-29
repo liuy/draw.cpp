@@ -155,7 +155,7 @@ at::Tensor image_ids(int64_t pos, int64_t h, int64_t w, int64_t target_h, int64_
                   0.5 * static_cast<double>((h % 2) - (target_h % 2));
   at::Tensor ww = draw::create_arange(w, f32) - static_cast<double>(w - w / 2) +  // NOLINT(bugprone-integer-division)
                   0.5 * static_cast<double>((w % 2) - (target_w % 2));
-  return draw::create_stack({at::full({h, w}, static_cast<double>(pos), f32), hh.unsqueeze(1).expand({h, w}),
+  return draw::create_stack({draw::create_full({h, w}, static_cast<double>(pos), f32), hh.unsqueeze(1).expand({h, w}),
                     ww.unsqueeze(0).expand({h, w})},
                    -1)
       .flatten(0, 1);
@@ -199,7 +199,9 @@ DiT::DiT(const DiTConfig &config, at::Device device, const SafeFile &weights)
 }
 
 at::Tensor segment_mask(int64_t start, int64_t end, at::Device device) {
-  return at::ones({end - start, end}, at::TensorOptions().dtype(at::kBool).device(device)).tril(start);
+  return draw::create_tril(draw::create_ones({end - start, end},
+                                           at::TensorOptions().dtype(at::kBool).device(device)),
+                           start);
 }
 
 DiT::Sequence DiT::build_sequence(const at::Tensor &x, const at::Tensor &context,
@@ -268,7 +270,7 @@ at::Tensor DiT::attention(const Block &block, const at::Tensor &x, const at::Ten
   const int heads = config_.heads, hd = config_.head_dim;
 
   at::Tensor qkv = block.qkv(x);
-  auto parts = qkv.chunk(3, -1);
+  auto parts = draw::create_chunk(qkv, 3, -1);
   at::Tensor q = parts[0].reshape({B, N, heads, hd});
   at::Tensor k = parts[1].reshape({B, N, heads, hd});
   at::Tensor v = parts[2].reshape({B, N, heads, hd});
@@ -318,7 +320,7 @@ at::Tensor DiT::attention_cached(const Block &block, const at::Tensor &x, const 
   const int heads = config_.heads, hd = config_.head_dim;
 
   at::Tensor qkv = block.qkv(x);
-  auto parts = qkv.chunk(3, -1);
+  auto parts = draw::create_chunk(qkv, 3, -1);
   at::Tensor q = parts[0].reshape({B, N, heads, hd});
   at::Tensor k = parts[1].reshape({B, N, heads, hd});
   at::Tensor v = parts[2].reshape({B, N, heads, hd});
@@ -401,11 +403,11 @@ at::Tensor DiT::forward(const at::Tensor &x, const at::Tensor &t, const at::Tens
     if (cache->graph == nullptr) {
       cache->graph = std::make_shared<DiTGraph>();
       DiTGraph &g = *cache->graph;
-      g.x = at::empty_like(x);
-      g.t = at::empty_like(t);
-      g.ctx = at::empty_like(context);
+      g.x = draw::create_empty_like(x);
+      g.t = draw::create_empty_like(t);
+      g.ctx = draw::create_empty_like(context);
       g.refs.reserve(ref_latents.size());
-      for (const at::Tensor &r : ref_latents) g.refs.push_back(at::empty_like(r));
+      for (const at::Tensor &r : ref_latents) g.refs.push_back(draw::create_empty_like(r));
     }
     if (cache->graph->phase == DiTGraph::Warm) {
       DiTGraph &g = *cache->graph;
@@ -475,7 +477,7 @@ at::Tensor DiT::forward_impl(const at::Tensor &x, const at::Tensor &t, const at:
   // model.py:316: the pipeline rounds t*1000 into the compute dtype before dividing back.
   at::Tensor tt = ((t.to(at::kFloat) * 1000.0).to(dtype) / 1000.0).to(dtype);
   // model.py:317: a second row at t = 0 carries the modulation for the text and reference rows.
-  at::Tensor temb_in = timestep_embedding(draw::create_cat({tt, at::zeros({1}, tt.options())}).to(at::kFloat),
+  at::Tensor temb_in = timestep_embedding(draw::create_cat({tt, draw::create_zeros({1}, tt.options())}).to(at::kFloat),
                                           256)
                            .to(dtype);
   at::Tensor temb = lt_linear(draw::elt_silu(lt_linear(temb_in, time_lin1_w_)), time_lin2_w_);
@@ -490,7 +492,7 @@ at::Tensor DiT::forward_impl(const at::Tensor &x, const at::Tensor &t, const at:
   const std::pair<at::Tensor, at::Tensor> gate1 = split_rows(draw::elt_tanh(mods[1]));
   const std::pair<at::Tensor, at::Tensor> scale2 = split_rows(mods[2]);
   const std::pair<at::Tensor, at::Tensor> gate2 = split_rows(draw::elt_tanh(mods[3]));
-  const at::Tensor zero = at::zeros_like(mods[0].slice(0, 0, 1).unsqueeze(1));
+  const at::Tensor zero = draw::create_zeros_like(mods[0].slice(0, 0, 1).unsqueeze(1));
 
   const auto sync = [prof] { if (prof) at::cuda::device_synchronize(); };
   const auto tick = [] { return std::chrono::steady_clock::now(); };
@@ -586,7 +588,7 @@ at::Tensor DiT::forward_impl(const at::Tensor &x, const at::Tensor &t, const at:
   // shift is zeros_like(scale[:1]) there — [1, 1, D], same rank as x, never a 4-D broadcast.
   at::Tensor scale = lt_linear(draw::elt_silu(temb.slice(0, 0, temb.size(0) - 1)), norm_out_w_)
                          .unsqueeze(1);
-  hidden = adaln(hidden.slice(1, out_prefix, hidden.size(1)), scale, at::zeros_like(scale),
+  hidden = adaln(hidden.slice(1, out_prefix, hidden.size(1)), scale, draw::create_zeros_like(scale),
                  config_.eps);
   hidden = lt_linear(hidden, proj_out_w_);
   sync();

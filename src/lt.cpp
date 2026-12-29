@@ -17,6 +17,7 @@
 // ":4096:2:16:8" = 8519680 B (sm_89 is not Hopper/Blackwell, so the 32 MiB default
 // does not apply).
 #include "lt.h"
+#include "create.h"
 
 #include <ATen/cuda/CUDAContext.h>
 
@@ -376,7 +377,7 @@ bool transposed_view_claimable(const at::Tensor &x, const at::Tensor &w) {
 at::Tensor lt_linear(const at::Tensor &x, const at::Tensor &w, const at::Tensor &bias) {
   if (!bias.defined() && transposed_view_claimable(x, w)) {
     const int64_t b = x.size(0), rows = x.size(1), c = w.size(1), n = w.size(0);
-    at::Tensor out = at::empty({b, rows, n}, x.options());
+    at::Tensor out = draw::create_empty({b, rows, n}, x.options());
     if (b == 1) {
       // should_fold's B == 1 outcome: (rows, C) with strides (1, C) mm the weight
       // transpose, i.e. cublasCommonArgs on a column-major mat1 and a column-major
@@ -404,7 +405,7 @@ at::Tensor lt_linear(const at::Tensor &x, const at::Tensor &w, const at::Tensor 
   }
   const int64_t n = w.size(0), k = w.size(1);
   const int64_t m = x.numel() / k;
-  at::Tensor out = at::empty({m, n}, x.options());
+  at::Tensor out = draw::create_empty({m, n}, x.options());
   if (bias.defined()) {
     if (lt_gemm_and_bias(x, w, bias, out)) {
       ++route_stats().lt;
@@ -437,7 +438,7 @@ at::Tensor lt_matmul(const at::Tensor &a, const at::Tensor &b) {
     const int64_t m = a.numel() / k;
     std::vector<int64_t> shape = a.sizes().vec();
     shape.back() = n;
-    at::Tensor out = at::empty(shape, a.options());
+    at::Tensor out = draw::create_empty(shape, a.options());
     const char transa = b.is_contiguous() ? 'n' : 't';
     const int64_t lda = b.is_contiguous() ? b.stride(0) : b.stride(1);
     gemm_classic(blas_state(), transa, 'n', n, m, k, b.const_data_ptr(), lda,
@@ -449,7 +450,7 @@ at::Tensor lt_matmul(const at::Tensor &a, const at::Tensor &b) {
       b.numel() > 0 && a.size(0) == b.size(0) && b.size(1) == a.size(2)) {
     // _matmul_impl's bmm branch for matching batch dims (no broadcast; ATen's
     // expand/reshape pair is the identity view then).
-    at::Tensor out = at::empty({a.size(0), a.size(1), b.size(2)}, a.options());
+    at::Tensor out = draw::create_empty({a.size(0), a.size(1), b.size(2)}, a.options());
     if (bmm_impl(blas_state(), a, b, out)) {
       ++route_stats().bmm;
       return out;

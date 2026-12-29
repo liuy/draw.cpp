@@ -5,6 +5,7 @@
 // at::parallel_for grain, so the only possible bit divergence would come from an
 // arithmetic shortcut this file does not take.
 #include "pool.h"
+#include "create.h"
 #include <ATen/Parallel.h>
 #include <cstdlib>
 namespace draw {
@@ -119,7 +120,7 @@ at::Tensor pool_adaptive_avg2d(const at::Tensor &input, at::IntArrayRef out_size
   // adaptive_avg_pool2d_out_cpu_template: resize_ with the input's suggested
   // format; the kernel then contiguous(mf)s both sides (no-ops on fresh tensors
   // allocated in mf).
-  at::Tensor output = at::empty({n, c, oh, ow}, input.options().memory_format(mf));
+  at::Tensor output = draw::create_empty({n, c, oh, ow}, input.options().memory_format(mf));
   const at::Tensor in = input.contiguous(mf);
   if (mf == at::MemoryFormat::ChannelsLast) {
     adaptive_avg_cl(in.const_data_ptr<float>(), output.mutable_data_ptr<float>(), n, c, ih, iw,
@@ -149,7 +150,7 @@ at::Tensor pool_avg2d(const at::Tensor &input, at::IntArrayRef kernel_size,
   // floor((in + 2*0 - dilation*(2-1) - 1)/2) + 1.
   const int64_t oh = (ih - 2) / 2 + 1, ow = (iw - 2) / 2 + 1;
   const at::Tensor output =
-      at::empty({n, c, oh, ow}, input.options().memory_format(at::MemoryFormat::Contiguous));
+      draw::create_empty({n, c, oh, ow}, input.options().memory_format(at::MemoryFormat::Contiguous));
   const at::Tensor in = input.contiguous();
   const float *in_data = in.const_data_ptr<float>();
   float *out_data = output.mutable_data_ptr<float>();

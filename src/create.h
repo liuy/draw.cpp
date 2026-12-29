@@ -43,6 +43,17 @@
 //   the claim (self CUDA contiguous, index CUDA long contiguous).
 // - nonzero stays on ATen (te.cpp context splice, once per prompt - the
 //   two-pass d2h scan is cold-path ATen by the round's own census ruling).
+//
+// Round 11 adds the creation base plane (see the functions below): the
+// allocation/fill/view primitives over the foundation storage plus embedding
+// (index_select walk) and tril/triu (elementwise mask). Their ATen receipts:
+// empty_like (TensorFactories.cpp) Preserve = empty_strided(sizes, self
+// strides) for dense non-overlapping inputs; full = empty + fill_ with
+// infer_full_options; ones = full(1); zeros = empty + zero_; at::tensor
+// (Utils.cpp) = CPU empty + std::copy, then .to(device) for CUDA;
+// chunk/split (TensorShape.cpp) = ceil split_size + narrow views; embedding
+// (Embedding.cpp) = index_select(0, indices); tril/triu (TriangularOps)
+// = per-element (col - row <=> k) mask over a contiguous output.
 #pragma once
 
 #include <torch/torch.h>
@@ -95,6 +106,96 @@ at::Tensor create_pad(const at::Tensor &self, at::IntArrayRef pad,
 at::Tensor create_index_select(const at::Tensor &self, int64_t dim,
                                const at::Tensor &index);
 
+// ---------------------------------------------------------------------------
+// The creation base plane (de-libtorch round 11): the allocation/fill/view
+// primitives and the two remaining true kernels (embedding gather, tril/triu
+// mask). Allocation moves to the project's caching allocator via to_aten, so
+// ATen stops seeing these tensors at all (bitwise-neutral: every output is
+// fully written before use - ATen's empty does not zero and neither does ours).
+
+/** at::empty(sizes, options[, memory_format]) - dtype in the claim set plus
+ *  int8/double, CPU or CUDA, memory format nullopt (contiguous), Contiguous or
+ *  ChannelsLast (4-D only). Anything else routes to at::empty. */
+at::Tensor create_empty(at::IntArrayRef sizes, const at::TensorOptions &options = {},
+                        std::optional<at::MemoryFormat> memory_format = std::nullopt);
+
+/** at::empty_strided(sizes, strides, options) - the explicit-strides arm
+ *  (cudnn SDPA's matching-layout output). Claims like create_empty. */
+at::Tensor create_empty_strided(at::IntArrayRef sizes, at::IntArrayRef strides,
+                                const at::TensorOptions &options = {});
+
+/** at::empty_like(self[, memory_format]) - the Preserve walk verbatim: a dense
+ *  non-overlapping input keeps its own strides (empty_strided(sizes, strides)),
+ *  an explicit Contiguous/ChannelsLast request takes that layout; the
+ *  infer_dense_strides arm of ATen stays on ATen. */
+at::Tensor create_empty_like(const at::Tensor &self,
+                             std::optional<at::MemoryFormat> memory_format = std::nullopt);
+
+/** at::zeros/ones/full(sizes, options[, value]) = the empty walk above +
+ *  fill_ with value.to<scalar_t>() (zeros rides memset(0); full infers the
+ *  dtype from the fill value exactly like infer_full_options when options
+ *  carries none). */
+at::Tensor create_zeros(at::IntArrayRef sizes, const at::TensorOptions &options = {});
+at::Tensor create_ones(at::IntArrayRef sizes, const at::TensorOptions &options = {});
+at::Tensor create_full(at::IntArrayRef sizes, const at::Scalar &value,
+                       const at::TensorOptions &options = {});
+/** The *_like walks: empty_like + fill (zeros 0 / ones 1. / full value). */
+at::Tensor create_zeros_like(const at::Tensor &self);
+at::Tensor create_ones_like(const at::Tensor &self);
+at::Tensor create_full_like(const at::Tensor &self, const at::Scalar &value);
+
+/** at::tensor overloads (ArrayRef values, options): at::detail::tensor_cpu is
+ *  empty + std::copy (per-element T -> scalar_t conversion), tensor_backend
+ *  builds it on CPU and moves it to the device. Claims: 1-D, element types
+ *  {int32, int64, float, double}, resulting dtype in {int32, int64, float32},
+ *  CPU or CUDA; other combinations route to at::tensor. The initializer_list
+ *  call sites bind through ArrayRef like ATen's own inline wrappers. */
+at::Tensor create_tensor(at::ArrayRef<int32_t> values,
+                         const at::TensorOptions &options = {});
+at::Tensor create_tensor(at::ArrayRef<int64_t> values,
+                         const at::TensorOptions &options = {});
+at::Tensor create_tensor(at::ArrayRef<float> values,
+                         const at::TensorOptions &options = {});
+at::Tensor create_tensor(at::ArrayRef<double> values,
+                         const at::TensorOptions &options = {});
+/** Braced-list callers bind these exactly (ATen's own tensor(InitializerList)
+ *  inline wrappers); the ArrayRef overloads above stay for vector callers. */
+inline at::Tensor create_tensor(std::initializer_list<int32_t> values,
+                                const at::TensorOptions &options = {}) {
+  return create_tensor(at::ArrayRef<int32_t>(values), options);
+}
+inline at::Tensor create_tensor(std::initializer_list<int64_t> values,
+                                const at::TensorOptions &options = {}) {
+  return create_tensor(at::ArrayRef<int64_t>(values), options);
+}
+inline at::Tensor create_tensor(std::initializer_list<float> values,
+                                const at::TensorOptions &options = {}) {
+  return create_tensor(at::ArrayRef<float>(values), options);
+}
+inline at::Tensor create_tensor(std::initializer_list<double> values,
+                                const at::TensorOptions &options = {}) {
+  return create_tensor(at::ArrayRef<double>(values), options);
+}
+
+/** at::chunk(self, chunks, dim) - split views only (narrow), zero-copy. The
+ *  ATen walk verbatim: split_size = ceil(N/chunks); the rare all-zero case
+ *  keeps the explicit chunk count. Shape errors fall back so ATen raises. */
+std::vector<at::Tensor> create_chunk(const at::Tensor &self, int64_t chunks,
+                                     int64_t dim = 0);
+
+/** at::embedding(weight, indices) - Embedding.cpp: 2-D weight, 1-D indices is
+ *  index_select(0, indices) (padding_idx affects only backward). Claims ride
+ *  create_index_select. */
+at::Tensor create_embedding(const at::Tensor &weight, const at::Tensor &indices);
+
+/** at::tril/triu(self, diagonal) - TriangularOps: per element
+ *  out = (col - row <=> diagonal) ? self : 0, one independent byte decision,
+ *  so any elementwise kernel is bitwise the ATen one inside the claim (self
+ *  CUDA/CPU contiguous, >= 2 dims, dtype in the claim set plus int8). The
+ *  output is contiguous like ATen's set_output_raw_strided walk. */
+at::Tensor create_tril(const at::Tensor &self, int64_t diagonal = 0);
+at::Tensor create_triu(const at::Tensor &self, int64_t diagonal = 0);
+
 /** Routing counters so tests can pin that the own kernels are actually taken
  *  (a silent ATen fallback would pass every bitwise comparison). */
 struct CreateRouteStats {
@@ -104,6 +205,12 @@ struct CreateRouteStats {
   long linspace = 0;
   long pad = 0;
   long index_select = 0;
+  long empty = 0;
+  long fill = 0;  // zeros/ones/full and all *_like walks
+  long tensor = 0;
+  long chunk = 0;
+  long embedding = 0;
+  long tril = 0;  // tril + triu
   long fallback = 0;  // any ATen route, including DRAW_OPS_CREATE=0
 };
 const CreateRouteStats &create_route_stats();

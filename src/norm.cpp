@@ -33,6 +33,7 @@
 //   invstd) computes static_cast<Half>(gamma*(x-mean)*invstd + beta) with
 //   gamma=1, beta=0.
 #include "norm.h"
+#include "create.h"
 
 #include <ATen/cuda/CUDAContext.h>
 
@@ -101,7 +102,7 @@ at::Tensor run_norm_row(const at::Tensor &x, int64_t n, const at::Tensor &w,
       (bc.defined() && !row_aligned(bc.const_data_ptr(), vec_alignment<T>()))) {
     return {};
   }
-  at::Tensor out = at::empty_like(xc);
+  at::Tensor out = draw::create_empty_like(xc);
   const int64_t rows = xc.numel() / n;
   if (rms) {
     if constexpr (std::is_same_v<T, at::BFloat16>) {
@@ -185,9 +186,9 @@ at::Tensor norm_group_norm(const at::Tensor &x, int64_t groups, const at::Tensor
     // ATen forces NCHW Contiguous on CUDA and yields an NCHW-contiguous Y.
     const at::Tensor xc = x.contiguous();
     const at::Tensor out =
-        at::empty(xc.sizes(), xc.options(), at::MemoryFormat::Contiguous);
-    at::Tensor mean_acc = at::empty({n_img * groups}, xc.options().dtype(at::kFloat));
-    at::Tensor rstd_acc = at::empty({n_img * groups}, xc.options().dtype(at::kFloat));
+        draw::create_empty(xc.sizes(), xc.options(), at::MemoryFormat::Contiguous);
+    at::Tensor mean_acc = draw::create_empty({n_img * groups}, xc.options().dtype(at::kFloat));
+    at::Tensor rstd_acc = draw::create_empty({n_img * groups}, xc.options().dtype(at::kFloat));
     // eps is fp16-rounded at ATen's launch site (static_cast<scalar_t>(eps)):
     // double -> float -> Half -> float, each step the same rounding as ATen's.
     const float eps_h = static_cast<float>(static_cast<at::Half>(static_cast<float>(eps)));
@@ -210,7 +211,7 @@ at::Tensor norm_batch_norm_eval(const at::Tensor &x, const at::Tensor &running_m
       running_mean.scalar_type() == at::kHalf && running_var.scalar_type() == at::kHalf &&
       running_mean.numel() == x.size(1) && running_var.numel() == x.size(1)) {
     ++stats().batch_norm;
-    at::Tensor out = at::empty_like(x);
+    at::Tensor out = draw::create_empty_like(x);
     const int c = static_cast<int>(x.size(1));
     const int hxw = static_cast<int>(x.size(2) * x.size(3));
     draw_norm_batch_norm_f16(x.const_data_ptr(), running_mean.const_data_ptr(),

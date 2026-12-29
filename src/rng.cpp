@@ -16,6 +16,7 @@
 #include <mutex>
 #include <numbers>
 #include "kernels.h"
+#include "create.h"
 namespace draw {
 namespace {
 bool rng_enabled() {
@@ -101,7 +102,7 @@ void normal_fill_f32(float *data, int64_t size, at::CPUGeneratorImpl *gen) {
 }
 }  // namespace
 at::Tensor rng_randn_cpu(at::IntArrayRef shape) {
-  at::Tensor out = at::empty(shape, at::TensorOptions().dtype(at::kFloat));
+  at::Tensor out = draw::create_empty(shape, at::TensorOptions().dtype(at::kFloat));
   const int64_t numel = out.numel();
   // normal_kernel CPU's dispatch: size >= 16 and contiguous take normal_fill,
   // the small/non-contiguous rest takes the serial Box-Muller-with-cache path -
@@ -121,7 +122,7 @@ at::Tensor rng_randn_cpu(at::IntArrayRef shape) {
 at::Tensor rng_randn_cuda(at::IntArrayRef shape, const at::Generator &generator,
                           at::Device device) {
   at::Tensor out =
-      at::empty(shape, at::TensorOptions().dtype(at::kFloat).device(device));
+      draw::create_empty(shape, at::TensorOptions().dtype(at::kFloat).device(device));
   const int64_t numel = out.numel();
   if (!rng_enabled() || !out.is_cuda() || numel <= 0 || numel >= int64_t{1} << 31 ||
       !out.is_contiguous() ||

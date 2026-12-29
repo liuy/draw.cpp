@@ -77,7 +77,7 @@ at::Tensor sample(const DenoiseFn &denoise, const at::Tensor &context_pos,
     // exact there), so the divisor is materialized as the same broadcast tensor.
     const at::Tensor d =
         draw::elt_div_f32(draw::elt_sub_f32(x, denoised),
-                          at::tensor({sigma_hat}, x.options()).view({1, 1, 1, 1}));
+                          draw::create_tensor({sigma_hat}, x.options()).view({1, 1, 1, 1}));
     x = draw::elt_add(x, draw::elt_mul_scalar_f32(d, sigmas[i + 1] - sigma_hat));
   }
   return x;
@@ -103,7 +103,7 @@ at::Tensor sample_batched(const PairDenoiseFn &denoise, const at::Tensor &noise,
     // reciprocal multiply rounds 1 ulp off from step 4 onward (see sample()).
     const at::Tensor d =
         draw::elt_div_f32(draw::elt_sub_f32(x, denoised),
-                          at::tensor({sigma_hat}, x.options()).view({1, 1, 1, 1}));
+                          draw::create_tensor({sigma_hat}, x.options()).view({1, 1, 1, 1}));
     x = draw::elt_add(x, draw::elt_mul_scalar_f32(d, sigmas[i + 1] - sigma_hat));
   }
   return x;
@@ -154,7 +154,7 @@ at::Tensor sample_lcm(
   // outer_sample (samplers.py:1272-1273) casts both to device fp32; the empty latent
   // skips process_latent_in and CONST.noise_scaling does the sigma blending (the
   // max_denoise flag is dead for CONST).
-  const at::Tensor latent = at::zeros(noise.sizes(), at::TensorOptions().dtype(at::kFloat)
+  const at::Tensor latent = draw::create_zeros(noise.sizes(), at::TensorOptions().dtype(at::kFloat)
                                                               .device(device));
   const auto noise_scaling = [noise_scale](const at::Tensor &sigma, const at::Tensor &n,
                                            const at::Tensor &base) {
@@ -167,7 +167,7 @@ at::Tensor sample_lcm(
   generator.set_current_seed(static_cast<uint64_t>(seed));
 
   const int64_t n_steps = static_cast<int64_t>(sigmas.size()) - 1;
-  at::Tensor sigmas_t = at::tensor(sigmas, at::TensorOptions().dtype(at::kFloat)).to(device);
+  at::Tensor sigmas_t = draw::create_tensor(sigmas, at::TensorOptions().dtype(at::kFloat)).to(device);
   // KSAMPLER.sample (samplers.py:1004): the run starts from sigma0-noised noise, before
   // the loop ever sees it.
   at::Tensor x = noise_scaling(sigmas_t[0], noise.to(at::kFloat).to(device), latent);

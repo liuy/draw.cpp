@@ -8,6 +8,7 @@
 #include <cstdlib>
 
 #include "kernels.h"
+#include "create.h"
 
 namespace draw {
 namespace {
@@ -52,7 +53,7 @@ at::Tensor elt_addcmul(const at::Tensor &self, const at::Tensor &tensor1,
       (t2_dense || tensor2.numel() == self.size(0) * self.size(2))) {
     ++stats().addcmul;
     const at::Tensor t2c = tensor2.is_contiguous() ? tensor2 : tensor2.contiguous();
-    at::Tensor out = at::empty_like(self);
+    at::Tensor out = draw::create_empty_like(self);
     draw_elt_addcmul_bf16(self.const_data_ptr(), tensor1.const_data_ptr(), t2c.const_data_ptr(),
                           out.data_ptr(), self.size(0), self.size(1), self.size(2), t2_dense,
                           stream());
@@ -87,7 +88,7 @@ at::Tensor elt_silu(const at::Tensor &x) {
   // channels-last layouts fall back - they are the kitchen_gn round's business.
   if (elt_enabled() && x.numel() > 0 && (dense_bf16(x) || dense_f32(x))) {
     ++stats().silu;
-    at::Tensor out = at::empty_like(x);
+    at::Tensor out = draw::create_empty_like(x);
     if (x.scalar_type() == at::kBFloat16) {
       draw_elt_silu_bf16(x.const_data_ptr(), out.data_ptr(), x.numel(), stream());
     } else {
@@ -104,7 +105,7 @@ at::Tensor elt_silu_mul(const at::Tensor &gate, const at::Tensor &up) {
   if (elt_enabled() && gate.numel() > 0 && gate.sizes() == up.sizes() &&
       ((dense_bf16(gate) && dense_bf16(up)) || (dense_f32(gate) && dense_f32(up)))) {
     ++stats().silu_mul;
-    at::Tensor out = at::empty_like(gate);
+    at::Tensor out = draw::create_empty_like(gate);
     if (gate.scalar_type() == at::kBFloat16) {
       draw_elt_silu_mul_bf16(gate.const_data_ptr(), up.const_data_ptr(), out.data_ptr(),
                              gate.numel(), stream());
@@ -122,7 +123,7 @@ at::Tensor elt_gelu_erf(const at::Tensor &x) {
   // ActivationGeluKernel.cu GeluType::None: x*0.5f*(1+erf(x*M_SQRT1_2)) in opmath.
   if (elt_enabled() && x.numel() > 0 && (dense_bf16(x) || dense_f32(x))) {
     ++stats().gelu;
-    at::Tensor out = at::empty_like(x);
+    at::Tensor out = draw::create_empty_like(x);
     if (x.scalar_type() == at::kBFloat16) {
       draw_elt_gelu_bf16(x.const_data_ptr(), out.data_ptr(), x.numel(), 0, stream());
     } else {
@@ -139,7 +140,7 @@ at::Tensor elt_gelu_tanh(const at::Tensor &x) {
   // single-rounding FMA under nvcc's default -fmad (torch_cuda's build).
   if (elt_enabled() && x.numel() > 0 && (dense_bf16(x) || dense_f32(x))) {
     ++stats().gelu;
-    at::Tensor out = at::empty_like(x);
+    at::Tensor out = draw::create_empty_like(x);
     if (x.scalar_type() == at::kBFloat16) {
       draw_elt_gelu_bf16(x.const_data_ptr(), out.data_ptr(), x.numel(), 1, stream());
     } else {
@@ -155,7 +156,7 @@ at::Tensor elt_tanh(const at::Tensor &x) {
   // UnaryGeometricTanhKernel.cu: ::tanh on the promoted value, one bf16 round.
   if (elt_enabled() && dense_bf16(x) && x.numel() > 0) {
     ++stats().tanh;
-    at::Tensor out = at::empty_like(x);
+    at::Tensor out = draw::create_empty_like(x);
     draw_elt_tanh_bf16(x.const_data_ptr(), out.data_ptr(), x.numel(), stream());
     return out;
   }
@@ -167,7 +168,7 @@ at::Tensor elt_add(const at::Tensor &a, const at::Tensor &b) {
   if (elt_enabled() && a.numel() > 0 && a.sizes() == b.sizes() &&
       ((dense_bf16(a) && dense_bf16(b)) || (dense_f32(a) && dense_f32(b)))) {
     ++stats().add;
-    at::Tensor out = at::empty_like(a);
+    at::Tensor out = draw::create_empty_like(a);
     if (a.scalar_type() == at::kBFloat16) {
       draw_elt_add_bf16(a.const_data_ptr(), b.const_data_ptr(), out.data_ptr(), a.numel(),
                         stream());
@@ -201,7 +202,7 @@ void elt_add_into(at::Tensor &self, const at::Tensor &other) {
 at::Tensor elt_sub_f32(const at::Tensor &a, const at::Tensor &b) {
   if (elt_enabled() && dense_f32(a) && dense_f32(b) && a.sizes() == b.sizes() && a.numel() > 0) {
     ++stats().sub;
-    at::Tensor out = at::empty_like(a);
+    at::Tensor out = draw::create_empty_like(a);
     draw_elt_sub_f32(a.const_data_ptr(), b.const_data_ptr(), out.data_ptr(), a.numel(), stream());
     return out;
   }
@@ -219,7 +220,7 @@ at::Tensor elt_mul_f32(const at::Tensor &a, const at::Tensor &b) {
       (broadcast || same)) {
     ++stats().mul;
     const at::Tensor &dense = a.numel() > 1 ? a : b;
-    at::Tensor out = at::empty_like(dense);
+    at::Tensor out = draw::create_empty_like(dense);
     draw_elt_mul_f32(a.const_data_ptr(), b.const_data_ptr(), out.data_ptr(), dense.numel(),
                      a.numel(), b.numel(), stream());
     return out;
@@ -234,7 +235,7 @@ at::Tensor elt_div_f32(const at::Tensor &a, const at::Tensor &b) {
   if (elt_enabled() && dense_f32(a) && dense_f32(b) && a.numel() > 0 &&
       (b.numel() == 1 || b.numel() == a.numel())) {
     ++stats().div;
-    at::Tensor out = at::empty_like(a);
+    at::Tensor out = draw::create_empty_like(a);
     draw_elt_div_f32(a.const_data_ptr(), b.const_data_ptr(), out.data_ptr(), a.numel(), b.numel(),
                      stream());
     return out;
@@ -248,7 +249,7 @@ at::Tensor elt_mul_scalar_f32(const at::Tensor &a, double s) {
   // then an IEEE mul. The C++ double->float conversion here is the same rounding.
   if (elt_enabled() && dense_f32(a) && a.numel() > 0) {
     ++stats().mul_scalar;
-    at::Tensor out = at::empty_like(a);
+    at::Tensor out = draw::create_empty_like(a);
     draw_elt_mul_scalar_f32(a.const_data_ptr(), s, out.data_ptr(), a.numel(), stream());
     return out;
   }
@@ -261,7 +262,7 @@ at::Tensor elt_clamp_f32(const at::Tensor &x, const at::Tensor &lo, const at::Te
   if (elt_enabled() && dense_f32(x) && dense_f32(lo) && dense_f32(hi) && lo.numel() == 1 &&
       hi.numel() == 1 && x.numel() > 0) {
     ++stats().clamp;
-    at::Tensor out = at::empty_like(x);
+    at::Tensor out = draw::create_empty_like(x);
     draw_elt_clamp_f32(x.const_data_ptr(), lo.const_data_ptr(), hi.const_data_ptr(),
                        out.data_ptr(), x.numel(), stream());
     return out;
@@ -280,7 +281,7 @@ at::Tensor elt_where(const at::Tensor &mask, const at::Tensor &broadcast_a, cons
       mask.is_contiguous() && mask.is_cuda() && mask.scalar_type() == at::kBool &&
       broadcast_a.numel() == b.size(0) * d && mask.numel() == bnum) {
     ++stats().where;
-    at::Tensor out = at::empty_like(b);
+    at::Tensor out = draw::create_empty_like(b);
     draw_elt_where_bf16(mask.const_data_ptr(), broadcast_a.const_data_ptr(),
                         b.const_data_ptr(), out.data_ptr(), b.size(0), bnum, d, stream());
     return out;

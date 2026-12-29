@@ -1,5 +1,7 @@
 #include "pipeline.h"
 #include "create.h"
+#include "tensor.h"
+#include "upsample.h"
 
 #include "qwen_latent.h"
 #include "safetensors.h"
@@ -194,8 +196,7 @@ std::vector<uint8_t> encode_png(const at::Tensor &img01, int compress_level, boo
 at::Tensor flux3_lanczos(const at::Tensor &samples, int64_t width, int64_t height) {
   at::Tensor images = samples.dim() == 3 ? samples.unsqueeze(1) : samples;
   images = images.to(at::kCPU).to(at::kFloat);
-  at::Tensor result = at::_upsample_lanczos2d_aa(images, at::IntArrayRef{height, width},
-                                                 /*align_corners=*/false, std::nullopt);
+  at::Tensor result = draw::up_lanczos2d_aa(images, at::IntArrayRef{height, width});
   return result.clamp(0.0, 1.0).to(samples.device()).to(samples.scalar_type());
 }
 
@@ -250,7 +251,12 @@ void Pipeline::enter(Stage stage) {
   flux3_dit_.reset();
   flux2_vae_.reset();
   o1_dit_.reset();
-  if (device_.is_cuda()) c10::cuda::CUDACachingAllocator::emptyCache();
+  // Both pools (the vendored one and ATen's) hold free blocks at a phase
+  // boundary; dropping the components' tensors only feeds the caches.
+  if (device_.is_cuda()) {
+    draw::allocator_empty_cache();
+    c10::cuda::CUDACachingAllocator::emptyCache();
+  }
   const bool flux3 = model_ == "flux3-klein" || model_ == "flux3-klein-base";
   switch (stage) {
     case Stage::TE:
@@ -292,7 +298,12 @@ void Pipeline::release_all() {
   flux3_dit_.reset();
   flux2_vae_.reset();
   o1_dit_.reset();
-  if (device_.is_cuda()) c10::cuda::CUDACachingAllocator::emptyCache();
+  // Both pools (the vendored one and ATen's) hold free blocks at a phase
+  // boundary; dropping the components' tensors only feeds the caches.
+  if (device_.is_cuda()) {
+    draw::allocator_empty_cache();
+    c10::cuda::CUDACachingAllocator::emptyCache();
+  }
 }
 
 GenResult Pipeline::generate(const SampleParams &params) {
@@ -402,7 +413,7 @@ GenResult Pipeline::generate(const SampleParams &params) {
   // apart inside the sampler's uniform denoise callback.
   PrefixKV pos_cache, neg_cache;
   auto denoise = [&](const at::Tensor &x, double sigma, const at::Tensor &ctx) {
-    at::Tensor t = at::tensor({sigma}, x.options());
+    at::Tensor t = draw::create_tensor({sigma}, x.options());
     PrefixKV &cache = ctx.const_data_ptr() == ctx_pos.const_data_ptr() ? pos_cache : neg_cache;
     at::Tensor out = dit_->forward(x.to(at::kBFloat16), t, ctx.to(at::kBFloat16), ref_latents,
                                    slots, &cache);
@@ -411,7 +422,7 @@ GenResult Pipeline::generate(const SampleParams &params) {
       std::map<std::string, at::Tensor> tensors{{"x", x.cpu()}, {"t", t.cpu()},
                                                 {"ctx", ctx.cpu()}, {"out", out.cpu()}};
       if (!ref_latents.empty()) tensors["ref"] = ref_latents[0].cpu();
-      tensors["slots"] = at::tensor(slots, at::TensorOptions().dtype(at::kInt));
+      tensors["slots"] = draw::create_tensor(slots, at::TensorOptions().dtype(at::kInt));
       save_safetensors(std::string(dump_steps) + "/fwd_" + tag + ".safetensors", tensors);
     }
     forward_index++;

@@ -2314,6 +2314,118 @@ TEST_CASE("up_nearest2d is bitwise at::_upsample_nearest_exact2d and at::upsampl
   CHECK_EQ(after.fallback - mid.fallback, 2);
 }
 
+TEST_CASE("up_bilinear2d is bitwise at::upsample_bilinear2d on the vision size-guard forms") {
+  if (!at::cuda::is_available()) return;
+  const draw::UpsampleRouteStats before = draw::upsample_route_stats();
+  const auto f32d = at::TensorOptions().dtype(at::kFloat).device(at::kCUDA, 0);
+  // The vision tower's resize arm: (1, 3, H, W) fp32 NCHW, align_corners=false,
+  // no scales - both upscale and downscale sides of the 32-multiple guard.
+  {
+    at::Tensor x = at::randn({1, 3, 445, 611}, f32d);
+    at::Tensor want =
+        at::upsample_bilinear2d(x, {448, 608}, false, std::nullopt, std::nullopt);
+    at::Tensor got = draw::up_bilinear2d(x, {448, 608});
+    CHECK(at::equal(got, want));
+    CHECK(got.is_contiguous());
+  }
+  {
+    at::Tensor x = at::randn({1, 3, 976, 1312}, f32d);
+    at::Tensor want =
+        at::upsample_bilinear2d(x, {960, 1280}, false, std::nullopt, std::nullopt);
+    at::Tensor got = draw::up_bilinear2d(x, {960, 1280});
+    CHECK(at::equal(got, want));
+  }
+  const auto mid = draw::upsample_route_stats();
+  CHECK_EQ(mid.bilinear - before.bilinear, 2);
+  // A channels-last input is unclaimed (ATen's own CL arm) - bitwise fallback.
+  {
+    at::Tensor x = at::randn({1, 32, 8, 8}, f32d);
+    at::Tensor cl = x.contiguous(at::MemoryFormat::ChannelsLast);
+    at::Tensor want =
+        at::upsample_bilinear2d(cl, {16, 16}, false, std::nullopt, std::nullopt);
+    at::Tensor got = draw::up_bilinear2d(cl, {16, 16});
+    CHECK(at::equal(got, want));
+  }
+  const auto post = draw::upsample_route_stats();
+  CHECK_EQ(post.fallback - mid.fallback, 1);
+}
+
+TEST_CASE("up_lanczos2d_aa is bitwise at::_upsample_lanczos2d_aa on the i2i ref-chain shapes") {
+  const draw::UpsampleRouteStats before = draw::upsample_route_stats();
+  const auto f32 = at::TensorOptions().dtype(at::kFloat);
+  // flux3 dev i2i: the 4MP ISTTP output lanczos-resized to 1MP (2x downscale,
+  // support = 3*scale, max_interp_size 13).
+  {
+    at::Tensor x = up_cpu_randn({1, 3, 2048, 2048}, 31);
+    at::Tensor want =
+        at::_upsample_lanczos2d_aa(x, at::IntArrayRef{1024, 1024}, false, std::nullopt);
+    at::Tensor got = draw::up_lanczos2d_aa(x, at::IntArrayRef{1024, 1024});
+    CHECK(at::equal(got, want));
+    CHECK(got.is_contiguous());
+  }
+  // flux3 base i2i: klein t2i anchor upscaled 2048^2 then lanczos back to 1024^2.
+  {
+    at::Tensor x = up_cpu_randn({1, 3, 1024, 1024}, 32);
+    at::Tensor want =
+        at::_upsample_lanczos2d_aa(x, at::IntArrayRef{1024, 1024}, false, std::nullopt);
+    at::Tensor got = draw::up_lanczos2d_aa(x, at::IntArrayRef{1024, 1024});
+    CHECK(at::equal(got, want));
+  }
+  // The o1 ViT leg: 384 aspect-fit upscale (support 3, max_interp_size 7) on a
+  // non-square target; rows near the borders exercise the clamped windows.
+  {
+    at::Tensor x = up_cpu_randn({1, 3, 200, 269}, 33);
+    at::Tensor want =
+        at::_upsample_lanczos2d_aa(x, at::IntArrayRef{384, 288}, false, std::nullopt);
+    at::Tensor got = draw::up_lanczos2d_aa(x, at::IntArrayRef{384, 288});
+    CHECK(at::equal(got, want));
+  }
+  // Mixed form: only one axis changes (the num_1d_ops walk writes straight to
+  // the output on the unchanged axis).
+  {
+    at::Tensor x = up_cpu_randn({1, 3, 96, 640}, 34);
+    at::Tensor want =
+        at::_upsample_lanczos2d_aa(x, at::IntArrayRef{96, 128}, false, std::nullopt);
+    at::Tensor got = draw::up_lanczos2d_aa(x, at::IntArrayRef{96, 128});
+    CHECK(at::equal(got, want));
+  }
+  // Same-size request rides the copy shortcut, bitwise the ATen walk.
+  {
+    at::Tensor x = up_cpu_randn({1, 3, 64, 64}, 35);
+    at::Tensor want =
+        at::_upsample_lanczos2d_aa(x, at::IntArrayRef{64, 64}, false, std::nullopt);
+    at::Tensor got = draw::up_lanczos2d_aa(x, at::IntArrayRef{64, 64});
+    CHECK(at::equal(got, want));
+    CHECK(at::equal(got, x));
+  }
+  const auto mid = draw::upsample_route_stats();
+  CHECK_EQ(mid.lanczos - before.lanczos, 5);
+  // Unclaimed forms stay bitwise on ATen: double input.
+  {
+    auto f64c = at::TensorOptions().dtype(at::kDouble);
+    at::Tensor x = at::randn({1, 3, 32, 32}, f64c);
+    at::Tensor want =
+        at::_upsample_lanczos2d_aa(x, at::IntArrayRef{64, 64}, false, std::nullopt);
+    at::Tensor got = draw::up_lanczos2d_aa(x, at::IntArrayRef{64, 64});
+    CHECK(at::equal(got, want));
+  }
+  const auto post = draw::upsample_route_stats();
+  CHECK_EQ(post.fallback - mid.fallback, 1);
+  // The escape hatch routes everything to ATen.
+  ::setenv("DRAW_OPS_UPSAMPLE", "0", 1);
+  {
+    at::Tensor x = up_cpu_randn({1, 3, 128, 128}, 36);
+    at::Tensor want =
+        at::_upsample_lanczos2d_aa(x, at::IntArrayRef{64, 64}, false, std::nullopt);
+    at::Tensor got = draw::up_lanczos2d_aa(x, at::IntArrayRef{64, 64});
+    CHECK(at::equal(got, want));
+  }
+  ::setenv("DRAW_OPS_UPSAMPLE", "1", 1);
+  const auto fin = draw::upsample_route_stats();
+  CHECK_EQ(fin.lanczos - post.lanczos, 0);
+  CHECK_EQ(fin.fallback - post.fallback, 1);
+}
+
 TEST_CASE("up_bicubic2d_identity is bitwise at::upsample_bicubic2d at the o1 same-size form") {
   at::Tensor x = up_cpu_randn({1, 3, 96, 128}, 21);
   at::Tensor want = at::upsample_bicubic2d(x, {96, 128}, false, std::nullopt, std::nullopt);
@@ -2990,8 +3102,393 @@ TEST_CASE("create_index_select is bitwise at::index_select on the pos-embed form
   CHECK_EQ(post.fallback - mid.fallback, 2);
 }
 
+TEST_CASE("create_empty / empty_strided / empty_like follow the ATen allocation walk") {
+  if (!at::cuda::is_available()) return;
+  const at::Device dev(at::kCUDA, 0);
+  const auto f32d = at::TensorOptions().dtype(at::kFloat).device(dev);
+  const auto bf16d = at::TensorOptions().dtype(at::kBFloat16).device(dev);
+  const auto f32c = at::TensorOptions().dtype(at::kFloat);
+  const draw::CreateRouteStats before = draw::create_route_stats();
+  // CUDA contiguous + CL request: strides equal ATen's own allocations.
+  {
+    const at::Tensor got = draw::create_empty({2, 3, 4, 5}, f32d);
+    const at::Tensor want = at::empty({2, 3, 4, 5}, f32d);
+    CHECK(sizes(got) == sizes(want));
+    CHECK(got.strides() == want.strides());
+    CHECK(got.is_contiguous());
+    const at::Tensor got_cl =
+        draw::create_empty({2, 3, 4, 5}, f32d, at::MemoryFormat::ChannelsLast);
+    const at::Tensor want_cl =
+        at::empty({2, 3, 4, 5}, f32d.memory_format(at::MemoryFormat::ChannelsLast));
+    CHECK(got_cl.strides() == want_cl.strides());
+    CHECK(got_cl.is_contiguous(at::MemoryFormat::ChannelsLast));
+    const at::Tensor got_st = draw::create_empty_strided(
+        {2, 3, 4, 5}, draw::channels_last_strides({2, 3, 4, 5}), f32d);
+    CHECK(got_st.strides() == want_cl.strides());
+  }
+  // CPU + int8 + bf16 payloads.
+  {
+    const at::Tensor cpu = draw::create_empty({6, 7}, f32c);
+    CHECK(cpu.is_cpu());
+    CHECK(cpu.is_contiguous());
+    const auto i8d = at::TensorOptions().dtype(at::kChar).device(dev);
+    CHECK_EQ(drawtest::dtype_str(draw::create_empty({5}, i8d).scalar_type()),
+             drawtest::dtype_str(at::kChar));
+    const at::Tensor b16 = draw::create_empty({3, 3}, bf16d);
+    CHECK_EQ(b16.numel(), 9);
+  }
+  const auto mid = draw::create_route_stats();
+  CHECK_EQ(mid.empty - before.empty, 6);
+  // empty_like Preserve: contiguous and ChannelsLast inputs keep their strides.
+  {
+    const at::Tensor base = at::randn({2, 3, 8, 8}, f32d);
+    at::Tensor got = draw::create_empty_like(base);
+    at::Tensor want = at::empty_like(base);
+    CHECK(got.strides() == want.strides());
+    CHECK(got.is_contiguous());
+    const at::Tensor cl_base = base.contiguous(at::MemoryFormat::ChannelsLast);
+    got = draw::create_empty_like(cl_base);
+    want = at::empty_like(cl_base);
+    CHECK(got.strides() == want.strides());
+    CHECK(got.is_contiguous(at::MemoryFormat::ChannelsLast));
+    // A dense slice view keeps its own (offset) strides per the Preserve walk.
+    const at::Tensor sliced = base.narrow(2, 1, 6);
+    got = draw::create_empty_like(sliced);
+    want = at::empty_like(sliced);
+    CHECK(got.strides() == want.strides());
+    CHECK(got.storage_offset() == want.storage_offset());
+    CHECK(got.strides() == want.strides());
+    // Explicit CL request on a contiguous input.
+    got = draw::create_empty_like(base, at::MemoryFormat::ChannelsLast);
+    want = at::empty_like(base, at::MemoryFormat::ChannelsLast);
+    CHECK(got.strides() == want.strides());
+    CHECK(got.is_contiguous(at::MemoryFormat::ChannelsLast));
+  }
+  // The narrow slice view has storage holes (not dense), so it takes the
+  // ATen infer_dense_strides arm: 3 claimed, 1 fallback.
+  const auto post = draw::create_route_stats();
+  CHECK_EQ(post.empty - mid.empty, 3);
+  CHECK_EQ(post.fallback - mid.fallback, 1);
+  // An unclaimed dtype rides the ATen fallback bitwise (metadata only here).
+  {
+    const auto f64d = at::TensorOptions().dtype(at::kDouble).device(dev);
+    const at::Tensor got = draw::create_empty({4}, f64d);
+    CHECK_EQ(drawtest::dtype_str(got.scalar_type()), drawtest::dtype_str(at::kDouble));
+  }
+  const auto fin = draw::create_route_stats();
+  CHECK_EQ(fin.fallback - post.fallback, 1);
+}
+
+TEST_CASE("create_zeros / ones / full and the *_like walks are the ATen fills") {
+  if (!at::cuda::is_available()) return;
+  const at::Device dev(at::kCUDA, 0);
+  const auto f32d = at::TensorOptions().dtype(at::kFloat).device(dev);
+  const auto bd = at::TensorOptions().dtype(at::kBool).device(dev);
+  const draw::CreateRouteStats before = draw::create_route_stats();
+  {
+    at::Tensor want = at::zeros({3, 5}, f32d);
+    at::Tensor got = draw::create_zeros({3, 5}, f32d);
+    CHECK(at::equal(got, want));
+    CHECK_EQ(got[2][4].item<double>(), 0.0);
+    want = at::ones({2, 3}, f32d);
+    got = draw::create_ones({2, 3}, f32d);
+    CHECK(at::equal(got, want));
+    // The segment_mask form: bool ones then tril(start).
+    want = at::ones({4, 7}, bd);
+    got = draw::create_ones({4, 7}, bd);
+    CHECK(at::equal(got, want));
+    CHECK_EQ(got[3][6].item<bool>(), true);
+    // full with a negative non-integral value, fp32 and int8.
+    const auto i8d = at::TensorOptions().dtype(at::kChar).device(dev);
+    want = at::full({2, 4}, -1.5, f32d);
+    got = draw::create_full({2, 4}, -1.5, f32d);
+    CHECK(at::equal(got, want));
+    want = at::full({3}, -7, i8d);
+    got = draw::create_full({3}, -7, i8d);
+    CHECK(at::equal(got, want));
+    // The te causal-mask value: finfo.min / 4.
+    const float bias = std::numeric_limits<float>::lowest() / 4.0f;
+    want = at::full({5, 5}, bias, f32d);
+    got = draw::create_full({5, 5}, bias, f32d);
+    CHECK(at::equal(got, want));
+    // Dtype inference when options carry none (infer_full_options).
+    want = at::full({2}, 2, at::TensorOptions());
+    got = draw::create_full({2}, 2, at::TensorOptions());
+    CHECK_EQ(drawtest::dtype_str(got.scalar_type()), drawtest::dtype_str(at::kLong));
+    CHECK(at::equal(got, want));
+    want = at::ones({2}, at::TensorOptions());
+    got = draw::create_ones({2}, at::TensorOptions());
+    CHECK_EQ(drawtest::dtype_str(got.scalar_type()), drawtest::dtype_str(at::kFloat));
+    CHECK(at::equal(got, want));
+    want = at::zeros({2}, at::TensorOptions());
+    got = draw::create_zeros({2}, at::TensorOptions());
+    CHECK_EQ(drawtest::dtype_str(got.scalar_type()), drawtest::dtype_str(at::kFloat));
+    CHECK(at::equal(got, want));
+  }
+  const auto mid = draw::create_route_stats();
+  CHECK_EQ(mid.fill - before.fill, 9);
+  // The *_like walks: values bitwise, strides preserved from the input.
+  {
+    const auto bf16d = at::TensorOptions().dtype(at::kBFloat16).device(dev);
+    const at::Tensor x = at::randn({2, 3, 4}, bf16d);
+    at::Tensor want = at::zeros_like(x);
+    at::Tensor got = draw::create_zeros_like(x);
+    CHECK(at::equal(got, want));
+    want = at::ones_like(x);
+    got = draw::create_ones_like(x);
+    CHECK(at::equal(got, want));
+    CHECK(got.strides() == want.strides());
+    // The flux3 gate form: ones_like over a narrow slice view.
+    const at::Tensor slice = x.slice(-1, 0, 1);
+    want = at::ones_like(slice);
+    got = draw::create_ones_like(slice);
+    CHECK(at::equal(got, want));
+    CHECK(got.sizes() == want.sizes());
+    // full_like with a real value on a rank-4 CL tensor (permuted storage,
+    // same bytes everywhere).
+    const auto bf16_4d = at::TensorOptions().dtype(at::kBFloat16).device(dev);
+    const at::Tensor x4 = at::randn({2, 3, 4, 5}, bf16_4d);
+    const at::Tensor cl = x4.contiguous(at::MemoryFormat::ChannelsLast);
+    want = at::full_like(cl, 0.25);
+    got = draw::create_full_like(cl, 0.25);
+    CHECK(at::equal(got, want));
+    // quant's full_like on fp32 scales with dtype_tiny.
+    const auto f32c = at::TensorOptions().dtype(at::kFloat).device(dev);
+    const at::Tensor s = at::randn({4, 1}, f32c);
+    want = at::full_like(s, 1e-30f);
+    got = draw::create_full_like(s, 1e-30f);
+    CHECK(at::equal(got, want));
+  }
+  const auto post = draw::create_route_stats();
+  CHECK_EQ(post.fill - mid.fill, 5);
+}
+
+TEST_CASE("create_tensor is bitwise at::tensor across element types and devices") {
+  if (!at::cuda::is_available()) return;
+  const at::Device dev(at::kCUDA, 0);
+  const draw::CreateRouteStats before = draw::create_route_stats();
+  {
+    // int64 CPU and CUDA (the token/position-id forms).
+    const std::vector<int64_t> ids{3, 0, 17, 3, 40};
+    at::Tensor want = at::tensor(ids, at::TensorOptions().dtype(at::kLong));
+    at::Tensor got = draw::create_tensor(ids, at::TensorOptions().dtype(at::kLong));
+    CHECK(at::equal(got, want));
+    want = at::tensor(ids, at::TensorOptions().dtype(at::kLong).device(dev));
+    got = draw::create_tensor(ids, at::TensorOptions().dtype(at::kLong).device(dev));
+    CHECK(at::equal(got, want));
+    CHECK(got.is_cuda());
+    // float vector to CUDA (the rope positions form).
+    const std::vector<float> posv{0.0f, 1.0f, 1.0f, 2.0f};
+    want = at::tensor(posv, at::TensorOptions().device(dev));
+    got = draw::create_tensor(posv, at::TensorOptions().device(dev));
+    CHECK(at::equal(got, want));
+    // double vector narrowed to kFloat (the sigma chains).
+    const std::vector<double> sigmas{0.0, 0.125, 0.5, 1.0};
+    want = at::tensor(sigmas, at::TensorOptions().dtype(at::kFloat));
+    got = draw::create_tensor(sigmas, at::TensorOptions().dtype(at::kFloat));
+    CHECK(at::equal(got, want));
+    // The Hadamard brace form: int literals to kFloat.
+    want = at::tensor({1, 1, 1, -1, 1, 1, -1, 1, 1, -1, 1, 1, -1, 1, 1, 1}, at::kFloat);
+    got = draw::create_tensor({1, 1, 1, -1, 1, 1, -1, 1, 1, -1, 1, 1, -1, 1, 1, 1}, at::kFloat);
+    CHECK(at::equal(got, want));
+    // The scalar-brace sampler form on CUDA.
+    const auto cf32 = at::TensorOptions().dtype(at::kFloat).device(dev);
+    want = at::tensor({0.75f}, cf32);
+    got = draw::create_tensor({0.75f}, cf32);
+    CHECK(at::equal(got, want));
+    // int32 vector to kLong (the o1 token form) and kInt (the pipeline slots).
+    const std::vector<int32_t> tokens{151644, 872, 198, 151645};
+    want = at::tensor(tokens, at::TensorOptions().dtype(at::kLong));
+    got = draw::create_tensor(tokens, at::TensorOptions().dtype(at::kLong));
+    CHECK(at::equal(got, want));
+    want = at::tensor(tokens, at::TensorOptions().dtype(at::kInt));
+    got = draw::create_tensor(tokens, at::TensorOptions().dtype(at::kInt));
+    CHECK(at::equal(got, want));
+    CHECK_EQ(drawtest::dtype_str(got.scalar_type()), drawtest::dtype_str(at::kInt));
+  }
+  const auto mid = draw::create_route_stats();
+  CHECK_EQ(mid.tensor - before.tensor, 8);
+  // A non-claimed dtype request rides the ATen fallback bitwise.
+  {
+    const std::vector<float> vals{0.5f, -0.25f};
+    const auto l64 = at::TensorOptions().dtype(at::kLong);
+    at::Tensor want = at::tensor(vals, l64);
+    at::Tensor got = draw::create_tensor(vals, l64);
+    CHECK_EQ(drawtest::dtype_str(got.scalar_type()), drawtest::dtype_str(at::kLong));
+    CHECK(at::equal(got, want));
+  }
+  const auto post = draw::create_route_stats();
+  CHECK_EQ(post.fallback - mid.fallback, 1);
+}
+
+TEST_CASE("create_chunk is ATen's split walk - views, ceil sizes and the zero arm") {
+  if (!at::cuda::is_available()) return;
+  const at::Device dev(at::kCUDA, 0);
+  const auto f32d = at::TensorOptions().dtype(at::kFloat).device(dev);
+  const draw::CreateRouteStats before = draw::create_route_stats();
+  {
+    const at::Tensor qkv = at::randn({2, 40, 30}, f32d);
+    const auto want = qkv.chunk(3, -1);
+    const auto got = draw::create_chunk(qkv, 3, -1);
+    REQUIRE_EQ(got.size(), want.size());
+    for (size_t i = 0; i < got.size(); i++) {
+      CHECK(got[i].sizes() == want[i].sizes());
+      CHECK(got[i].strides() == want[i].strides());
+      CHECK_EQ(got[i].storage_offset(), want[i].storage_offset());
+      CHECK(at::equal(got[i], want[i]));
+    }
+    // Non-divisible: 7 into 3 chunks is split_size 3 -> {3, 3, 1} (ceil split,
+    // NOT floor+1-per-chunk).
+    const at::Tensor t7 = at::randn({7}, f32d);
+    const auto w7 = t7.chunk(3, 0);
+    const auto g7 = draw::create_chunk(t7, 3, 0);
+    REQUIRE_EQ(g7.size(), w7.size());
+    CHECK_EQ(g7.size(), 3);
+    CHECK_EQ(g7[0].size(0), 3);
+    CHECK_EQ(g7[1].size(0), 3);
+    CHECK_EQ(g7[2].size(0), 1);
+    for (size_t i = 0; i < g7.size(); i++) CHECK(at::equal(g7[i], w7[i]));
+    // Chunks into an exact divisor shrink the count (4 into 3 -> 2+2).
+    const at::Tensor t4 = at::randn({4}, f32d);
+    const auto g4 = draw::create_chunk(t4, 3, 0);
+    const auto w4 = t4.chunk(3, 0);
+    REQUIRE_EQ(g4.size(), w4.size());
+    CHECK_EQ(g4.size(), 2);
+    CHECK_EQ(g4[0].size(0), 2);
+    CHECK_EQ(g4[1].size(0), 2);
+    // All-zero dim keeps the explicit chunk count.
+    const at::Tensor t0 = at::randn({0}, f32d);
+    const auto g0 = draw::create_chunk(t0, 3, 0);
+    const auto w0 = t0.chunk(3, 0);
+    CHECK_EQ(g0.size(), w0.size());
+    CHECK_EQ(g0.size(), 3);
+    // Chunk outputs are views: writing through one lands in the base tensor.
+    at::Tensor base = at::randn({6}, f32d);
+    auto pieces = draw::create_chunk(base, 2, 0);
+    pieces[1][0] = 42.0f;
+    CHECK_EQ(base[3].item<double>(), 42.0);
+    // Negative dim wraps like ATen.
+    const auto gn = draw::create_chunk(qkv, 2, -1);
+    const auto wn = qkv.chunk(2, -1);
+    CHECK_EQ(gn.size(), wn.size());
+    CHECK(gn[1].sizes() == wn[1].sizes());
+  }
+  const auto mid = draw::create_route_stats();
+  CHECK_EQ(mid.chunk - before.chunk, 6);
+}
+
+TEST_CASE("create_embedding is bitwise at::embedding on the convrot gathers") {
+  if (!at::cuda::is_available()) return;
+  const at::Device dev(at::kCUDA, 0);
+  const auto f32d = at::TensorOptions().dtype(at::kFloat).device(dev);
+  const auto ld = at::TensorOptions().dtype(at::kLong).device(dev);
+  const draw::CreateRouteStats before = draw::create_route_stats();
+  {
+    const at::Tensor q = at::randn({256, 256}, f32d);
+    const at::Tensor ids = at::tensor({5, 0, 17, 5}, ld);
+    at::Tensor want = at::embedding(q, ids);
+    at::Tensor got = draw::create_embedding(q, ids);
+    CHECK(at::equal(got, want));
+    CHECK_EQ(got[3][0].item<double>(), q[5][0].item<double>());
+    // 2-D indices reshape(-1) then view back (the TE path never hits it, the
+    // claim mirrors ATen's walk anyway).
+    const at::Tensor ids2 = at::tensor({1, 2, 0, 3}, ld).reshape({2, 2});
+    want = at::embedding(q, ids2);
+    got = draw::create_embedding(q, ids2);
+    CHECK(got.sizes() == want.sizes());
+    CHECK(at::equal(got, want));
+  }
+  const auto mid = draw::create_route_stats();
+  CHECK_EQ(mid.embedding - before.embedding, 2);
+  // Non-CUDA weight rides the ATen fallback.
+  {
+    const at::Tensor cpu_q = at::randn({8, 16}, at::TensorOptions().dtype(at::kFloat));
+    const at::Tensor cpu_ids =
+        at::tensor({2, 0}, at::TensorOptions().dtype(at::kLong));
+    at::Tensor want = at::embedding(cpu_q, cpu_ids);
+    at::Tensor got = draw::create_embedding(cpu_q, cpu_ids);
+    CHECK(at::equal(got, want));
+  }
+  const auto post = draw::create_route_stats();
+  CHECK_EQ(post.fallback - mid.fallback, 1);
+}
+
+TEST_CASE("create_tril and create_triu are bitwise ATen's triangular masks") {
+  if (!at::cuda::is_available()) return;
+  const at::Device dev(at::kCUDA, 0);
+  const auto bd = at::TensorOptions().dtype(at::kBool).device(dev);
+  const auto f32d = at::TensorOptions().dtype(at::kFloat).device(dev);
+  const draw::CreateRouteStats before = draw::create_route_stats();
+  {
+    // The qwen segment_mask production form: bool ones, diagonal = start.
+    const at::Tensor ones = at::ones({5, 9}, bd);
+    at::Tensor want = ones.tril(2);
+    at::Tensor got = draw::create_tril(ones, 2);
+    CHECK(at::equal(got, want));
+    CHECK_EQ(got[0][2].item<bool>(), true);
+    CHECK_EQ(got[0][3].item<bool>(), false);
+    CHECK_EQ(got[4][5].item<bool>(), true);
+    CHECK_EQ(got[4][8].item<bool>(), false);
+    // Negative diagonal.
+    want = ones.tril(-1);
+    got = draw::create_tril(ones, -1);
+    CHECK(at::equal(got, want));
+    // fp32 payload with a positive diagonal.
+    const at::Tensor x = at::randn({4, 6}, f32d);
+    want = x.tril(1);
+    got = draw::create_tril(x, 1);
+    CHECK(at::equal(got, want));
+    CHECK_EQ(got[0][2].item<double>(), 0.0);
+    // triu: the te causal-bias form (full then triu(1)).
+    const at::Tensor full = at::full({7, 7}, -1.0e30f, f32d);
+    want = full.triu(1);
+    got = draw::create_triu(full, 1);
+    CHECK(at::equal(got, want));
+    CHECK_EQ(got[0][0].item<double>(), 0.0);
+    CHECK_EQ(got[0][1].item<float>(), -1.0e30f);
+    // Batched 3-D rides the (row, col) fold.
+    const at::Tensor b3 = at::randn({2, 3, 3}, f32d);
+    want = b3.tril(0);
+    got = draw::create_tril(b3, 0);
+    CHECK(at::equal(got, want));
+  }
+  const auto mid = draw::create_route_stats();
+  CHECK_EQ(mid.tril - before.tril, 5);
+  // Non-contiguous self is unclaimed; CPU claims through the same walk.
+  {
+    const at::Tensor m = at::randn({6, 6}, f32d);
+    const at::Tensor v = m.narrow(1, 1, 4);
+    at::Tensor want = v.tril(0);
+    at::Tensor got = draw::create_tril(v, 0);
+    CHECK(at::equal(got, want));
+    const auto f32c = at::TensorOptions().dtype(at::kFloat);
+    const at::Tensor cpu = at::randn({5, 5}, f32c);
+    want = cpu.triu(0);
+    got = draw::create_triu(cpu, 0);
+    CHECK(at::equal(got, want));
+  }
+  const auto post = draw::create_route_stats();
+  CHECK_EQ(post.tril - mid.tril, 1);
+  CHECK_EQ(post.fallback - mid.fallback, 1);
+  // The escape hatch: everything routes to ATen with bitwise-same results.
+  ::setenv("DRAW_OPS_CREATE", "0", 1);
+  {
+    const at::Tensor ones = at::ones({4, 4}, bd);
+    const at::Tensor got = draw::create_tril(ones, 0);
+    CHECK(at::equal(got, ones.tril(0)));
+    const auto got_empty = draw::create_empty({3}, f32d);
+    CHECK(got_empty.is_contiguous());
+  }
+  ::setenv("DRAW_OPS_CREATE", "1", 1);
+  const auto fin = draw::create_route_stats();
+  CHECK_EQ(fin.fallback - post.fallback, 2);
+}
+
 TEST_CASE("the tensor foundation allocates through a working cache with fenced reuse") {
   if (!at::cuda::is_available()) return;
+  // Clean pool: the create-family tests above leave big free blocks whose
+  // whole-block reuse would change the nbytes this cycle pins.
+  draw::allocator_empty_cache();
   const at::Device dev(at::kCUDA, 0);
   const draw::AllocatorStats before = draw::allocator_stats();
   // Same-size alloc/free cycles: exactly one cudaMalloc, the rest are cache hits.

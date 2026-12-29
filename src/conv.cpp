@@ -15,6 +15,7 @@
 // kernel, which is the bit-level argument: same operation graph, same filter
 // inputs, same engine config -> same plan -> same reduction order.
 #include "conv.h"
+#include "create.h"
 
 #include <ATen/cuda/CUDAContext.h>
 #include <ATen/detail/CUDAHooksInterface.h>
@@ -717,7 +718,7 @@ at::Tensor cudnn_convolution(const at::Tensor &input, const at::Tensor &weight,
   // question is asked again (a no-op on the materialized input).
   const at::MemoryFormat mf = cudnn_conv_suggest_memory_format(input, weight);
   at::Tensor x = input.contiguous(mf);
-  at::Tensor y = at::empty(
+  at::Tensor y = draw::create_empty(
       at::native::conv_output_size(x.sizes(), weight.sizes(), padding, stride, dilation),
       x.options().memory_format(mf));
   if (y.numel() != 0) {

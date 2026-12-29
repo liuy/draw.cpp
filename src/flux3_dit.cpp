@@ -141,7 +141,7 @@ Flux3DiT::Flux3DiT(const Flux3Config &config, at::Device device, const SafeFile 
 at::Tensor Flux3DiT::image_ids(int64_t h, int64_t w, int64_t index) const {
   // model.py:107-113: (t, row * 0.5, col * 0.5, l); references share the l axis.
   const at::TensorOptions f32 = at::TensorOptions().dtype(at::kFloat).device(device_);
-  at::Tensor ids = at::zeros({h, w, 4}, f32);
+  at::Tensor ids = draw::create_zeros({h, w, 4}, f32);
   ids.select(-1, 1) = draw::create_arange(h, f32).unsqueeze(1) * config_.image_rope_scale;
   ids.select(-1, 2) = draw::create_arange(w, f32).unsqueeze(0) * config_.image_rope_scale;
   ids.select(-1, 3) += static_cast<double>(index);
@@ -151,7 +151,7 @@ at::Tensor Flux3DiT::image_ids(int64_t h, int64_t w, int64_t index) const {
 at::Tensor Flux3DiT::text_ids(int64_t length) const {
   // model.py:118-121: only the l axis moves, 0..length-1.
   const at::TensorOptions f32 = at::TensorOptions().dtype(at::kFloat).device(device_);
-  at::Tensor ids = at::zeros({length, 4}, f32);
+  at::Tensor ids = draw::create_zeros({length, 4}, f32);
   ids.select(-1, 3) = draw::create_arange(length, f32);
   return ids;
 }
@@ -166,7 +166,7 @@ at::Tensor Flux3DiT::rope(const at::Tensor &ids) const {
 std::tuple<at::Tensor, at::Tensor, at::Tensor> Flux3DiT::mod3(const at::Tensor &lin,
                                                               const at::Tensor &vec) const {
   at::Tensor v = vec.dim() == 2 ? vec.unsqueeze(1) : vec;
-  auto parts = lt_linear(draw::elt_silu(v), lin).chunk(3, -1);
+  auto parts = draw::create_chunk(lt_linear(draw::elt_silu(v), lin), 3, -1);
   // ModulationOut(*out[:3]): shift | scale | gate.
   return {parts[0], parts[1], parts[2]};
 }
@@ -196,7 +196,7 @@ at::Tensor Flux3DiT::block_forward(
   }
 
   at::Tensor qkv = block.qkv.forward(x_mod);
-  auto parts = qkv.chunk(3, -1);
+  auto parts = draw::create_chunk(qkv, 3, -1);
   at::Tensor q = parts[0].reshape({B, N, heads, hd});
   at::Tensor k = parts[1].reshape({B, N, heads, hd});
   at::Tensor v = parts[2].reshape({B, N, heads, hd});
@@ -257,7 +257,7 @@ at::Tensor Flux3DiT::block_forward(
   // model.py:72: linear_input_act(mlp_out, mlp, "swiglu", residual=out, ones) -
   // addcmul(attn_out, swiglu_out, 1) in bf16, one rounding on the product.
   at::Tensor mlp_act = block.mlp_out.forward_swiglu(mlp);
-  out = draw::elt_addcmul(out, mlp_act, at::ones_like(out.slice(-1, 0, 1)));
+  out = draw::elt_addcmul(out, mlp_act, draw::create_ones_like(out.slice(-1, 0, 1)));
   if (label == "dbg_image_b0") {
     dbg(label + ".mlp_act", mlp_act);
     dbg(label + ".out_total", out);
@@ -279,7 +279,7 @@ at::Tensor Flux3DiT::preprocess_txt(const at::Tensor &context) const {
   // comfy's extra_conds runs this once per conditioning and deletes c_crossattn.
   const at::TensorOptions bf16 =
       at::TensorOptions().dtype(at::kBFloat16).device(context.device());
-  at::Tensor te0 = timestep_embedding(at::zeros({1}, bf16), 256);
+  at::Tensor te0 = timestep_embedding(draw::create_zeros({1}, bf16), 256);
   at::Tensor vec0 = mlp_embed(time_in_1_, time_in_2_, te0);
   return txt_stream(context, vec0);
 }
@@ -338,7 +338,7 @@ at::Tensor Flux3DiT::preprocess_ref(const std::vector<at::Tensor> &ref_latents) 
   // recomputation comfy does - bitwise, because the kernels see identical inputs.
   const at::TensorOptions bf16 =
       at::TensorOptions().dtype(at::kBFloat16).device(ref_latents[0].device());
-  at::Tensor te0 = timestep_embedding(at::zeros({1}, bf16), 256);
+  at::Tensor te0 = timestep_embedding(draw::create_zeros({1}, bf16), 256);
   at::Tensor vec0 = mlp_embed(time_in_1_, time_in_2_, te0);
   return ref_stream(ref_latents, vec0).first;
 }
@@ -351,7 +351,7 @@ at::Tensor Flux3DiT::forward(const at::Tensor &x, const at::Tensor &t,
   const int64_t B = x.size(0), H = x.size(-2), W = x.size(-1);
   const at::TensorOptions bf16 =
       at::TensorOptions().dtype(at::kBFloat16).device(x.device());
-  dbg("dbg_forward_start", at::zeros({1}, bf16));
+  dbg("dbg_forward_start", draw::create_zeros({1}, bf16));
 
   // model.py:164-169: the flow map embeds the sigma this step jumps to; the schedule
   // indexes are read off the sampler's own sigmas tensor. The base variant has no
@@ -359,7 +359,7 @@ at::Tensor Flux3DiT::forward(const at::Tensor &x, const at::Tensor &t,
   at::Tensor vec_target;
   if (flow_map_ && !sigmas.empty()) {
     std::vector<float> f(sigmas.begin(), sigmas.end());
-    at::Tensor sample_sigmas = at::tensor(f, at::TensorOptions().dtype(at::kFloat).device(x.device()));
+    at::Tensor sample_sigmas = draw::create_tensor(f, at::TensorOptions().dtype(at::kFloat).device(x.device()));
     const int64_t i = (sample_sigmas - t[0]).abs().argmin().item<int64_t>();
     at::Tensor target = sample_sigmas[std::min(i + 1, sample_sigmas.size(0) - 1)].reshape(1);
     at::Tensor tet = timestep_embedding(target.to(bf16), 256);
@@ -373,7 +373,7 @@ at::Tensor Flux3DiT::forward(const at::Tensor &x, const at::Tensor &t,
   // vec_target. The base variant rides the precomputed txt_states/ref_states through
   // the conds (model_base.py:1160), batched over the branches by cond_cat.
   at::Tensor txt;
-  at::Tensor te0 = timestep_embedding(at::zeros({1}, bf16), 256);
+  at::Tensor te0 = timestep_embedding(draw::create_zeros({1}, bf16), 256);
   dbg("dbg_te0", te0);
   at::Tensor vec0 = mlp_embed(time_in_1_, time_in_2_, te0);
   dbg("dbg_time0", vec0);
@@ -411,7 +411,7 @@ at::Tensor Flux3DiT::forward(const at::Tensor &x, const at::Tensor &t,
   // references sit at t = 0. The cat is [timestep(B,), 0]: vec_img is one row per
   // sample, vec_zero the single t=0 row (model.py:237).
   at::Tensor vec = mlp_embed(time_in_1_, time_in_2_,
-                             timestep_embedding(draw::create_cat({t, at::zeros({1}, t.options())})
+                             timestep_embedding(draw::create_cat({t, draw::create_zeros({1}, t.options())})
                                                     .to(at::kBFloat16),
                                                 256));
   if (vec_target.defined()) vec = vec + vec_target;
@@ -478,7 +478,7 @@ at::Tensor Flux3DiT::forward(const at::Tensor &x, const at::Tensor &t,
   // shift is the first chunk, scale the second. The head dim comes back here (B,1,C) -
   // a (B,C) target right-aligns against (B,N,C) and would collide with N at B>1.
   at::Tensor vec_final = vec_img.dim() == 2 ? vec_img.unsqueeze(1) : vec_img;
-  auto target = lt_linear(draw::elt_silu(vec_final), final_ada_).chunk(2, -1);
+  auto target = draw::create_chunk(lt_linear(draw::elt_silu(vec_final), final_ada_), 2, -1);
   at::Tensor out = adaln(joint.slice(1, 0, H * W), target[1], target[0], config_.eps);
   out = lt_linear(out, final_lin_);
   return out.transpose(1, 2).reshape({B, config_.in_channels, H, W});

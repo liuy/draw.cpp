@@ -4,6 +4,7 @@
 
 #include "elt.h"
 #include "create.h"
+#include "upsample.h"
 #include "conv.h"
 #include "lt.h"
 #include "norm.h"
@@ -83,14 +84,12 @@ std::pair<at::Tensor, at::Tensor> vision_preprocess(const at::Tensor &image,
   at::Tensor img = image.slice(0, 0, 1).permute({0, 3, 1, 2}).squeeze(0);  // (3, H, W)
   if (h_bar != height || w_bar != width) {
     // :48-53: bilinear, align_corners=False.
-    img = at::upsample_bilinear2d(img.unsqueeze(0), {h_bar, w_bar}, false, std::nullopt,
-                                  std::nullopt)
-              .squeeze(0);
+    img = draw::up_bilinear2d(img.unsqueeze(0), {h_bar, w_bar}).squeeze(0);
   }
   at::Tensor normalized = (img - mean) / std;  // :54-56, broadcast over H, W
   const int64_t grid_h = h_bar / cfg.patch_size, grid_w = w_bar / cfg.patch_size;
   // qwen_vl.py:58-60: image_grid_thw is (n_images, 3); a single image is row (1, gh, gw).
-  at::Tensor grid = at::tensor(std::vector<int64_t>{1, grid_h, grid_w},
+  at::Tensor grid = draw::create_tensor(std::vector<int64_t>{1, grid_h, grid_w},
                                at::TensorOptions().dtype(at::kLong).device(at::kCPU))
                         .unsqueeze(0)
                         .to(image.device());
@@ -115,7 +114,7 @@ at::Tensor vision_mrope_position_ids(int64_t seq, int64_t start, int64_t size, c
   const int64_t end = start + size;
   const int64_t len_max = grid.max().item<int64_t>() / 2;
   const int64_t start_next = len_max + start;
-  at::Tensor ids = at::zeros({3, seq}, f32);
+  at::Tensor ids = draw::create_zeros({3, seq}, f32);
   ids.slice(1, 0, start) = draw::create_arange(start, f32);
   ids.slice(1, end, seq) =
       draw::create_arange(start_next, start_next + (seq - end), f32);

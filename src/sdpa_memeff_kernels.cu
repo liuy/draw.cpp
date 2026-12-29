@@ -12,6 +12,7 @@
 // exact flags; the kernel objects it links against are SASS-identical to
 // libtorch_cuda.so's sm_86 mem_eff cubins.
 #include "sdpa_memeff.h"
+#include "create.h"
 
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAGuard.h>
@@ -86,14 +87,14 @@ bool launch_kernel(void (*kernel_fn)(typename Kernel::Params), const LaunchArgs 
 
   const int64_t B = a.B, M = a.M, num_heads = a.num_heads;
   const int64_t Kv = value.size(3);
-  res = at::empty({B, M, num_heads, Kv},
+  res = draw::create_empty({B, M, num_heads, Kv},
                   query.options().dtype(
                       CutlassToAtenDtype<typename Kernel::output_t>::atScalarType()));
 
   // NOTE: Should be aligned (by padding) in case M is
   // not a good number for loading during backward
   constexpr int64_t kAlignLSE = Kernel::kAlignLSE;
-  at::Tensor logsumexp = at::empty(
+  at::Tensor logsumexp = draw::create_empty(
       {B, num_heads,
        a.compute_logsumexp ? gemm_kernel_utils::ceil_div<int64_t>(M, kAlignLSE) * kAlignLSE : 0},
       query.options().dtype(at::ScalarType::Float));
@@ -109,7 +110,7 @@ bool launch_kernel(void (*kernel_fn)(typename Kernel::Params), const LaunchArgs 
   at::Tensor output_accum;
   if (Kernel::kNeedsOutputAccumulatorBuffer) {
     output_accum =
-        at::empty({B, M, num_heads, Kv},
+        draw::create_empty({B, M, num_heads, Kv},
                   query.options().dtype(
                       CutlassToAtenDtype<typename Kernel::output_accum_t>::atScalarType()));
     p.output_accum_ptr = (typename Kernel::output_accum_t *)output_accum.data_ptr();

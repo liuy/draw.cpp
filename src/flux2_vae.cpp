@@ -14,6 +14,7 @@
 #include "norm.h"
 #include "ops.h"
 #include "sdpa_memeff.h"
+#include "create.h"
 
 namespace draw {
 namespace {
@@ -199,7 +200,7 @@ class Flux2VAE::Impl {
                                  x.narrow(2, lo, hi - lo), top, hi == size ? 1 : 0);
       rows = rows.narrow(2, scale * (a - lo) + top - 1, scale * (b - a));
       if (!result.defined()) {
-        result = at::empty({rows.size(0), rows.size(1), size * scale, rows.size(3)},
+        result = draw::create_empty({rows.size(0), rows.size(1), size * scale, rows.size(3)},
                            rows.options(), at::MemoryFormat::ChannelsLast);
       }
       at::Tensor dst = result.narrow(2, scale * a, scale * (b - a));
@@ -236,9 +237,9 @@ class Flux2VAE::Impl {
    *  aliasing, so each strip here writes its rows eagerly. */
   at::Tensor halve_in_place(const Resnet &r, const at::Tensor &x) const {
     const int64_t out_ch = r.conv1.out_channels();
-    at::Tensor h = at::empty({x.size(0), out_ch, x.size(2), x.size(3)}, x.options(),
+    at::Tensor h = draw::create_empty({x.size(0), out_ch, x.size(2), x.size(3)}, x.options(),
                              at::MemoryFormat::ChannelsLast);
-    at::Tensor out = at::empty_like(h, at::MemoryFormat::ChannelsLast);
+    at::Tensor out = draw::create_empty_like(h, at::MemoryFormat::ChannelsLast);
     const at::Tensor stats = kitchen_group_norm_stats3d(x.unsqueeze(2), groups_, eps_);
     const int64_t rows = x.size(2);
     const int64_t n_strips = (x.numel() + kStripElems - 1) / kStripElems;
@@ -304,7 +305,7 @@ class Flux2VAE::Impl {
       emit("up" + std::to_string(level_index) + "_in", x);
       for (auto &block : level.blocks) {
         if (!hidden.defined()) {
-          hidden = at::empty({x.size(0), block.conv1.out_channels(), x.size(2), x.size(3)},
+          hidden = draw::create_empty({x.size(0), block.conv1.out_channels(), x.size(2), x.size(3)},
                              x.options(), at::MemoryFormat::ChannelsLast);
         }
         if (block.nin_shortcut.w.defined()) {
@@ -317,7 +318,7 @@ class Flux2VAE::Impl {
         }
       }
       if (level.upsample.w.defined()) {
-        at::Tensor up = at::empty({x.size(0), x.size(1), x.size(2) * 2, x.size(3) * 2},
+        at::Tensor up = draw::create_empty({x.size(0), x.size(1), x.size(2) * 2, x.size(3) * 2},
                                   x.options(), at::MemoryFormat::ChannelsLast);
         // Upsample.forward's fused branch (model.py:201-203): pad-only strips, no norm,
         // no SiLU - groups/eps fall back to (1, 0.0).
@@ -366,7 +367,7 @@ class Flux2VAE::Impl {
                                   conv.b.defined() ? std::optional<at::Tensor>(conv.b) : std::nullopt,
                                   /*stride=*/2, at::IntArrayRef{0, 0});
       if (!out.defined()) {
-        out = at::empty({x.size(0), y.size(1), rows, y.size(3)}, y.options(),
+        out = draw::create_empty({x.size(0), y.size(1), rows, y.size(3)}, y.options(),
                         at::MemoryFormat::ChannelsLast);
       }
       out.narrow(2, a, b - a).copy_(y);
@@ -462,7 +463,7 @@ class Flux2VAE::Impl {
                          int64_t overlap) const {
     at::Tensor s = samples.to(at::kCPU).to(at::kFloat);
     const int64_t sh = s.size(2), sw = s.size(3);
-    at::Tensor output = at::empty({1, 3, sh * 16, sw * 16}, s.options());
+    at::Tensor output = draw::create_empty({1, 3, sh * 16, sw * 16}, s.options());
     auto decode_tile = [&](const at::Tensor &tile_in) {
       // decode_fn (sd.py:1329): the raw AutoencoderKL decode, fp32 on the CPU.
       return decode(tile_in);
@@ -472,7 +473,7 @@ class Flux2VAE::Impl {
       return output;
     }
     at::Tensor out = output.zero_();
-    at::Tensor out_div = at::zeros({1, 1, sh * 16, sw * 16}, s.options());
+    at::Tensor out_div = draw::create_zeros({1, 1, sh * 16, sw * 16}, s.options());
     std::vector<int64_t> ys, xs;
     for (int64_t v = 0; v < sh - overlap; v += tile_h - overlap) ys.push_back(v);
     for (int64_t v = 0; v < sw - overlap; v += tile_w - overlap) xs.push_back(v);
@@ -484,7 +485,7 @@ class Flux2VAE::Impl {
         const int64_t l_h = std::min(tile_h, sh - pos_y);
         const int64_t l_w = std::min(tile_w, sw - pos_x);
         at::Tensor ps = decode_tile(s.narrow(2, pos_y, l_h).narrow(3, pos_x, l_w));
-        at::Tensor mask = at::ones({1, 1, ps.size(2), ps.size(3)}, s.options());
+        at::Tensor mask = draw::create_ones({1, 1, ps.size(2), ps.size(3)}, s.options());
         for (int64_t d = 2; d <= 3; d++) {
           if (feather >= mask.size(d)) continue;
           for (int64_t t = 0; t < feather; t++) {

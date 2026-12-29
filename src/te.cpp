@@ -90,7 +90,7 @@ std::pair<at::Tensor, at::Tensor> te_image_inputs(int64_t seq, int64_t start,
                                                   at::Device device) {
   // qwen_vl.py:91-114 via the shared mrope builder, plus the span mask of qwen3vl.py:81-86.
   at::Tensor position_ids = vision_mrope_position_ids(seq, start, merged_tokens, grid, device);
-  at::Tensor mask = at::zeros({seq}, at::TensorOptions().dtype(at::kBool).device(device));
+  at::Tensor mask = draw::create_zeros({seq}, at::TensorOptions().dtype(at::kBool).device(device));
   mask.slice(0, start, start + merged_tokens).fill_(true);
   return {position_ids, mask};
 }
@@ -133,7 +133,7 @@ TEContext te_slice_context_with_images(const at::Tensor &hidden,
     }
   }
   const int64_t total = hidden.size(1);
-  at::Tensor keep = at::ones({total}, at::TensorOptions().dtype(at::kBool).device(hidden.device()));
+  at::Tensor keep = draw::create_ones({total}, at::TensorOptions().dtype(at::kBool).device(hidden.device()));
   if (keep_from < total) keep.slice(0, 0, keep_from).fill_(false);
   TEContext out;
   for (const auto &[start, size] : spans) {
@@ -301,7 +301,7 @@ TEPromptRun Qwen3VL8B::prepare_prompt(const std::vector<int32_t> &tokens,
     throw std::runtime_error("TE encode: padded prompts and image spans are not combined");
   }
   at::Tensor ids =
-      at::tensor(tokens, at::TensorOptions().dtype(at::kLong)).to(device_);  // (S,)
+      draw::create_tensor(tokens, at::TensorOptions().dtype(at::kLong)).to(device_);  // (S,)
   // The embedding module keeps the checkpoint's bf16 dtype (ops.py:903-908: a bf16 weight
   // disables the fp32 out_dtype), so the reference's text rows are bf16-grained and only
   // the spliced fp32 vision rows promote the stream to fp32.
@@ -317,7 +317,7 @@ TEPromptRun Qwen3VL8B::prepare_prompt(const std::vector<int32_t> &tokens,
     x = draw::create_cat({x.slice(0, 0, image->start), image->merged.to(device_),
                  x.slice(0, image->start + 1, S)},
                 0);
-    mask = at::zeros({S - 1 + n}, at::TensorOptions().dtype(at::kBool).device(device_));
+    mask = draw::create_zeros({S - 1 + n}, at::TensorOptions().dtype(at::kBool).device(device_));
     mask.slice(0, image->start, image->start + n).fill_(true);
     x = x.unsqueeze(0);
   } else {
@@ -345,7 +345,7 @@ TEPromptRun Qwen3VL8B::prepare_prompt(const std::vector<int32_t> &tokens,
                   }
                 }
                 return te_freqs_cis(
-                    at::tensor(posv, at::TensorOptions().device(device_)).unsqueeze(0), cfg_);
+                    draw::create_tensor(posv, at::TensorOptions().device(device_)).unsqueeze(0), cfg_);
               }();
   auto [cos, sin, neg_sin] = freqs;
   TEPromptRun run;
@@ -354,7 +354,9 @@ TEPromptRun Qwen3VL8B::prepare_prompt(const std::vector<int32_t> &tokens,
   // llama.py:937: the causal mask is a float bias at finfo.min / 4 above the diagonal.
   const float bias = std::numeric_limits<float>::lowest() / 4.0f;
   run.attn_mask =
-      at::full({total, total}, bias, at::TensorOptions().dtype(at::kFloat).device(device_)).triu(1);
+      draw::create_triu(draw::create_full({total, total}, bias,
+                                           at::TensorOptions().dtype(at::kFloat).device(device_)),
+                        1);
   if (attention_mask != nullptr) {
     // Pad keys are biased for every query (llama.py:1206-1209), then the causal triu
     // adds on top - the reference builds (1 - mask) first and adds the causal term.
@@ -362,7 +364,7 @@ TEPromptRun Qwen3VL8B::prepare_prompt(const std::vector<int32_t> &tokens,
     for (int64_t i = 0; i < total; i++) {
       if (!(*attention_mask)[static_cast<size_t>(i)]) padv[static_cast<size_t>(i)] = bias;
     }
-    run.attn_mask += at::tensor(padv, at::TensorOptions().device(device_)).unsqueeze(0);
+    run.attn_mask += draw::create_tensor(padv, at::TensorOptions().device(device_)).unsqueeze(0);
   }
   run.total = total;
   run.prelayer_blocks = &prelayer_blocks;

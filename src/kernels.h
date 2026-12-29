@@ -241,6 +241,21 @@ void draw_create_index_select(void *out, const void *src, const void *index,
                               int64_t index_num, int64_t slice_elems, int elem_size,
                               cudaStream_t stream);
 
+/** tril/triu mask (TriangularOps.cu value walk): out[i] = mask ? in[i] : 0
+ *  with mask = (col - row >= k) for upper, (col - row <= k) for lower,
+ *  col = i % w, row = (i / w) % h over the contiguous [.., h, w] view. Pure
+ *  per-element decision, so the config-independent kernel is bitwise ATen. */
+void draw_create_tril_triu(void *out, const void *in, int64_t total, int64_t h, int64_t w,
+                           int64_t k, int upper, int elem_size, cudaStream_t stream);
+
+/** upsample_bilinear2d generic frame kernel (UpSampleBilinear2d.cu): fp32 4-D
+ *  NCHW, one thread per output pixel with the (n, c) loop inside, the four
+ *  corner products in the kernel's own expression order and -fmad contraction,
+ *  rheight/rwidth = (float)input/output (no scales). align_corners=false only. */
+void draw_upsample_bilinear2d_f32(const void *in, void *out, int64_t batch, int64_t channels,
+                                  int64_t ih, int64_t iw, int64_t oh, int64_t ow,
+                                  float rheight, float rwidth, cudaStream_t stream);
+
 /** Pinned tile config for a production shape, or -2 to let the one-shot autotune race.
  *  Pins come from probe measurements (docs/bench.md per-shape table), not from the
  *  first-call race: benchmark shapes and production shapes favor different tiles. */

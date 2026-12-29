@@ -35,12 +35,30 @@ at::Tensor up_nearest2d(const at::Tensor &input, at::IntArrayRef out_size);
  *  taps (proved bit-identical on the anchor), so a copy is bitwise there. Any
  *  other form falls back to ATen. */
 at::Tensor up_bicubic2d_identity(const at::Tensor &input, at::IntArrayRef out_size);
+/** at::upsample_bilinear2d(input, {oh, ow}, false, nullopt, nullopt) - the vision
+ *  tower's size-guard resample: CUDA 4-D fp32 contiguous NCHW (the generic frame
+ *  arm - ATen's channels-last arm needs CL input with channels >= 16). The
+ *  per-pixel kernel replicates the frame kernel's index/weight math and its
+ *  -fmad contraction. Same-size requests ride the ATen copy shortcut. */
+at::Tensor up_bilinear2d(const at::Tensor &input, at::IntArrayRef out_size);
+
+/** at::_upsample_lanczos2d_aa(input, {oh, ow}, false, nullopt) - the flux3/o1 i2i
+ *  ref chain (common_upscale lanczos / ISTTP resize): CPU 4-D fp32 contiguous
+ *  NCHW. The separable walk replicates UpSampleKernel.cpp's
+ *  upsample_separable_Nd_kernel_impl + HelperInterpLanczos verbatim: fp32 weight
+ *  tables with the aa window (sinc*sinc(x/3), PIL-derived), horizontal pass
+ *  first (W), then vertical (H), sequential fp32 accumulation per output pixel
+ *  over the clamped [xmin, xmin+xsize) taps, temp buffers contiguous fp32. */
+at::Tensor up_lanczos2d_aa(const at::Tensor &input, at::IntArrayRef out_size);
+
 /** Routing counters so tests can pin that the gather kernels are actually taken
  *  (a silent ATen fallback would pass every bitwise comparison). */
 struct UpsampleRouteStats {
   long nearest_exact = 0;
   long nearest2d = 0;
   long bicubic = 0;
+  long bilinear = 0;
+  long lanczos = 0;
   long fallback = 0;  // any ATen route, including DRAW_OPS_UPSAMPLE=0
 };
 const UpsampleRouteStats &upsample_route_stats();
