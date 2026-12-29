@@ -852,3 +852,123 @@ flag：`DRAW_OPS_CREATE=0` 强制回 ATen 路径（生产逃生口，逐次读 e
 - **建议时机**：下一轮 = lanczos_aa 权重考古（最后一个"真算术"锚链算子）；随后
   creation 底座面（empty/zeros 族 + chunk/index/embedding，纯机械）；最终轮 = 签名
   切换 + 底座收口 + 全量重验。lanzos 轮前可先插底座面轮（风险更低、为签名切换铺量）。
+
+## 十八、底座轮 II：c10 分配器 vendor + 单池接管 + creation 全接线（第十一轮，2026-12-29）
+
+### 前轮遗留盘点（R-A 合并轮被打断的现场）
+
+R-A 在 creation 底座面接线中途遭遇 flux3 base capture 套件 OOM（15.6/16GB），应对
+是把大瞬态留在 ATen——用户否决（倒车），指令改为调研开源分配器。盘点结果：A1
+（create_empty/empty_strided/empty_like/zeros/ones/full/…like/tensor/chunk/embedding/
+tril/triu + 13 文件接线 + 8 个 TEST_CASE）与 A3（up_bilinear2d + up_lanczos2d_aa +
+接线 + 2 个 TEST_CASE）实现齐全、断言全过（4 个失败用例全是资源类崩溃，非位级），
+两处真 bug：① create_tensor 四个重载漏了 `device.index() >= 0` 守卫（indexless
+`at::Device(kCUDA)` 落 dev=-1 的 CPU 分配 + H2D 目标非法——test_flux3_te 红灯的
+根因，arange/linspace/empty_walk 都有守卫，R-A 新代码漏抄）；② 0 字节 CUDA 请求
+在旧池里"碰巧"从自由表偷到真指针（`size >= 0` 恒真匹配任何块）——缓存态相关的
+潜伏行为，还被空张量扣押整块。两处都修掉并收编提交。
+
+### 分配器调研（候选对比）
+
+| 候选 | 许可 | record_stream | CUDA graph 池协议 | 与 ATen 池共存 | vendor 难度 | 判 |
+|---|---|---|---|---|---|---|
+| **pytorch c10 CUDACachingAllocator** | BSD-3 | 原生（stream_uses + 事件回收）| beginAllocateToPool/endAllocateToPool/MempoolId_t 全套 | **同算法同版本**（libtorch 2.14.0 = 我们的位级锚），OOM walk 语义可推 | 5 文件 7.2k 行，编译偶 = 项目 gcc + libtorch 头，6 处机械手术 | **选中** |
+| RAPIDS rmm | Apache-2.0 | 无等价物（要自写事件层）| 无 beginAllocateToPool 协议 | 异构增长策略，共存行为未知 | 头树重（device_memory_resource 闭包），无同树判例 | 弃 |
+| CNMEM | MIT | 有 per-stream 池 | 无 | — | 2018 后停摆 | 弃（活跃度）|
+| cudaMallocAsync（驱动内置）| N/A | 流序语义内建 | 驱动 mempool | 与 c10 缓存池完全异质 | 非 vendorable（驱动 API 非开源实现）| 弃（不合"源文件入库"）|
+
+选 c10 的决定性维度：**同树同源**（flash/mem_eff 判例模式的直接延续——v2.14.0
+tag = libtorch = 位级锚）；record_stream 协议原生（TE 侧流预取陷阱的接口等价物）；
+graph 池协议补收官轮 TODO；与 .so 自身实例同算法共存。rmm 无图池协议且 vendor 面
+重——两个杀手。
+
+### vendor 落地（third_party/c10-alloc，详见 NOTICE）
+
+源 = /tmp/pytorch214（v2.14.0 tag 2b3ec348）git show 提取 5 文件：
+CUDACachingAllocator.{h,cpp}（577+5401 行）、CUDAAllocatorConfig.{h,cpp}（229+205）、
+CUDAMallocAsyncAllocator.cpp（1019，闭包需要：backend:cudaMallocAsync 的 env 分支
+引用其符号）。手术 6 处（全列 NOTICE）：namespace 改写 `c10::cuda::
+CUDACachingAllocator → draw::cudapool`（打开/关闭行 + include 重写 + using 块重导入
+enclosing-c10 查找的名字 + `CachingDeviceAllocator::` 限定）、FreeMemoryCallback 改名
+移入 draw（同 TU 双定义 ill-formed + 注册表不共享）、at::SetAllocator 中和（注册表
+按调用路径分裂两池且绕 .so 的 recordStream deleter 检查）、config-parse-hook 中和
+（Duplicated key 静态初始化 abort）。文件放 third_party/c10-alloc 扁平路径，
+`<c10/cuda/CUDACachingAllocator.h>` 继续解析到 libtorch 的（cross-drain 调用需要）。
+
+### 单池接管（本轮核心设计）
+
+`at::empty` 的 CUDA 分配器经 **`.so` 的 atomic**（`at::cuda::getCUDADeviceAllocator →
+c10::cuda::CUDACachingAllocator::get() → allocator`）解析，**不走** SetAllocator
+注册表（TensorShapeCUDA.cpp 注释自证）。因此把 vendored 实例 store 进该 atomic
+（tensor.cpp pool_lazy_init）= 全进程 CUDA 分配归 vendored 池。cast 的布局等价：
+两个 CUDAAllocator 是同一上游类 verbatim 拷贝（同基类 c10::DeviceAllocator、同虚
+函数声明序、同 gcc 同 ABI）——vtable 逐槽一致；全套件 + 六锚是运行时 canary
+（不匹配即崩，不会静默）。
+
+**为什么必须单池（实测）**：vendored 自有实例 + .so 实例的双池共存里，两池各自
+缓存 churn、互不可用——全接线后 flux3 base 单用例峰值 15684 MiB（+1058 vs R-A 的
+14626）、生产 15728（+1078 vs HEAD 的 14650）——比手写池时代更差。单池接管后：
+单用例 14516、生产 14520、全套件 14906——**全部低于 HEAD 基线**。pre-store 遗留
+张量（权重上传先于首个迁移分配的场景）死在 .so 休眠实例的缓存里——t2i 后跑 i2i
+的 OOM 判例：相位边界与 OOM 重试都要排它（tensor.cpp 保存 store 前的实例指针，
+allocator_empty_cache 双排 + pool_allocate 的 OOM catch 排休眠池再重试）。
+
+### 大瞬态回接清单（"不留 ATen"清扫，45+ 点）
+
+quant.cpp ×7（**q int8 量化缓冲 ×2——R-A 停手点**、int8 GEMM out ×4、swiglu act）；
+elt.cpp ×13（全部 empty_like 输出）；norm.cpp ×5；upsample.cpp ×6；flux2_vae.cpp ×7
+（strip 分条输出 ×5、Resample、decode output）；lt.cpp ×4（lt_matmul out 全形态）；
+ops.cpp ×4（rms_rope q/k out、timestep 表）；qwen_dit.cpp ×4（**图捕获静态缓冲**——
+接管后捕获走 vendored 池的 cudaMallocMaybeCapturing 语义）；pool.cpp ×2、
+kitchen_attn.cpp ×2（scratch + out）、sdpa_flash.cpp ×2、conv.cpp ×1、cudnn_sdpa.cpp
+×2、pipeline_o1.cpp ×1、image.cpp ×1。**留 ATen 登记**：te.cpp w8/scale 侧流预取
+缓冲 ×3（既有事件协议自洽，侧流风险类独立——R-B 项）；create.cpp 的 claim 外
+回退臂（设计如此）。0 字节 CUDA 请求走 at::empty_strided（to_aten 的 from_blob
+对 null 指针 + CUDA 设备做 cudaPointerGetAttributes 恒炸；ATen 自己的 0 字节空
+张量带 null DataPtr 且不占块——语义对齐，旧池的偷块行为是 bug）。
+
+### 验收（四线 + 峰值 + A/B）
+
+- **六锚 e2e 逐字节**：make check e2e 线 6/6（分配器换池后全套位级锚不变——分配
+  地址不进位级路径的兜底实证）；qwen 25 步与 flux3 base 50 步的
+  `DRAW_OPS_CREATE=0/1` 全步 A/B **PNG 逐字节同 md5**（qwen 4a366016…、flux3
+  99faeaee…；且 HEAD 态/双池态/单池态三代全步 gen 同 md5）。
+- 单测：test_quant 60/60（983 断言，含 R-A 的 8 个新 TEST_CASE + 底座缓存语义
+  适配：cuda_mallocs = vendored num_device_alloc、cache_hits = 无段增长分配）。
+- memcheck 0 error；lint 0 告警（R-A 遗留 9 条全修：optional 透传 ×3、
+  std::numbers ×2、ATen verbatim 的 +0.5 截断 NOLINT（lround 会移 tap 窗口）×2、
+  const&/std::move ×2）。
+- **峰值实测（4060 Ti 16GB，nvidia-smi 0.3s 采样）**：
+
+| 场景 | HEAD（R-A 前）| R-A 态 | 双池+全接线 | **单池接管（本轮终态）** |
+|---|---|---|---|---|
+| flux3 base capture 套件（OOM 场景）| 15148 | 15170 | 15918 | **14906** |
+| 单用例（50 步 base batched）| — | 14626 | 15684 | **14516** |
+| 生产 50 步 gen | 14650 | — | 15728 | **14520** |
+
+  余量恢复且净改善：套件 +242 vs HEAD、+264 vs R-A、+1012 vs 双池。
+- 性能：flux3 base 1.38 s/it（off 1.39）/ qwen 1.42（off 1.42）——噪声带内。
+  CUDA graph 捕获路径（qwen test_dit step-2/3 闸门）在接管下全绿——捕获期分配
+  走 vendored 池的捕获语义（cudaMallocMaybeCapturing 宽松模式 + 缓存命中零 CUDA
+  调用）。
+
+### 分配器轮铁律（新增，同步 AGENTS.md）
+
+见 AGENTS.md「分配器是 vendored c10、不是自写池」条。要点：vendored 副本不得
+at::SetAllocator 注册、不得留第二份 config-hook 注册、相位边界/OOM 必须双池排空
+（休眠池保存指针）、无逃生口 flag（位级中性 + 半接线 hatch 引入未测路径，回退 =
+revert）。
+
+### R-B 收官轮剩余输入（更新 §十七 的清单）
+
+- **执行面还在 ATen 的算子**：lanczos_aa 已落地（本轮 A3）；vision bilinear 已落地
+  （up_bilinear2d）；kitchen_gn 内部链、vae_rms_norm 尾链、silu 融合核未覆盖的
+  kitchen channels-last 3d 步进形态（norm 轮登记）——全部照旧
+- **te.cpp 侧流预取缓冲**（w8/scale ×3 at::empty）：唯一登记的侧流风险类分配点，
+  R-B 随签名切换收口（record_stream 纪律已就绪）
+- **底座缺口（收官轮）**：自有 strided-view Tensor 类 + from_aten、全局签名切换
+  （85 + 本轮 45 个接线点改收发自有类型）、**libtorch 链接删除时单池接管自动
+  退化**（store 目标随 .so 消失，vendored 实例成为唯一分配器——tensor.cpp 零改动）、
+  capture-scoped graph pool（beginAllocateToPool 协议已 vendored，接线即用）
+- 普查勘误：`at::empty` 的分配器解析走 atomic 不走注册表——收官轮删链后无需
+  SetAllocator 等价物，直接删

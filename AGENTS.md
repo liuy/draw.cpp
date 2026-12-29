@@ -130,6 +130,7 @@ mv_out 搜索前缀跟图内容走、落盘名带 `_2step`。
 | cudnn-frontend | v1.26.0 | NVIDIA/cudnn-frontend (Apache-2.0) | 35fd7b0（= pytorch 2.14 submodule pin；头库，cudnn_sdpa.cpp 与 conv.cpp 专用） |
 | flash-attention（ATen flash SDPA vendor）| 14c3779 | Dao-AILab/flash-attention (BSD-3) | = pytorch v2.14.0 third_party pin；third_party/flash-attn（见 NOTICE）|
 | mem-eff-attention（ATen mem_eff SDPA vendor）| v2.14.0 | pytorch aten 子树（Meta BSD-style）| = pytorch v2.14.0 tag 2b3ec348（= venv214 wheel 08187d9e 的 transformers 子树，git diff 为空）；third_party/mem-eff-attn（见 NOTICE）|
+| c10 CUDA caching allocator | v2.14.0 | pytorch c10/cuda（BSD-3）| = pytorch v2.14.0 tag 2b3ec348 同树提取（/tmp/pytorch214 的 git show）；third_party/c10-alloc（见 NOTICE：6 处共存手术——namespace 改写 draw::cudapool、FreeMemoryCallback 改名、at::SetAllocator 与 config-hook 注册中和；CUDAMallocAsyncAllocator.cpp 随闭包 vendor，backend:cudaMallocAsync 的 env 分支可链）|
 | avx_mathfun（CPU normal_fill 的 AVX2 sincos/log 多项式）| v2.14.0 | Giovanni Garberoglio 的 sse_mathfun AVX 移植（zlib，头内带许可文本）| = pytorch v2.14.0 的同文件未改动拷贝；third_party/avx-mathfun（见 NOTICE）——ATen 的 AVX2 构建在 CPU randn 的 Box-Muller 段用它而非 libm，位级复刻必须同源 |
 | cutlass（flash + mem_eff 共用）| v4.6.1 | NVIDIA/cutlass (BSD-3/Apache-2.0) | e05f953a（= pytorch v2.14.0 pin；tools/fetch-cutlass-flash.sh，非 git 入库）|
 
@@ -666,7 +667,9 @@ embedding 走 gather → `·scale` → 每行 un-rotate → fp32。与 ComfyUI �
 
 不移植 vbar 页级 gather（`comfy_aimdo` 是闭源 .so），移植其**语义**：峰值 = 单组件。
 `ComponentStore::enter(Stage)` 释放前序组件 GPU tensor + `empty_cache()`，再把当前组件从 mmap 拷上 GPU。
-TE 相 `encode_pair` 双 prompt 层锁步（每层 7 个 int8 权重物化一次，两条 hidden 流共用；
+相位边界的 `allocator_empty_cache()` 排空**两个池**（vendored 单池接管后，pre-store
+遗留张量死在 .so 休眠实例的缓存里——t2i 后跑 i2i 的判例：不排它就 OOM；tensor.cpp
+保存 store 前的实例指针专门排它）；OOM 重试同理。TE 相 `encode_pair` 双 prompt 层锁步（每层 7 个 int8 权重物化一次，两条 hidden 流共用；
 上传在侧流超前一层、事件双缓冲汇合，PCIe ~5.7GB/s 是长杆故与 GPU 计算重叠；分 prompt
 GEMM 序列不变故位级安全），峰值 <3GB；DiT 相 int8 6.9GB 常驻；VAE 相 ~3GB。
 
@@ -768,6 +771,20 @@ GEMM 序列不变故位级安全），峰值 <3GB；DiT 相 int8 6.9GB 常驻；
   逐条复刻（不得吃进 ATen 会拒收的形状）。cudnn.h 是 NVIDIA 许可头，从参照 venv
   （nvidia-cudnn-cu12 9.10.2 = torch 2.14.0+cu126 编译头集）取用、不 vendor，
   `CUDNN_HOME` env 可覆盖（CMake find_path）。
+- **分配器是 vendored c10、不是自写池**（第十一轮判例，src/tensor.cpp +
+  third_party/c10-alloc）：手写池（整块 first-fit、无分裂）与 ATen 池共存时
+  15.6/16GB OOM——两池各自缓存 churn、互不可用。修法两步：① vendor c10 的
+  CUDACachingAllocator（v2.14.0 同树，6 处共存手术见 NOTICE）；② **单池接管**——
+  at::empty 经 `.so` 的 atomic（at::cuda::getCUDADeviceAllocator）解析分配器而非
+  SetAllocator 注册表，把 vendored 实例 store 进该 atomic，全进程 CUDA 分配归
+  vendored 池；cast 的布局等价论证 = 两个 CUDAAllocator 接口是同一上游类的
+  verbatim 拷贝（同基类、同虚函数声明序、同 gcc 同 ABI），全套件 + 六锚是运行时
+  canary。**不许做的事**：给 vendored 副本恢复 at::SetAllocator 注册（按调用路径
+  分裂两池且绕过 .so 的 recordStream 围栏——NOTICE 手术 5）、留第二份
+  REGISTER_ALLOCATOR_CONFIG_PARSE_HOOK（Duplicated key 静态初始化 abort——手术 6）、
+  相位边界只排一个池（pre-store 遗留死在休眠池里——t2i→i2i OOM 判例）。分配器
+  无逃生口 flag：位级中性（分配地址不进任何位级路径，六锚跨策略逐字节 md5 实证），
+  半接线的 hatch（record_stream 路由分叉）反而引入未测生产路径；回退 = revert 提交。
 
 ## 环境与耦合
 
