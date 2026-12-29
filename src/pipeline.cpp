@@ -418,6 +418,9 @@ GenResult Pipeline::generate(const SampleParams &params) {
     return x - out.to(at::kFloat) * sigma;  // CONST.calculate_denoised
   };
   res.latent_raw = sample(denoise, ctx_pos, ctx_neg, noise, sigmas, params.cfg);
+  // The creation-family profile must print while the CUDA context is alive; the
+  // process-exit destructor runs after ATen teardown and loses the event times.
+  if (std::getenv("DRAW_PROFILE") != nullptr) draw::create_profile_dump();
   if (dump_steps != nullptr) {
     save_safetensors(std::string(dump_steps) + "/latent_raw.safetensors",
                      {{"latent_raw", res.latent_raw.cpu()}});

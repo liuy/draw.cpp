@@ -11,12 +11,17 @@
 #include <c10/cuda/CUDAException.h>
 
 #include <algorithm>
+#include <chrono>
+#include <cinttypes>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <map>
 #include <numeric>
 #include <optional>
+#include <string>
 #include <vector>
 
 #include "kernels.h"
@@ -35,6 +40,125 @@ bool create_enabled() {
 CreateRouteStats &stats() {
   static CreateRouteStats s;
   return s;
+}
+
+// DRAW_PROFILE diagnostics: per-op claim counts, host wall time and device time
+// (event pairs summed once at exit - per-call cudaEventElapsedTime would sync the
+// stream and distort the run). Read-only on the route logic; the flag is
+// process-stable so the branches fold away in production runs.
+struct CreateProfile {
+  bool on = false;
+  struct SpanRec {
+    cudaEvent_t a = nullptr, b = nullptr;
+    cudaStream_t stream = nullptr;
+    int shape = -1;  // index into shape_names, cat-only
+  };
+  struct Op {
+    int64_t calls = 0, fallbacks = 0;
+    int64_t memcpy_ops = 0, kernel_ops = 0, cpu_ops = 0;
+    double host_ms = 0;
+    int64_t bytes = 0;
+    std::vector<SpanRec> spans;
+  };
+  Op cat, stack, pad, arange, linspace, index_select;
+  bool dumped = false;
+  // cat aggregation per call shape: out sizes + wrapped dim + input count +
+  // per-input contiguity - the memcpy fast path is exactly what the
+  // contiguous/contiguous pair buys, so the key makes the hot shapes' route
+  // visible next to their cost.
+  struct ShapeAgg {
+    int64_t count = 0, bytes = 0;
+    double gpu_ms = 0;
+  };
+  std::map<std::string, int> shape_ids;
+  std::vector<ShapeAgg> shape_aggs;
+  std::vector<std::string> shape_names;
+
+  const char *name(const Op *op) const {
+    return op == &cat        ? "cat"
+           : op == &stack    ? "stack"
+           : op == &pad      ? "pad"
+           : op == &arange   ? "arange"
+           : op == &linspace ? "linspace"
+                             : "index_select";
+  }
+
+  void begin(Op &op, bool is_cuda, cudaStream_t stream, int shape = -1) {
+    // stream may be the legacy default stream's null handle - a valid CUDA
+    // stream; CPU-ness is carried by is_cuda, not by the pointer.
+    if (!on || !is_cuda) return;
+    SpanRec rec;
+    const cudaError_t ea = cudaEventCreate(&rec.a);
+    if (ea != cudaSuccess) return;
+    if (cudaEventCreate(&rec.b) != cudaSuccess) {
+      cudaEventDestroy(rec.a);
+      return;
+    }
+    rec.stream = stream;
+    rec.shape = shape;
+    cudaEventRecord(rec.a, stream);
+    op.spans.push_back(rec);
+  }
+  void end(Op &op) {
+    if (!on || op.spans.empty()) return;
+    const SpanRec &rec = op.spans.back();
+    cudaEventRecord(rec.b, rec.stream);
+  }
+  int shape_id(const std::string &key) {
+    const auto it = shape_ids.find(key);
+    if (it != shape_ids.end()) return it->second;
+    const int id = static_cast<int>(shape_names.size());
+    shape_ids.emplace(key, id);
+    shape_names.push_back(key);
+    shape_aggs.push_back({});
+    return id;
+  }
+
+  void dump() {
+    if (!on || dumped) return;
+    dumped = true;
+    if (cudaDeviceSynchronize() != cudaSuccess) return;
+    for (Op *op : {&cat, &stack, &pad, &arange, &linspace, &index_select}) {
+      double gpu = 0;
+      for (SpanRec &rec : op->spans) {
+        float ms = 0;
+        const cudaError_t err = cudaEventElapsedTime(&ms, rec.a, rec.b);
+        if (err == cudaSuccess) {
+          gpu += ms;
+          if (rec.shape >= 0) shape_aggs[static_cast<size_t>(rec.shape)].gpu_ms += ms;
+        } else if (op->spans.size() > 0 && &rec == &op->spans.front()) {
+          std::fprintf(stderr, "[create-profile] elapsed err=%s a=%p b=%p\n",
+                       cudaGetErrorString(err), static_cast<void *>(rec.a),
+                       static_cast<void *>(rec.b));
+        }
+        cudaEventDestroy(rec.a);
+        cudaEventDestroy(rec.b);
+      }
+      op->spans.clear();
+      std::fprintf(stderr, "[create-profile] %-13s calls=%" PRId64 " fallback=%" PRId64
+                           " host=%.1fms gpu=%.1fms bytes=%.2fGB memcpy=%" PRId64
+                           " kernel=%" PRId64 " cpu=%" PRId64 "\n",
+                   name(op), op->calls, op->fallbacks, op->host_ms, gpu,
+                   static_cast<double>(op->bytes) / 1e9, op->memcpy_ops, op->kernel_ops,
+                   op->cpu_ops);
+    }
+    for (size_t i = 0; i < shape_names.size(); i++) {
+      const ShapeAgg &agg = shape_aggs[i];
+      std::fprintf(stderr, "[create-profile] cat shape %-46s count=%" PRId64
+                           " gpu=%.1fms bytes=%.2fGB\n",
+                   shape_names[i].c_str(), agg.count, agg.gpu_ms,
+                   static_cast<double>(agg.bytes) / 1e9);
+    }
+  }
+
+  ~CreateProfile() { dump(); }
+};
+
+CreateProfile &profile() {
+  static CreateProfile p;
+  static const bool wanted = std::getenv("DRAW_PROFILE") != nullptr;
+  p.on = wanted;
+  return p;
 }
 
 bool claim_dtype(at::ScalarType t) {
@@ -117,14 +241,19 @@ std::vector<int64_t> out_strides_for(at::IntArrayRef sizes, at::MemoryFormat mf)
  *  Dense pairs ride memcpy (the byte result of ATen's contiguous cat arms);
  *  everything else rides draw_create_copy_nd (the byte result of the
  *  narrow+copy_ fallback arm). dst_base locates the destination region in the
- *  output storage; dst strides come from the destination's own layout. */
+ *  output storage; dst strides come from the destination's own layout. `prof`
+ *  attributes the dispatch and byte counts to the owning op's profile row. */
 void copy_block(const at::Tensor &src, char *dst_base, at::IntArrayRef dst_strides,
-                int64_t elem, cudaStream_t stream) {
+                int64_t elem, cudaStream_t stream, CreateProfile::Op *prof = nullptr) {
   const int ndim = static_cast<int>(src.dim());
   if (src.numel() == 0) return;
   const at::IntArrayRef sizes = src.sizes();
+  const int64_t bytes = src.numel() * elem;
+  if (prof != nullptr) prof->bytes += bytes;
   if (src.is_contiguous() && contig_like(sizes, dst_strides)) {
-    const int64_t bytes = src.numel() * elem;
+    if (prof != nullptr) {
+      if (src.is_cuda()) prof->memcpy_ops++; else prof->cpu_ops++;
+    }
     if (src.is_cuda()) {
       C10_CUDA_CHECK(cudaMemcpyAsync(dst_base, src.const_data_ptr(), bytes,
                                      cudaMemcpyDeviceToDevice, stream));
@@ -132,6 +261,9 @@ void copy_block(const at::Tensor &src, char *dst_base, at::IntArrayRef dst_strid
       std::memcpy(dst_base, src.const_data_ptr(), bytes);
     }
     return;
+  }
+  if (prof != nullptr) {
+    if (src.is_cuda()) prof->kernel_ops++; else prof->cpu_ops++;
   }
   CreateArr8 s_arr{}, d_arr{}, sz{};
   const at::IntArrayRef src_strides = src.strides();
@@ -293,9 +425,11 @@ at::Tensor create_cat(at::TensorList tensors, int64_t dim) {
     }
     if (!claim) {
       stats().fallback++;
+      profile().cat.fallbacks++;
       return at::cat(tensors, dim);
     }
     stats().cat++;
+    profile().cat.calls++;
     const std::vector<int64_t> strides = out_strides_for(out_sizes, mf);
     int64_t numel = 1;
     for (int64_t s : out_sizes) numel *= s;
@@ -304,17 +438,45 @@ at::Tensor create_cat(at::TensorList tensors, int64_t dim) {
     char *out_base = static_cast<char *>(storage->data);
     cudaStream_t stream =
         dev >= 0 ? at::cuda::getCurrentCUDAStream(static_cast<c10::DeviceIndex>(dev)).stream() : static_cast<cudaStream_t>(nullptr);
+    // Profile shape key: out sizes, wrapped dim, input count and per-input
+    // contiguity - contiguity decides the memcpy-vs-kernel arm, so the key is
+    // what makes the hot shapes' route visible next to their cost.
+    int shape_id = -1;
+    if (profile().on) {
+      std::string key;
+      for (int64_t s : out_sizes) key += std::to_string(s) + "x";
+      key += " d" + std::to_string(wrapped) + " n" + std::to_string(tensors.size()) + " [";
+      for (const at::Tensor &t : tensors) {
+        key += cat_should_skip(t) ? "s" : t.is_contiguous() ? "c" : "n";
+      }
+      key += ']';
+      shape_id = profile().shape_id(key);
+      CreateProfile::ShapeAgg &agg = profile().shape_aggs[static_cast<size_t>(shape_id)];
+      agg.count++;
+      for (const at::Tensor &t : tensors) {
+        if (!cat_should_skip(t)) agg.bytes += t.numel() * elem_bytes(dtype);
+      }
+    }
+    const auto host0 = std::chrono::steady_clock::now();
+    profile().begin(profile().cat, dev >= 0, stream, shape_id);
     int64_t offset = 0;
     for (const at::Tensor &t : tensors) {
       if (cat_should_skip(t)) continue;
       const int64_t base_elems = offset * strides[wrapped];
       copy_block(t, out_base + base_elems * elem_bytes(dtype), strides, elem_bytes(dtype),
-                 stream);
+                 stream, profile().on ? &profile().cat : nullptr);
       offset += t.size(wrapped);
+    }
+    profile().end(profile().cat);
+    if (profile().on) {
+      profile().cat.host_ms +=
+          std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - host0)
+              .count();
     }
     return out;
   }
   stats().fallback++;
+  profile().cat.fallbacks++;
   return at::cat(tensors, dim);
 }
 
@@ -336,6 +498,10 @@ at::Tensor create_stack(at::TensorList tensors, int64_t dim) {
     }
     if (equal) {
       stats().stack++;
+      CreateProfile &prof = profile();
+      prof.stack.calls++;
+      const auto host0 = prof.on ? std::chrono::steady_clock::now()
+                                 : std::chrono::steady_clock::time_point{};
       if (wrapped.value() < tensors[0].dim()) {
         // TensorShape.cpp stack(): cat the raw tensors along wrapped_dim and
         // view to the stacked shape - one can always split a dimension.
@@ -344,17 +510,30 @@ at::Tensor create_stack(at::TensorList tensors, int64_t dim) {
                                           tensors[0].sizes().end());
         result_sizes.insert(result_sizes.begin() + wrapped.value(),
                             static_cast<int64_t>(tensors.size()));
-        return out.view(result_sizes);
+        at::Tensor viewed = out.view(result_sizes);
+        if (prof.on) {
+          prof.stack.host_ms += std::chrono::duration<double, std::milli>(
+                                    std::chrono::steady_clock::now() - host0)
+                                    .count();
+        }
+        return viewed;
       }
       // dim == tensors[0].dim(): view cannot express it - unsqueeze then cat
       // (get_stack_inputs unsqueezes at the RAW dim, cat wraps internally).
       std::vector<at::Tensor> unsqueezed;
       unsqueezed.reserve(tensors.size());
       for (const at::Tensor &t : tensors) unsqueezed.push_back(t.unsqueeze(dim));
-      return create_cat(unsqueezed, dim);
+      at::Tensor out = create_cat(unsqueezed, dim);
+      if (prof.on) {
+        prof.stack.host_ms +=
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - host0)
+                .count();
+      }
+      return out;
     }
   }
   stats().fallback++;
+  profile().stack.fallbacks++;
   return at::stack(tensors, dim);
 }
 
@@ -412,30 +591,39 @@ at::Tensor arange_out(const at::Scalar &start, const at::Scalar &end,
     const int64_t n = arange_size(start, end, step, is_long);
     const Storage storage = alloc_storage(n * (is_long ? 8 : 4), dev_index);
     stats().arange++;
+    CreateProfile &prof = profile();
+    prof.arange.calls++;
     const at::Tensor out =
         to_aten(storage, {n}, {1}, is_long ? at::kLong : at::kFloat);
     if (n == 0) return out;
+    const cudaStream_t stream =
+        cuda ? at::cuda::getCurrentCUDAStream(static_cast<c10::DeviceIndex>(dev_index)).stream()
+             : static_cast<cudaStream_t>(nullptr);
+    prof.begin(prof.arange, cuda, stream);
     if (is_long) {
       const int64_t xstart = start.to<int64_t>(), xstep = step.to<int64_t>();
       if (cuda) {
-        draw_create_arange_i64(storage->data, xstart, xstep, n,
-                               at::cuda::getCurrentCUDAStream(static_cast<c10::DeviceIndex>(dev_index)).stream());
+        draw_create_arange_i64(storage->data, xstart, xstep, n, stream);
       } else {
+        prof.arange.cpu_ops++;
         int64_t *p = static_cast<int64_t *>(storage->data);
         for (int64_t i = 0; i < n; i++) p[i] = xstart + xstep * i;
       }
+      prof.end(prof.arange);
       return out;
     }
     if (cuda) {
-      draw_create_arange_f32(storage->data, start.to<float>(), step.to<float>(), n,
-                             at::cuda::getCurrentCUDAStream(static_cast<c10::DeviceIndex>(dev_index)).stream());
+      draw_create_arange_f32(storage->data, start.to<float>(), step.to<float>(), n, stream);
+      prof.end(prof.arange);
       return out;
     }
+    prof.arange.cpu_ops++;
     const double xstart = start.to<double>(), xstep = step.to<double>();
     float *p = static_cast<float *>(storage->data);
     for (int64_t i = 0; i < n; i++) {
       p[i] = static_cast<float>(xstart + xstep * static_cast<double>(i));
     }
+    prof.end(prof.arange);
     return out;
   }
   stats().fallback++;
@@ -478,6 +666,8 @@ at::Tensor create_linspace(const at::Scalar &start, const at::Scalar &end, int64
     return at::linspace(start, end, steps, options);
   }
   stats().linspace++;
+  CreateProfile &prof = profile();
+  prof.linspace.calls++;
   const bool cuda = device.type() == at::kCUDA;
   const int dev_index = cuda ? static_cast<int>(device.index()) : -1;
   const Storage storage = alloc_storage(steps * 4, dev_index);
@@ -489,10 +679,14 @@ at::Tensor create_linspace(const at::Scalar &start, const at::Scalar &end, int64
     static_cast<float *>(storage->data)[0] = fstart;
     return out;
   }
+  const cudaStream_t stream =
+      cuda ? at::cuda::getCurrentCUDAStream(static_cast<c10::DeviceIndex>(dev_index)).stream()
+           : static_cast<cudaStream_t>(nullptr);
+  prof.begin(prof.linspace, cuda, stream);
   if (cuda) {
-    draw_create_linspace_f32(storage->data, fstart, fend, steps,
-                             at::cuda::getCurrentCUDAStream(static_cast<c10::DeviceIndex>(dev_index)).stream());
+    draw_create_linspace_f32(storage->data, fstart, fend, steps, stream);
   } else {
+    prof.linspace.cpu_ops++;
     const float fstep = (fend - fstart) / static_cast<float>(steps - 1);
     const int64_t halfway = steps / 2;
     float *p = static_cast<float *>(storage->data);
@@ -503,6 +697,7 @@ at::Tensor create_linspace(const at::Scalar &start, const at::Scalar &end, int64
                          : std::fmaf(-fstep, static_cast<float>(steps - i - 1), fend);
     }
   }
+  prof.end(prof.linspace);
   return out;
 }
 
@@ -556,9 +751,14 @@ at::Tensor create_pad(const at::Tensor &self, at::IntArrayRef pad,
     }
     if (!claim || all_pads_non_positive) {
       stats().fallback++;
+      profile().pad.fallbacks++;
       return at::constant_pad_nd(self, pad, value);
     }
     stats().pad++;
+    CreateProfile &prof = profile();
+    prof.pad.calls++;
+    const auto host0 = prof.on ? std::chrono::steady_clock::now()
+                               : std::chrono::steady_clock::time_point{};
     const at::ScalarType dtype = self.scalar_type();
     const int dev = self.is_cuda() ? static_cast<int>(self.get_device()) : -1;
     const std::vector<int64_t> strides = out_strides_for(new_shape, mf);
@@ -569,6 +769,7 @@ at::Tensor create_pad(const at::Tensor &self, at::IntArrayRef pad,
     cudaStream_t stream = self.is_cuda()
                               ? at::cuda::getCurrentCUDAStream(static_cast<c10::DeviceIndex>(dev)).stream()
                               : static_cast<cudaStream_t>(nullptr);
+    prof.begin(prof.pad, self.is_cuda(), stream);
     fill_dense(static_cast<char *>(storage->data), fill_pattern(value, dtype), fill_numel,
                static_cast<int>(elem_bytes(dtype)), self.is_cuda(), stream);
     // The narrowed-view copy: carve the positive pads out of the output, then
@@ -584,10 +785,17 @@ at::Tensor create_pad(const at::Tensor &self, at::IntArrayRef pad,
       }
     }
     copy_block(c_input, static_cast<char *>(c_output.data_ptr()), c_output.strides(),
-               elem_bytes(dtype), stream);
+               elem_bytes(dtype), stream, prof.on ? &prof.pad : nullptr);
+    prof.end(prof.pad);
+    if (prof.on) {
+      prof.pad.host_ms +=
+          std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - host0)
+              .count();
+    }
     return output;
   }
   stats().fallback++;
+  profile().pad.fallbacks++;
   return at::constant_pad_nd(self, pad, value);
 }
 
@@ -607,6 +815,8 @@ at::Tensor create_index_select(const at::Tensor &self, int64_t dim,
       int64_t out_total = 1;
       for (int64_t s : sizes) out_total *= s;
       stats().index_select++;
+      CreateProfile &prof = profile();
+      prof.index_select.calls++;
       const int64_t slice_elems =
           out_total == 0 ? 0 : self.numel() / self.size(wrapped.value());
       const Storage storage = alloc_storage(out_total * elem_bytes(self.scalar_type()),
@@ -614,17 +824,30 @@ at::Tensor create_index_select(const at::Tensor &self, int64_t dim,
       const at::Tensor out =
           to_aten(storage, sizes, draw::contiguous_strides(sizes), self.scalar_type());
       if (out_total > 0) {
+        const cudaStream_t stream =
+            at::cuda::getCurrentCUDAStream(self.get_device()).stream();
+        prof.begin(prof.index_select, true, stream);
         draw_create_index_select(storage->data, self.const_data_ptr(),
                                  index.const_data_ptr(), num_indices, slice_elems,
-                                 static_cast<int>(elem_bytes(self.scalar_type())),
-                                 at::cuda::getCurrentCUDAStream(self.get_device()).stream());
+                                 static_cast<int>(elem_bytes(self.scalar_type())), stream);
+        prof.end(prof.index_select);
+        if (prof.on) {
+          prof.index_select.bytes += out_total * elem_bytes(self.scalar_type());
+        }
       }
       return out;
     }
   }
   stats().fallback++;
+  profile().index_select.fallbacks++;
   return at::index_select(self, dim, index);
 }
 
 const CreateRouteStats &create_route_stats() { return stats(); }
+
+void create_profile_dump() {
+  CreateProfile &p = profile();
+  if (!p.on) return;
+  p.dump();
+}
 }  // namespace draw

@@ -107,4 +107,11 @@ struct CreateRouteStats {
   long fallback = 0;  // any ATen route, including DRAW_OPS_CREATE=0
 };
 const CreateRouteStats &create_route_stats();
+
+/** DRAW_PROFILE=1 diagnostics: sync once and print the per-op profile table
+ *  (claim counts, host/device ms, bytes, memcpy-vs-kernel dispatch split, per
+ *  shape cat rows) to stderr. Call while the CUDA context is alive - the
+ *  process-exit destructor cannot (ATen teardown order), so the sampling
+ *  pipeline dumps explicitly; a no-op unless the flag was set. */
+void create_profile_dump();
 }  // namespace draw
