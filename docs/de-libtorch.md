@@ -972,3 +972,63 @@ revert）。
   capture-scoped graph pool（beginAllocateToPool 协议已 vendored，接线即用）
 - 普查勘误：`at::empty` 的分配器解析走 atomic 不走注册表——收官轮删链后无需
   SetAllocator 等价物，直接删
+
+## 十九、收官轮 I：胖 Tensor + draw_core 垂直切（M1-M3，2026-12-30）
+
+### 胖 Tensor（M1/M2，用户终局裁决的落地形态）
+
+`src/tensor.h` 的 `draw::Tensor`：值类型，Storage（平台句柄 + c10 vendor 单池）+ shape/
+strides/offset + dtype。视图代数（view/reshape/transpose/permute/narrow/slice/select/
+expand/flatten/unflatten/diagonal/chunk/contiguous/movedim）是纯宿主数学——ATen 语义逐个
+对齐（storage_offset 携带、-1 推断解析后存储、partial-chunk 拆分、chunk 均分判定），由
+tests/test_tensor.cpp 对 ATen 的 size/stride/value 三重钉死（176 断言）。数据算子经
+storage 携带的 backend 指针分派：`src/backend_cuda.cpp` 的 CUDABackend 是 Tensor 的实现
+细节（draw_core 不可见），薄转发到已迁家族（lt/elt/norm/conv/create/upsample/pool/rng/
+sdpa_flash/sdpa_memeff/sdpa_cudnn/kitchen），未迁算子回落 ATen 原调用（位级由原路径构
+造保证）。`src/compat.h` 的 to_aten/from_aten 是迁移边界的零拷贝借用（仅边界代码可用，
+draw_core 编译闸门拒绝）。
+
+#### 胖 Tensor 的三个 ATen 语义铁律（红灯实证）
+
+1. **storage_offset 必须携带**：slice/select/narrow 链的视图若丢 offset，后续算子从
+   storage 起点重读——数值错位 + 越界写（heap 破坏）同时发生。`Tensor::data_ptr()` =
+   storage->data + offset×item。
+2. **clone 必须永远物化**：借 at::contiguous() 实现 clone 会在连续输入上返回别名视图，
+   下游原地写穿透"拷贝"。clone = at::clone(f)。
+3. **view 的 -1 推断要解析后存储**：ATen 存 -1 解析后的形状；存原始 -1 会毒化后续
+   numel/分配（EB 级分配即此根因）。连续张量的任意 numel 匹配重排都是合法视图
+   （ATen compute_stride 的单 chunk 折叠）。
+
+### draw_core 垂直切（M3）
+
+`src/draw_core/{sampler,png,pipeline_flux3}`：调度器（simple/normal sigma 表）、euler/
+LCM 循环、PIL 逐字节 PNG 编码、klein 管线（TE → DiT → euler → flux2 VAE → PNG）全部
+只 include tensor.h 与已换装的家族头。**编译级闸门** `tools/check_draw_core_includes.sh`
+（CMake ALL 依赖）拒绝 draw_core 编译单元出现 torch/ATen/c10/cuda/backend/compat
+include——唯一豁免 c10/util/Exception.h（pipeline_flux3 的 Auto 解码 OOM 契约，随删链
+轮回收）。
+
+旧 pipeline_flux3.cpp 变委托壳（保 ModelPatcher 式 mmap 常驻）；qwen21/o1 家族与
+sampler 旧路径经 compat 边界借用到 M4。
+
+### 验收（M1-M3 闭环）
+
+- `make check` 四线全绿：unit 26/26 套件（含新 test_tensor 176 断言）、e2e 6 锚逐字节
+  （flux3 dev/base t2i+i2i、o1 t2i、qwen t2i、ref、serve）、memcheck 0 error、lint 0 告警。
+- bench op 表基线持平：rms_rope 1125.0（基线 1122.5-1123.3）、adaln 544.8（542.7-549.7）、
+  swiglu_q 1945.6（1944.4-1945.6）、adaln prefix 283.7（281.6-283.7 µs）。
+- qwen 25 步全参 gen（冷启动单进程）：1.42 s/it（基线 1.44）；flux3-klein 16 步：te
+  1655/sample 16952 ms（含 DiT 权重 copy+WT transpose）。
+- draw_core 闸门：`bash tools/check_draw_core_includes.sh` → clean（唯一豁免见上）。
+
+### 遗留清单（M4/M5 输入，如实报告）
+
+- **M4 换装**：qwen_dit/qwen_vae/qwen_latent/vision/o1_dit/pipeline_qwen/pipeline_o1
+  公共面换 draw::Tensor；kitchen_gn 3D 步进形态、vae_rms_norm 尾链（x.norm 归约）、
+  nonzero（TE 冷路径：评估显式报错 vs 实现）、te.cpp 侧流预取缓冲收口、fallback 臂 +
+  12+ DRAW_* flag 删除、命名清理（lt_linear→linear 等）。
+- **M5 删链**：主二进制去 libtorch 链接面（c10-alloc 的 libtorch 头依赖如实处理）、
+  compat.h/aten_bridge.h 随边界消失、capture-scoped graph pool 接线、AGENTS.md 架构节
+  重写、二进制大小对比。
+- 测试仍保留 libtorch（A/B 对拍参照=开发设施）：tests 经 test_util.h 的 compat 借用与
+  aten_bridge 重载贴住生产面；删链轮随生产面一起收口。
