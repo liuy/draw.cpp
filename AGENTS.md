@@ -204,6 +204,16 @@ dtype 提升、查表计算设备、标量语义、张量布局。位级锚定�
   树，其余 warp 贡献精确零；LN(4096 宽) 每线程 8 个 vec4 = 32 元素全 Welford（FMA 链）+ warp 树
   + 4 warp 共享组合；rstd = `rsqrtf(sum/N + eps)`；rms 的 apply 是 `gamma * (rstd * x)`，无
   affine 的 LN 是 `rstd * (x - mean)`——乘法顺序与舍入边界在 tests/test_ops.cpp 逐位钉死。
+  任意宽度泛化（norm 族第七轮）的三条新契约：① 向量门 = N%4==0 ∧ 全操作数按 4·sizeof(T)
+  字节对齐（bf16 8B / fp32 16B）∧ N≤2^24，不满足走 ATen 自身的 RowwiseMoments 分岔（数值
+  不同，guard 必须复刻同一门）；② **ATen 源文本怎么写就怎么移植**——online mean 的
+  `delta*(1.0f/count)` 与 Welford combine mean 步的左乘 FFMA 配对，显式 intrinsic 换写法在
+  非均匀计数宽度（1152，每线程 8/12 元素）差 1 fp32 ulp；全 2 幂计数（4096）coef 精确、
+  配对退化，既有 adaln 融合核正是被这点掩盖的（verbatim 转录 == libtorch 位级三方实证）；
+  ③ group_norm 的 eps 以 `static_cast<scalar_t>` 先舍到 fp16、其 b 参数
+  `-scale*mean+beta` 因三元操作数**不被 -fmad 收缩**（SASS: FMUL+FADD 分离舍入），而
+  apply `a*x+b` 正常收缩 FFMA；batch_norm(eval) 无 weight/bias 时走 Native 后端，
+  invstd = rsqrtf(var+eps) fp32。norm 族接线与红灯判例见 docs/de-libtorch.md §十四。
 - **native `_C.so` ≠ eager 位级（探针实证）**：rms_rope 差 0.002%、adaln 差 34%、
   swiglu 量化链差 8.6% 且 scale 全行不同——comfy_kitchen 的 cuda 后端不是 eager 的逐位复刻，
   不能当 fixture，也不能证明"融合必位级安全"。位级唯一参照是 ATen 链本身。
@@ -711,7 +721,8 @@ GEMM 序列不变故位级安全），峰值 <3GB；DiT 相 int8 6.9GB 常驻；
   **attention 家族自此全脱 ATen 执行（cudnn 直连 + flash/mem_eff vendor，math 零生产调用）**；
   `DRAW_OPS_ELEM`（第六轮的 elementwise C 族自写核：addcmul/silu/silu_mul/gelu/
   tanh/add/sub/mul/div/clamp/where，调用点接线清单见 docs/de-libtorch.md §十三），
-  默认直连。
+  默认直连；`DRAW_OPS_NORM`（第七轮的 norm C 族自写核：rms_norm/layer_norm/group_norm/
+  batch_norm eval，调用点接线与留 ATen 清单见 docs/de-libtorch.md §十四），默认直连。
 - **直连 cuDNN SDPA 必须复刻图构造与 plan 缓存**（判例 cudnn_sdpa.cpp）：同一
   cudnn-frontend 版本（third_party vendored v1.26.0 = pytorch 2.14 pin）+ 同 libcudnn
   （libtorch 捆绑 stub + 系统 9.26 子库）+ MHA.cpp build_graph 逐句（io/中间/计算

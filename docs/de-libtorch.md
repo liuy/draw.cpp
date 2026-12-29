@@ -544,3 +544,71 @@ qwen_dit：gated_residual addcmul×2×32 块（本轮最大头，(1,~4.2K,4096) 
   1954–2634 ms / vae 1217–1304 ms，噪声带内）；flux3 dev **0.69 s/it**（0.67–0.68）；
   o1 **0.90 s/it**（基线 0.94–1.00——36 层 MLP 的 silu_mul + 残差加链是本轮核的
   受益方向）；op 表 12 行与第二十九轮基线持平（bench_ops 全绿）。
+
+## 十四、norm C 族（第七轮，2026-12-29）
+
+调用点普查（grep `at::rms_norm|at::layer_norm|at::group_norm|at::batch_norm`，src/*.cpp）登记
+16 处接线 + 2 处留 ATen。实现落 `src/norm.{h,cpp}`（draw_ops 层宿主：guard/逃生口/路由计数）
++ `src/kernels.cu` norm 段。flag **`DRAW_OPS_NORM=0`**（逐次读 env，全族回 ATen）。
+
+### 位级考古结论（ATen v2.14.0 源码 + libtorch SASS 逐条钉死）
+
+| 算子 | ATen 路径 | 契约 |
+|---|---|---|
+| rms_norm | layer_norm.cpp `rms_norm_symint`：channels-last / complex / weight dtype 不匹配走均值复合链；其余 `_fused_rms_norm_cuda` → LayerNormKernelImplInternal（rms=true） | 与 LN 同一个 `vectorized_layer_norm_kernel`：门 = T∈{float,Half,BFloat16} ∧ N≤2^24 ∧ N%4==0 ∧ X/Y/gamma/beta 按 4·sizeof(T) 字节对齐（bf16=8B、fp32=16B）；(32x,4y) 块每行；vec4 步进 `i=thrx; i+=numx`；rms 分支 sigma2 累加（FMA 链），combine 纯加无 guard；apply `gamma*(rstd*x)`（无 affine `rstd*x`） |
+| layer_norm | layer_norm_kernel.cu `layer_norm_cuda`，输入 expect_contiguous | 同上向量核：Welford online（`delta*(1/count)` + `delta*(val-new_mean)`，-fmad 收缩成 FFMA）→ shuffle-down 16..1 → 4-warp shared combine（offsets 2,1，count>0 guard）→ sigma2/N（真除法）→ rsqrtf；apply `rstd*(x-mean)`，affine `gamma*inner+beta` 收缩成单舍入 FFMA（y_fma 探针实证） |
+| group_norm | group_norm.cpp `native_group_norm`：CUDA 恒 NCHW Contiguous（Y=empty_like(Contiguous)）；mean/rstd 存 fp16 + fp32 acc 副本 | RowwiseMomentsCUDAKernel（WelfordOps：mean 步真除法 `delta/nf`，m2 步 FFMA；threads = D·HxW<512 ? 32 : 512；BlockReduce 两段 warp 树 + nf==0 guard；**eps 以 `static_cast<scalar_t>(eps)` 先舍入到 fp16** 才参与）→ ComputeFusedParams（a=rstd·gamma 精确、**b 的 mul+add 不收缩**——beta 三元操作数挡住 -fmad，SASS 为 FMUL+FADD 分离舍入）→ apply `a*x+b` 收缩 FFMA、单 fp16 舍入 |
+| batch_norm(eval) | `_select_batch_norm_backend`：weight/bias 未定义 → 非 cudnn → Native | save_mean=fp32 上行拷贝；invstd=rsqrtf(var+eps) fp32（compat::rsqrt=::rsqrtf）；transform kernel 读预计算 invstd，gamma=1/beta=0（weight/bias 未定义），`fp16(fma(1·(x-mean), invstd, 0))` |
+
+### 红灯判例（两枚，均为本轮实证）
+
+1. **"平凡 mul+add 显式 intrinsic 化"不等价**：LN 的 online mean 步与 Welford combine 的
+   mean FMA 配对，显式 `__fdiv_rn/__fmaf_rn` 写死与 ATen 编译产物差 1 fp32 ulp——N=1152
+   （非均匀计数 12/8 每线程）28/64 行红，N∈{512,1024,4608}（全 2 幂或均匀计数，coef 精确、
+   配对退化）全绿，这正是既有 adaln 融合核（4096 宽，计数全 2 幂）当初被掩盖的原因。
+   **判例规则：ATen 源文本怎么写就怎么移植，同一 TU 同一 nvcc 下 nvcc 会做出与 torch_cuda
+   相同的收缩/倒数选择（verbatim 转录 == libtorch 位级三方实证）。**
+2. **group_norm 的 b 参数不收缩**：`-scale*mean + (beta ? … : 0)` 的三元 beta 挡住了
+   -fmad，libtorch SASS 为 FMUL+FADD 分离舍入；apply 侧 `a*x+b` 无三元、正常收缩 FFMA。
+   实证：b 显式 fma 形态在 (2,512,4,5) 稳定 1 元素差 1 fp16 ulp（fp16 stats 对比
+   0/64 全等，差异在 fp32 lsb——torch 重算定位到 b 与 y 的舍入形式组合）。
+
+### 接线清单（16 处）
+
+- rms_norm ×9：o1_dit ln1/ln2/final_norm（bf16 4096，热路径 36 层×28 步）+ qn/kn（bf16
+  128，transpose 视图→wrapper 内 contiguous 镜像 ATen 的 expect_contiguous）×2；
+  te.cpp rms（fp32 4096 8B / 2560 4B）；ops.cpp zero_centered_rms（fp32 4096）；
+  ops.cpp rms_rope 回退两臂（bf16 128，fast guard 不中时）
+- layer_norm ×5：vision.cpp 四处（fp32/bf16 1152+4608 affine eps 1e-6）+ ops.cpp adaln
+  回退（flux3 bf16 3072 无 affine；4096 宽仍走既有 draw_adaln_fused）
+- group_norm ×2：flux2_vae attn_block/attn_block2（fp16 channels-last (1,512,H,W)
+  groups=32 eps 1e-6；输出 NCHW contiguous 镜像 ATen）
+- batch_norm ×1：flux2_vae encode（fp16 NCHW (1,128,h,w) 无 affine eps 1e-4）
+
+### 留 ATen 登记（渐进原则，如实报告）
+
+- **kitchen_gn 内部**（flux2 fused 链的 at::var_mean/stack/rsqrt/addcmul/silu/pad）：
+  EAGER 后端判例已按 ATen 链移植（kitchen_gn.cpp），channels-last 3D 步进形态成本畸高，
+  按本轮纪律不硬啃；e2e 由同一 libtorch 逐位构造保证
+- **vae_rms_norm 尾链**（ops.cpp：x.norm(2,1,true) 归约 + clamp_min/div/mul dim-1 广播）：
+  ReduceNormKernel 归约序考古是独立一轮的量，调用在 VAE 相（每任务一次），冷路径
+- rms_norm_fp32（ops.h）无生产调用者（死代码，不动）；rms_rope 融合 guard 命中的生产
+  形态不经 rms_norm 路径
+
+### 验收
+
+- A/B：test_quant 5 用例 **50 断言位级**（普查形状族：o1 q/k transpose 视图+contiguous
+  双形态、4096/2560/128 rms 全 dtype、vision 1152/4608 fp32+bf16 affine、flux3 3072
+  无 affine、gn channels-last+contiguous ×(16,16)+(2,2)(32 线程分支)+B=2 索引钉、bn NCHW
+  +channels-last 回退；1022 回退 + fp16 未声明 dtype 回退 + `DRAW_OPS_NORM=0` 逃生口）；
+  路由计数 6 项 direct +1、fallback=0 钉死。测试输入 manual_seed(7) 固定（数据依赖的
+  1 ulp 位差必须可复现才可调试——本轮由此抓到 gn 的稳定 1 元素差）。
+- memcheck：白名单扩 `norm_*`/`the norm route*`，**23 用例 0 error**（新核全部过 sanitizer）。
+- e2e：`make check` 四线全绿（unit 24 套件 / e2e 6 锚逐字节 / memcheck / lint 0 告警）。
+- 逃生口：qwen 25 步 gen 三跑（default/`DRAW_OPS_NORM=0`/default）PNG 逐字节同 md5
+  `fcc65224…`（1.42/1.42/1.43 s/it）；hidream-o1 双跑 on/off 同 md5 `f936cec3…`
+  （0.91/0.91 s/it，基线 0.90–1.00——36 层 rms 热路径在本轮核上无回退）。
+- 性能：op 表 12 行全部基线 ±1% 内（rms_rope 1122.5、adaln 543.7、swiglu_q 1944.6、
+  adaln prefix 281.6 µs）；qwen txt2img 1.42–1.43 s/it（基线 1.44）、te 1978–2239 ms、
+  vae 1216–1356 ms，噪声带内。norm 单算子在本项目占比小（每样本 <0.5 s DiT 预算），
+  本轮定位是脱 ATen 执行面而非提速。
