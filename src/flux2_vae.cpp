@@ -9,6 +9,7 @@
 #include <stdexcept>
 
 #include "kitchen_gn.h"
+#include "conv.h"
 #include "norm.h"
 #include "ops.h"
 #include "sdpa_memeff.h"
@@ -66,7 +67,7 @@ Resnet load_resnet(SafeFile &f, const std::string &prefix, at::Device device) {
 at::Tensor conv2d(const Conv &c, const at::Tensor &x, int64_t pad) {
   const std::optional<at::Tensor> bias =
       c.b.defined() ? std::optional<at::Tensor>(c.b) : std::nullopt;
-  return at::conv2d(x, c.w, bias, /*stride=*/1, at::IntArrayRef{pad, pad});
+  return draw::conv2d(x, c.w, bias, /*stride=*/1, at::IntArrayRef{pad, pad});
 }
 
 }  // namespace
@@ -360,9 +361,9 @@ class Flux2VAE::Impl {
       at::Tensor padded = kitchen_group_norm_silu_pad3d(
           x.narrow(2, 2 * a, hi - 2 * a).unsqueeze(2), at::Tensor(), at::Tensor(), 1, 0.0,
           {0, 1, 0, hi == x.size(2) ? 1 : 0, 0}, /*silu=*/false, /*zero_pad=*/true);
-      at::Tensor y = at::conv2d(padded.squeeze(2), conv.w,
-                                conv.b.defined() ? std::optional<at::Tensor>(conv.b) : std::nullopt,
-                                /*stride=*/2, at::IntArrayRef{0, 0});
+      at::Tensor y = draw::conv2d(padded.squeeze(2), conv.w,
+                                  conv.b.defined() ? std::optional<at::Tensor>(conv.b) : std::nullopt,
+                                  /*stride=*/2, at::IntArrayRef{0, 0});
       if (!out.defined()) {
         out = at::empty({x.size(0), y.size(1), rows, y.size(3)}, y.options(),
                         at::MemoryFormat::ChannelsLast);

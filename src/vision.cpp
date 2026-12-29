@@ -3,6 +3,7 @@
 #include "vision.h"
 
 #include "elt.h"
+#include "conv.h"
 #include "lt.h"
 #include "norm.h"
 #include "sdpa_flash.h"
@@ -213,8 +214,8 @@ VisionOutput Qwen3VLVisionModel::forward(const at::Tensor &patches, const at::Te
   const int64_t ps = cfg_.patch_size, tps = cfg_.temporal_patch_size, ch = cfg_.in_channels;
   vision_dbg("vision_forward_start", patches);
   // PatchEmbed (qwen35.py:470-472): strided conv3d, then the patch axis is flat.
-  at::Tensor x = at::conv3d(patches.view({-1, ch, tps, ps, ps}), patch_w_, patch_b_,
-                            /*stride=*/{tps, ps, ps});
+  at::Tensor x = draw::conv3d(patches.view({-1, ch, tps, ps, ps}), patch_w_, patch_b_,
+                              at::IntArrayRef{tps, ps, ps});
   x = x.view({-1, cfg_.hidden});
   vision_dbg("vit_patch_embed", x);
 

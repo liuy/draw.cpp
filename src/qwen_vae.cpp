@@ -5,6 +5,7 @@
 #include <stdexcept>
 
 #include "elt.h"
+#include "conv.h"
 #include "ops.h"
 #include "sdpa_memeff.h"
 
@@ -49,8 +50,8 @@ void emit(const StageSink &sink, const std::string &name, const at::Tensor &t) {
 at::Tensor causal_conv(const at::Tensor &x5, const at::Tensor &w5,
                        const std::optional<at::Tensor> &bias, int64_t pad) {
   TORCH_CHECK(x5.dim() == 5 && x5.size(2) == 1, "causal_conv needs the t=1 fast path shape");
-  return at::conv2d(x5.squeeze(2), w5.select(2, w5.size(2) - 1), bias, /*stride=*/1,
-                    at::IntArrayRef{pad, pad})
+  return draw::conv2d(x5.squeeze(2), w5.select(2, w5.size(2) - 1), bias, /*stride=*/1,
+                      at::IntArrayRef{pad, pad})
       .unsqueeze(2);
 }
 
@@ -179,7 +180,7 @@ VAE::VAE(const VAEConfig &config, at::Device device, SafeFile& weights)
 at::Tensor VAE::conv(const Conv &c, const at::Tensor &x, int pad) const {
   if (!c.w.defined()) return x;
   const std::optional<at::Tensor> bias = c.b.defined() ? std::optional<at::Tensor>(c.b) : std::nullopt;
-  return at::conv2d(x, c.w, bias, /*stride=*/1, pad);
+  return draw::conv2d(x, c.w, bias, /*stride=*/1, pad);
 }
 
 at::Tensor VAE::dec_conv(const Conv &c, const at::Tensor &x, int64_t pad) const {
@@ -495,10 +496,10 @@ at::Tensor VAE::enc_attention(const at::Tensor &x, const StageSink &sink) const 
   const int64_t b = h.size(0), c = h.size(1), hh = h.size(2), w = h.size(3);
   h = vae_rms_norm(h, enc_attn_gamma_, static_cast<double>(enc_attn_gamma_.numel()));
   emit(sink, "op:encoder.middle.1.norm", h);
-  at::Tensor qkv = at::conv2d(h, enc_attn_qkv_.w,
-                              enc_attn_qkv_.b.defined() ? std::optional<at::Tensor>(enc_attn_qkv_.b)
-                                                        : std::nullopt,
-                              1, at::IntArrayRef{0});
+  at::Tensor qkv = draw::conv2d(h, enc_attn_qkv_.w,
+                            enc_attn_qkv_.b.defined() ? std::optional<at::Tensor>(enc_attn_qkv_.b)
+                                                      : std::nullopt,
+                            1, at::IntArrayRef{0});
   emit(sink, "op:encoder.middle.1.to_qkv", qkv);
   auto head = [&](int64_t off) {
     // pytorch_attention (model.py:306-310) maps q/k/v to (B,1,C,hw).transpose(2,3)
@@ -510,10 +511,10 @@ at::Tensor VAE::enc_attention(const at::Tensor &x, const StageSink &sink) const 
   at::Tensor out = draw::sdpa_memeff(head(0), head(c), head(2 * c), std::nullopt, 0.0,
                                       false, std::nullopt, false);
   out = out.transpose(2, 3).reshape({b, c, hh, w});
-  out = at::conv2d(out, enc_attn_proj_.w,
-                   enc_attn_proj_.b.defined() ? std::optional<at::Tensor>(enc_attn_proj_.b)
-                                              : std::nullopt,
-                   1, at::IntArrayRef{0});
+  out = draw::conv2d(out, enc_attn_proj_.w,
+                     enc_attn_proj_.b.defined() ? std::optional<at::Tensor>(enc_attn_proj_.b)
+                                                : std::nullopt,
+                     1, at::IntArrayRef{0});
   emit(sink, "op:encoder.middle.1.proj", out);
   at::Tensor o = out.view({x.size(0), c, t, hh, w}) + x;
   emit(sink, "op:encoder.middle.1", o);
@@ -554,9 +555,9 @@ at::Tensor VAE::encode(const at::Tensor &image, const StageSink &sink) const {
       const int64_t t = main.size(2);
       at::Tensor r = main.reshape({main.size(0) * t, main.size(1), main.size(3), main.size(4)});
       r = at::constant_pad_nd(r, {0, 1, 0, 1}, 0.0);
-      r = at::conv2d(r, g.resample.w,
-                     g.resample.b.defined() ? std::optional<at::Tensor>(g.resample.b) : std::nullopt,
-                     /*stride=*/2, at::IntArrayRef{0});
+      r = draw::conv2d(r, g.resample.w,
+                       g.resample.b.defined() ? std::optional<at::Tensor>(g.resample.b) : std::nullopt,
+                       /*stride=*/2, at::IntArrayRef{0});
       main = r.view({main.size(0), main.size(1), t, r.size(2), r.size(3)});
       emit(sink, "op:encoder.downsamples." + std::to_string(gi) + ".downsamples." +
                      std::to_string(g.blocks.size()), main);
