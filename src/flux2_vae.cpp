@@ -10,6 +10,7 @@
 
 #include "kitchen_gn.h"
 #include "ops.h"
+#include "sdpa_memeff.h"
 
 namespace draw {
 namespace {
@@ -269,9 +270,11 @@ class Flux2VAE::Impl {
     auto head = [&](const at::Tensor &t) {
       return t.view({b, 1, c, -1}).transpose(2, 3).contiguous();
     };
-    SdpPriority priority{q.numel()};
-    at::Tensor o = at::scaled_dot_product_attention(head(q), head(k), head(v), std::nullopt, 0.0,
-                                                    false);
+    // The census's mem_efficient gmem family (fp16, head_dim 512); the wrapper
+    // owns the comfy.ops branch the local SdpPriority used to hold.
+    at::Tensor o =
+        draw::sdpa_memeff(head(q), head(k), head(v), std::nullopt, 0.0, false, std::nullopt,
+                          false);
     o = o.transpose(2, 3).reshape({b, c, hh, ww});
     o = conv2d(attn_.proj, o, 0);
     return x + o;
@@ -407,9 +410,11 @@ class Flux2VAE::Impl {
     auto head = [&](const at::Tensor &t) {
       return t.view({b, 1, c, -1}).transpose(2, 3).contiguous();
     };
-    SdpPriority priority{q.numel()};
-    at::Tensor o = at::scaled_dot_product_attention(head(q), head(k), head(v), std::nullopt, 0.0,
-                                                    false);
+    // The census's mem_efficient gmem family (fp16, head_dim 512); the wrapper
+    // owns the comfy.ops branch the local SdpPriority used to hold.
+    at::Tensor o =
+        draw::sdpa_memeff(head(q), head(k), head(v), std::nullopt, 0.0, false, std::nullopt,
+                          false);
     o = o.transpose(2, 3).reshape({b, c, hh, ww});
     o = conv2d(attn.proj, o, 0);
     return x + o;

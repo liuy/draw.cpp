@@ -13,6 +13,7 @@
 
 #include "lt.h"
 #include "ops.h"
+#include "sdpa_memeff.h"
 #include "quant.h"
 #include "text_encode.h"
 #include "vision.h"
@@ -388,7 +389,10 @@ void Qwen3VL8B::run_layer(TEPromptRun &run, const at::Tensor (&w)[7], int i) con
   k = rms(k, n.kn, cfg_.norm_eps);
   q = te_apply_rope_split_half1(q, run.matrix);
   k = te_apply_rope_split_half1(k, run.matrix);
-  at::Tensor o = at::scaled_dot_product_attention(q, k, v, run.attn_mask, 0.0, false, std::nullopt, true);
+  // The census's mem_efficient family: fp32 GQA + the float bias mask is the
+  // f32 rf kernel's regime (the wrapper owns the comfy.ops branch and the
+  // ATen fallback for shapes outside the vendored set).
+  at::Tensor o = draw::sdpa_memeff(q, k, v, run.attn_mask, 0.0, false, std::nullopt, true);
   o = o.transpose(1, 2).reshape({1, run.total, int64_t{cfg_.heads} * cfg_.head_dim});
   run.x = run.x + lt_linear(o, w[3]);
 

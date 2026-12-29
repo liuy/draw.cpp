@@ -19,6 +19,7 @@
 #include "lt.h"
 #include "ops.h"
 #include "sdpa_flash.h"
+#include "sdpa_memeff.h"
 
 
 namespace draw {
@@ -292,12 +293,16 @@ at::Tensor DiT::attention(const Block &block, const at::Tensor &x, const at::Ten
       mask = seg.mask.reshape({1, 1, seg.mask.size(0), seg.mask.size(1)});
     }
     // The census's one cudnn-backend family: the masked (txt) segments at >=128K
-    // elements ride the direct cudnn-frontend call; the img segments (no mask)
-    // ride the vendored flash kernels (the census's flash family), with the
-    // short masked segments falling back to at::SDPA where mem-efficient wins.
+    // elements ride the direct cudnn-frontend call; the short masked segments
+    // (<128K, the global-order branch) ride the vendored mem-efficient
+    // kernels; the img segments (no mask) ride the vendored flash kernels.
     // Each wrapper owns its comfy.ops branch (SdpPriority) internally.
     at::Tensor o = mask.has_value()
-                       ? draw::sdpa_cudnn(qs, ks, vs, mask, 0.0, false, std::nullopt, false)
+                       ? (qs.numel() < int64_t{1024} * 128
+                              ? draw::sdpa_memeff(qs, ks, vs, mask, 0.0, false, std::nullopt,
+                                                  false)
+                              : draw::sdpa_cudnn(qs, ks, vs, mask, 0.0, false, std::nullopt,
+                                                 false))
                        : draw::sdpa_flash(qs, ks, vs, 0.0, false, std::nullopt, false);
     outs.push_back(o.permute({0, 2, 1, 3}).reshape({B, seg.end - seg.start, int64_t{heads} * hd}));
   }

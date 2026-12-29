@@ -4,6 +4,7 @@
 
 #include "lt.h"
 #include "sdpa_flash.h"
+#include "sdpa_memeff.h"
 
 #include <array>
 #include <cmath>
@@ -322,12 +323,15 @@ VisionOutput Qwen3VLVisionModel::forward(const at::Tensor &patches, const at::Te
     // SDPA hands back (1, heads, tokens, dim); the heads axis comes back before the
     // token-major reshape, exactly like the reference's optimized_attention contract.
     // The O1 tower's bf16 calls are the census's flash family (the vendored kernels
-    // claim them, head_dim 72 riding the hdim96 file); the TE tower's fp32 calls fall
-    // back to at::SDPA under the wrapper's comfy.ops branch.
+    // claim them, head_dim 72 riding the hdim96 file); the TE tower's fp32 calls are
+    // the mem_efficient family (the f32 rf kernel; both wrappers own their
+    // comfy.ops branch and stand down for anything outside their claim).
     at::Tensor qs = q.transpose(0, 1).unsqueeze(0);
     at::Tensor ks = k.transpose(0, 1).unsqueeze(0);
     at::Tensor vs = v.transpose(0, 1).unsqueeze(0);
-    at::Tensor o = draw::sdpa_flash(qs, ks, vs, 0.0, false, std::nullopt, false);
+    at::Tensor o = q.scalar_type() == at::kFloat
+                       ? draw::sdpa_memeff(qs, ks, vs, std::nullopt, 0.0, false, std::nullopt, false)
+                       : draw::sdpa_flash(qs, ks, vs, 0.0, false, std::nullopt, false);
     o = o.transpose(1, 2).reshape({total, int64_t{cfg_.heads} * cfg_.head_dim()});
     x = x + lt_linear(o, b.proj_w, b.proj_b);
 

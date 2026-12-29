@@ -5,6 +5,7 @@
 #include <stdexcept>
 
 #include "ops.h"
+#include "sdpa_memeff.h"
 
 namespace draw {
 namespace {
@@ -342,8 +343,11 @@ at::Tensor VAE::dec_attention(const at::Tensor &x5, const std::string &p,
   auto head = [&](int64_t off) {
     return qkv.narrow(1, off, c).reshape({b, 1, c, hh * w}).transpose(2, 3).contiguous();
   };
-  at::Tensor out = at::scaled_dot_product_attention(head(0), head(c), head(2 * c),
-                                                    std::nullopt, 0.0, false);
+  // The census's mem_efficient gmem family: head_dim 768/1152 is past every rf
+  // kernel's kMaxK, so the kMaxK=65536 gmem kernel takes it (the wrapper owns
+  // the comfy.ops branch).
+  at::Tensor out = draw::sdpa_memeff(head(0), head(c), head(2 * c), std::nullopt, 0.0,
+                                      false, std::nullopt, false);
   out = out.transpose(2, 3).reshape({b, c, hh, w});
   emit(sink, "in:" + p + ".proj", out);
   out = conv(attn_proj_, out, 0);
@@ -497,13 +501,13 @@ at::Tensor VAE::enc_attention(const at::Tensor &x, const StageSink &sink) const 
   emit(sink, "op:encoder.middle.1.to_qkv", qkv);
   auto head = [&](int64_t off) {
     // pytorch_attention (model.py:306-310) maps q/k/v to (B,1,C,hw).transpose(2,3)
-    // then .contiguous(); the SDPA math kernel (the only one for head_dim 768) picks
-    // its reduction order from the input strides, so the view form silences different
-    // bits than ComfyUI.
+    // then .contiguous() - the stride form the kernels' reduction order follows.
     return qkv.narrow(1, off, c).reshape({b, 1, c, hh * w}).transpose(2, 3).contiguous();
   };
-  at::Tensor out = at::scaled_dot_product_attention(head(0), head(c), head(2 * c), std::nullopt,
-                                                    0.0, false);
+  // The census's mem_efficient gmem family (head_dim 768; the wrapper owns the
+  // comfy.ops branch).
+  at::Tensor out = draw::sdpa_memeff(head(0), head(c), head(2 * c), std::nullopt, 0.0,
+                                      false, std::nullopt, false);
   out = out.transpose(2, 3).reshape({b, c, hh, w});
   out = at::conv2d(out, enc_attn_proj_.w,
                    enc_attn_proj_.b.defined() ? std::optional<at::Tensor>(enc_attn_proj_.b)
