@@ -311,6 +311,7 @@ add_library(draw_ops STATIC
   src/quant.cpp
   src/elt.cpp
   src/norm.cpp
+  src/conv.cpp
   src/kitchen_attn.cpp
   src/kitchen_gn.cpp
   src/lt.cpp
@@ -324,8 +325,9 @@ set_target_properties(draw_ops PROPERTIES CUDA_ARCHITECTURES "61;89")
 # cutlass_gemm.cu instantiates only the sm80-path int8 kernels sm89 runs; building
 # them for sm_61 fails (OpClassTensorOp needs sm_75+) and buys nothing.
 set_source_files_properties(src/cutlass_gemm.cu PROPERTIES CUDA_ARCHITECTURES "89")
-# cudnn_sdpa.cpp only: the frontend needs cudnn.h, the other sources must not see it.
-set_source_files_properties(src/cudnn_sdpa.cpp PROPERTIES
+# cudnn_sdpa.cpp and conv.cpp only: the frontend needs cudnn.h, the other
+# sources must not see it.
+set_source_files_properties(src/cudnn_sdpa.cpp src/conv.cpp PROPERTIES
   INCLUDE_DIRECTORIES "${CMAKE_SOURCE_DIR}/third_party/cudnn-frontend/include;${CUDNN_INCLUDE_DIR}")
 # sdpa_flash.cpp only: the flash host layer sees the vendored flash_attn
 # headers (Flash_fwd_params, run_mha_fwd_ declarations) and the pytorch-pinned

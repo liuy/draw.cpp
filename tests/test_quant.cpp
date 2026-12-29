@@ -17,6 +17,7 @@
 #include <array>
 
 #include "kernels.h"
+#include "conv.h"
 #include "elt.h"
 #include "norm.h"
 #include "cudnn_sdpa.h"
@@ -1981,3 +1982,238 @@ TEST_CASE("the norm route counters pin the kernels across every family") {
   CHECK_EQ(after.fallback - before.fallback, 0);
 }
 
+
+// ---- conv family (de-libtorch round 8): the cuDNN direct connection.
+
+namespace {
+// The conv census shapes want channels-last inputs for the flux2 family and
+// narrow-window views for the strip forms; both build from the same seeded
+// generator the other A/B cases use.
+at::Tensor conv_randn_cl(std::initializer_list<int64_t> shape, int64_t seed) {
+  at::Tensor t = randn_cuda(shape, at::kHalf, seed);
+  return t.contiguous(at::MemoryFormat::ChannelsLast);
+}
+}  // namespace
+
+TEST_CASE("conv2d is bitwise at::conv2d at the VAE census shapes") {
+  if (!at::cuda::is_available()) return;
+  const int64_t seed = 7;
+  const draw::ConvRouteStats before = draw::conv_route_stats();
+  long direct = 0;
+
+  // qwen decoder, bf16 NCHW: the up-group strip window (1,1152,66,128) the rms_norm
+  // output materializes contiguously, the middle-res whole frame, and the
+  // 1x1 attention qkv.
+  {
+    at::Tensor x = randn_cuda({1, 1152, 66, 128}, at::kBFloat16, seed);
+    at::Tensor w = randn_cuda({1152, 1152, 3, 3}, at::kBFloat16, seed + 1);
+    at::Tensor b = randn_cuda({1152}, at::kBFloat16, seed + 2);
+    at::Tensor want = at::conv2d(x, w, b, 1, at::IntArrayRef{1, 1});
+    at::Tensor got = draw::conv2d(x, w, b, 1, at::IntArrayRef{1, 1});
+    CHECK(sizes(got) == sizes(want));
+    CHECK(at::equal(got, want));
+    direct++;
+  }
+  {
+    at::Tensor x = randn_cuda({1, 144, 128, 128}, at::kBFloat16, seed + 3);
+    at::Tensor w = randn_cuda({144, 144, 3, 3}, at::kBFloat16, seed + 4);
+    at::Tensor want = at::conv2d(x, w, std::nullopt, 1, at::IntArrayRef{1, 1});
+    at::Tensor got = draw::conv2d(x, w, std::nullopt, 1, at::IntArrayRef{1, 1});
+    CHECK(at::equal(got, want));
+    direct++;
+  }
+  {
+    at::Tensor x = randn_cuda({1, 768, 64, 64}, at::kBFloat16, seed + 5);
+    at::Tensor w = randn_cuda({2304, 768, 1, 1}, at::kBFloat16, seed + 6);
+    at::Tensor want = at::conv2d(x, w, std::nullopt, 1, at::IntArrayRef{0});
+    at::Tensor got = draw::conv2d(x, w, std::nullopt, 1, at::IntArrayRef{0});
+    CHECK(at::equal(got, want));
+    direct++;
+  }
+  // The strip shortcut sees the non-contiguous narrowed window directly
+  // (dec_res_chain's shortcut uses the raw strip input), 1x1 in!=out.
+  {
+    at::Tensor base = randn_cuda({1, 288, 1, 63, 1024}, at::kBFloat16, seed + 7);
+    at::Tensor x = base.narrow(3, 0, 61).squeeze(2);
+    CHECK(!x.is_contiguous());
+    at::Tensor w = randn_cuda({144, 288, 1, 1}, at::kBFloat16, seed + 8);
+    at::Tensor want = at::conv2d(x, w, std::nullopt, 1, at::IntArrayRef{0});
+    at::Tensor got = draw::conv2d(x, w, std::nullopt, 1, at::IntArrayRef{0});
+    CHECK(at::equal(got, want));
+    direct++;
+  }
+  // qwen encoder strips: (1,96,173,1024) is the load-bearing halo window the new
+  // stack's conv2d form differentiates on, and the resample-down stride-2 form.
+  {
+    at::Tensor x = randn_cuda({1, 96, 173, 1024}, at::kBFloat16, seed + 9);
+    at::Tensor w = randn_cuda({96, 96, 3, 3}, at::kBFloat16, seed + 10);
+    at::Tensor b = randn_cuda({96}, at::kBFloat16, seed + 11);
+    at::Tensor want = at::conv2d(x, w, b, 1, at::IntArrayRef{1, 1});
+    at::Tensor got = draw::conv2d(x, w, b, 1, at::IntArrayRef{1, 1});
+    CHECK(at::equal(got, want));
+    direct++;
+  }
+  {
+    at::Tensor x = randn_cuda({1, 192, 258, 512}, at::kBFloat16, seed + 12);
+    at::Tensor w = randn_cuda({192, 192, 3, 3}, at::kBFloat16, seed + 13);
+    at::Tensor want = at::conv2d(x, w, std::nullopt, 2, at::IntArrayRef{0});
+    at::Tensor got = draw::conv2d(x, w, std::nullopt, 2, at::IntArrayRef{0});
+    CHECK(at::equal(got, want));
+    direct++;
+  }
+  CHECK_EQ(draw::conv_route_stats().fwd_2d - before.fwd_2d, direct);
+  CHECK_EQ(draw::conv_route_stats().fwd_3d - before.fwd_3d, 0);
+  CHECK_EQ(draw::conv_route_stats().fallback - before.fallback, 0);
+}
+
+TEST_CASE("conv2d is bitwise at::conv2d on the flux2 fp16 channels-last forms") {
+  if (!at::cuda::is_available()) return;
+  const int64_t seed = 17;
+  const draw::ConvRouteStats before = draw::conv_route_stats();
+  long direct = 0;
+
+  // Resnet conv (pad folded into the fused GN kernel): contiguous CL in, NCHW w.
+  {
+    at::Tensor x = conv_randn_cl({1, 128, 64, 64}, seed);
+    at::Tensor w = randn_cuda({128, 128, 3, 3}, at::kHalf, seed + 1);
+    at::Tensor b = randn_cuda({128}, at::kHalf, seed + 2);
+    at::Tensor want = at::conv2d(x, w, b, 1, at::IntArrayRef{0, 0});
+    at::Tensor got = draw::conv2d(x, w, b, 1, at::IntArrayRef{0, 0});
+    CHECK(got.is_contiguous(at::MemoryFormat::ChannelsLast));
+    CHECK(sizes(got) == sizes(want));
+    CHECK(at::equal(got, want));
+    direct++;
+  }
+  // The strip window the kitchen GN+pad kernel hands the conv: a narrowed CL view
+  // (channels-last contiguous, not NCHW contiguous).
+  {
+    at::Tensor base = conv_randn_cl({1, 128, 107, 1249}, seed + 3);
+    at::Tensor x = base.narrow(2, 1, 105);
+    CHECK(x.is_contiguous(at::MemoryFormat::ChannelsLast));
+    CHECK(!x.is_contiguous());
+    at::Tensor w = randn_cuda({128, 128, 3, 3}, at::kHalf, seed + 4);
+    at::Tensor want = at::conv2d(x, w, std::nullopt, 1, at::IntArrayRef{0, 0});
+    at::Tensor got = draw::conv2d(x, w, std::nullopt, 1, at::IntArrayRef{0, 0});
+    CHECK(at::equal(got, want));
+    direct++;
+  }
+  // conv_out (3,128,3,3) and a nin_shortcut 1x1 channel grow, both CL.
+  {
+    at::Tensor x = conv_randn_cl({1, 128, 66, 130}, seed + 5);
+    at::Tensor w = randn_cuda({3, 128, 3, 3}, at::kHalf, seed + 6);
+    at::Tensor want = at::conv2d(x, w, std::nullopt, 1, at::IntArrayRef{0, 0});
+    at::Tensor got = draw::conv2d(x, w, std::nullopt, 1, at::IntArrayRef{0, 0});
+    CHECK(at::equal(got, want));
+    direct++;
+  }
+  {
+    at::Tensor x = conv_randn_cl({1, 256, 106, 314}, seed + 7);
+    at::Tensor w = randn_cuda({512, 256, 1, 1}, at::kHalf, seed + 8);
+    at::Tensor want = at::conv2d(x, w, std::nullopt, 1, at::IntArrayRef{0, 0});
+    at::Tensor got = draw::conv2d(x, w, std::nullopt, 1, at::IntArrayRef{0, 0});
+    CHECK(at::equal(got, want));
+    direct++;
+  }
+  // strip_down: the stride-2 form over a padded window, and the upsample strip
+  // (nearest-2x then GN pad hands a contiguous CL window to the 3x3).
+  {
+    at::Tensor base = conv_randn_cl({1, 128, 130, 706}, seed + 9);
+    at::Tensor x = base;
+    at::Tensor w = randn_cuda({128, 128, 3, 3}, at::kHalf, seed + 10);
+    at::Tensor want = at::conv2d(x, w, std::nullopt, 2, at::IntArrayRef{0, 0});
+    at::Tensor got = draw::conv2d(x, w, std::nullopt, 2, at::IntArrayRef{0, 0});
+    CHECK(at::equal(got, want));
+    direct++;
+  }
+  {
+    at::Tensor x = conv_randn_cl({1, 512, 66, 130}, seed + 11);
+    at::Tensor w = randn_cuda({512, 512, 3, 3}, at::kHalf, seed + 12);
+    at::Tensor want = at::conv2d(x, w, std::nullopt, 1, at::IntArrayRef{0, 0});
+    at::Tensor got = draw::conv2d(x, w, std::nullopt, 1, at::IntArrayRef{0, 0});
+    CHECK(at::equal(got, want));
+    direct++;
+  }
+  CHECK_EQ(draw::conv_route_stats().fwd_2d - before.fwd_2d, direct);
+  CHECK_EQ(draw::conv_route_stats().fallback - before.fallback, 0);
+}
+
+TEST_CASE("conv3d is bitwise at::conv3d at the vision-tower shapes") {
+  if (!at::cuda::is_available()) return;
+  const int64_t seed = 27;
+  const draw::ConvRouteStats before = draw::conv_route_stats();
+  // The o1 ref path's bf16 tower: patches (576, 3, 2, 16, 16), stride = kernel.
+  {
+    at::Tensor x = randn_cuda({576, 3, 2, 16, 16}, at::kBFloat16, seed);
+    at::Tensor w = randn_cuda({1152, 3, 2, 16, 16}, at::kBFloat16, seed + 1);
+    at::Tensor b = randn_cuda({1152}, at::kBFloat16, seed + 2);
+    at::Tensor want = at::conv3d(x, w, b, at::IntArrayRef{2, 16, 16});
+    at::Tensor got = draw::conv3d(x, w, b, at::IntArrayRef{2, 16, 16});
+    CHECK(sizes(got) == sizes(want));
+    CHECK(at::equal(got, want));
+  }
+  // The qwen/flux TE family's fp32 tower (patch 14, batch of images), where
+  // allow_tf32's default-true leaves the TENSOR_CORE engine notes unfiltered.
+  {
+    at::Tensor x = randn_cuda({4, 3, 2, 14, 14}, at::kFloat, seed + 3);
+    at::Tensor w = randn_cuda({1152, 3, 2, 14, 14}, at::kFloat, seed + 4);
+    at::Tensor b = randn_cuda({1152}, at::kFloat, seed + 5);
+    at::Tensor want = at::conv3d(x, w, b, at::IntArrayRef{2, 14, 14});
+    at::Tensor got = draw::conv3d(x, w, b, at::IntArrayRef{2, 14, 14});
+    CHECK(at::equal(got, want));
+  }
+  // A plain fp32 4-D conv pins the fp32/allow_tf32 filter branch on the 2-D walk.
+  {
+    at::Tensor x = randn_cuda({2, 64, 32, 32}, at::kFloat, seed + 6);
+    at::Tensor w = randn_cuda({64, 64, 3, 3}, at::kFloat, seed + 7);
+    at::Tensor want = at::conv2d(x, w, std::nullopt, 1, at::IntArrayRef{1});
+    at::Tensor got = draw::conv2d(x, w, std::nullopt, 1, at::IntArrayRef{1});
+    CHECK(at::equal(got, want));
+  }
+  const auto after = draw::conv_route_stats();
+  CHECK_EQ(after.fwd_3d - before.fwd_3d, 2);
+  CHECK_EQ(after.fwd_2d - before.fwd_2d, 1);
+  CHECK_EQ(after.fallback - before.fallback, 0);
+}
+
+TEST_CASE("the conv escape hatch and the unclaimed forms fall back to ATen") {
+  if (!at::cuda::is_available()) return;
+  const int64_t seed = 37;
+  const draw::ConvRouteStats before = draw::conv_route_stats();
+  // groups=2 is outside the claimed regime (census: every production conv is
+  // groups=1); the fallback must return the identical ATen result.
+  {
+    at::Tensor x = randn_cuda({1, 8, 8, 8}, at::kBFloat16, seed);
+    at::Tensor w = randn_cuda({8, 4, 3, 3}, at::kBFloat16, seed + 1);
+    at::Tensor want = at::conv2d(x, w, std::nullopt, 1, at::IntArrayRef{1}, at::IntArrayRef{1}, 2);
+    at::Tensor got = draw::conv2d(x, w, std::nullopt, 1, at::IntArrayRef{1}, at::IntArrayRef{1}, 2);
+    CHECK(at::equal(got, want));
+  }
+  CHECK_EQ(draw::conv_route_stats().fallback - before.fallback, 1);
+  // DRAW_OPS_CONV=0 (read per call): the same production shape routes to ATen and
+  // the bits stay identical.
+  {
+    const draw::ConvRouteStats mid = draw::conv_route_stats();
+    setenv("DRAW_OPS_CONV", "0", 1);
+    at::Tensor x = randn_cuda({1, 144, 64, 64}, at::kBFloat16, seed + 2);
+    at::Tensor w = randn_cuda({144, 144, 3, 3}, at::kBFloat16, seed + 3);
+    at::Tensor want = at::conv2d(x, w, std::nullopt, 1, at::IntArrayRef{1});
+    at::Tensor got = draw::conv2d(x, w, std::nullopt, 1, at::IntArrayRef{1});
+    unsetenv("DRAW_OPS_CONV");
+    CHECK(at::equal(got, want));
+    const auto post = draw::conv_route_stats();
+    CHECK_EQ(post.fallback - mid.fallback, 1);
+    CHECK_EQ(post.fwd_2d - mid.fwd_2d, 0);
+  }
+  // The direct path stays live again after the env is cleared.
+  {
+    const draw::ConvRouteStats mid = draw::conv_route_stats();
+    at::Tensor x = randn_cuda({1, 144, 64, 64}, at::kBFloat16, seed + 4);
+    at::Tensor w = randn_cuda({144, 144, 3, 3}, at::kBFloat16, seed + 5);
+    at::Tensor want = at::conv2d(x, w, std::nullopt, 1, at::IntArrayRef{1});
+    at::Tensor got = draw::conv2d(x, w, std::nullopt, 1, at::IntArrayRef{1});
+    CHECK(at::equal(got, want));
+    const auto post = draw::conv_route_stats();
+    CHECK_EQ(post.fwd_2d - mid.fwd_2d, 1);
+    CHECK_EQ(post.fallback - mid.fallback, 0);
+  }
+}
