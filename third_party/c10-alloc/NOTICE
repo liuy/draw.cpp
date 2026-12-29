@@ -1,0 +1,74 @@
+c10 CUDA caching allocator vendor for the de-libtorch round-11 base
+(docs/de-libtorch.md section 18; AGENTS.md "Vendored 单头库" table).
+Upstream: pytorch's c10/cuda/{CUDACachingAllocator.cpp,.h}, c10/cuda/
+          CUDAAllocatorConfig.{h,.cpp}, c10/cuda/CUDAMallocAsyncAllocator.cpp
+Commit:   v2.14.0 tag 2b3ec348 - the exact libtorch 2.14.0+cu126 the project
+          bit-aligns against, extracted with `git show HEAD:<path>` from the
+          /tmp/pytorch214 checkout of the same tag (the tree the flash and
+          mem_eff vendor rounds pulled from).
+License:  pytorch's BSD-3 (see LICENSE).
+
+SURGERY (the only deltas vs upstream - coexistence with libc10_cuda.so's own
+instance of the same file is the whole point; every edit is listed):
+
+1. Namespace rename: c10::cuda::CUDACachingAllocator -> draw::cudapool
+   (file-opening/closing namespace lines only; zero qualified references
+   existed in the sources). CUDAMallocAsyncAllocator.cpp's
+   c10::cuda::CUDACachingAllocator::CudaMallocAsync -> draw::cudapool::
+   CudaMallocAsync (which CUDACachingAllocator.cpp declares and calls when
+   PYTORCH_CUDA_ALLOC_CONF selects backend:cudaMallocAsync - vendoring it
+   keeps that link target real).
+2. Include rewrites for the three self-closure headers (<c10/cuda/...> ->
+   "..." for CUDACachingAllocator.h / CUDAAllocatorConfig.h), plus extra
+   c10 includes (hash.h, llvmMathExtras.h, ApproximateClock.h, CUDAGuard.h)
+   so the surgery block below can import the names.
+3. The using-block at the top of draw::cudapool in CUDACachingAllocator.h:
+   upstream resolved DataPtr / CUDAStream / MempoolId_t / CUDAGuard /
+   twang_mix64 / approx_time_t / the `cuda::` and `llvm::` aliases etc. via
+   enclosing c10::cuda / c10 namespace lookup, which draw::cudapool (outside
+   c10) does not have; the names are re-imported explicitly, and
+   `CachingDeviceAllocator::` references are qualified `c10::`.
+4. FreeMemoryCallback + its registry: renamed DrawFreeMemoryCallback /
+   DrawFreeCudaMemoryCallbacksRegistry and moved from namespace c10 into
+   namespace draw. Two reasons: (a) CUDAGuard.h's include chain pulls
+   libtorch's own c10/cuda/CUDACachingAllocator.h into the same TU, and two
+   definitions of c10::FreeMemoryCallback in one TU are ill-formed; (b) the
+   registry instance must not be shared with the .so's copy.
+5. CUDACachingAllocator.cpp's BackendStaticInitializer: the
+   at::SetAllocator(kCUDA, this_copy, 1) call is removed (allocator.store(r)
+   stays). Registering this copy into c10's process-global allocator
+   registry would split CUDA allocations across two pools by call path
+   (the registry vs at::cuda::getCUDADeviceAllocator's atomic read of
+   c10::cuda::CUDACachingAllocator::allocator), and tensors allocated here
+   would silently skip the .so's recordStream fencing (its recordStream
+   skips DataPtrs whose deleter is not its own local_raw_delete).
+6. CUDAAllocatorConfig.cpp's REGISTER_ALLOCATOR_CONFIG_PARSE_HOOK: commented
+   out. It would push this copy's parse hook into the shared
+   AcceleratorAllocatorConfig registry where the .so's copy already
+   registered the same keys ("Duplicated key" ValueError at static init).
+   This copy parses PYTORCH_CUDA_ALLOC_CONF itself inside instance().
+
+NOT a surgery: C10_CUDA_API etc. keep their libtorch expansions (Linux gcc =
+default visibility; harmless inside a non-exported executable).
+
+COEXISTENCE MODEL (see src/tensor.cpp pool_lazy_init for the receipts): this
+instance takes over the process's CUDA allocation by storing itself into the
+.so's atomic `c10::cuda::CUDACachingAllocator::allocator` - at::empty resolves
+through that atomic (at::cuda::getCUDADeviceAllocator), not the registry, so
+every allocation in the process lands in this pool (the layout-equivalence
+argument for the cast is documented there). Pre-store allocations keep the
+.so's deleter; their frees park in the .so's (now dormant) instance, which
+src/tensor.cpp drains through a saved pointer at phase boundaries and on OOM.
+When the libtorch link is deleted (closing round), the store's target goes
+away with the .so and this allocator becomes the only one - no other change
+is needed.
+
+COMPILE COUPLING: the project toolchain (gcc 11.4, C++20, -Wall -Wextra)
+against the libtorch 2.14.0 headers the pin already fixes. Allocator code is
+not a bit-level kernel - addresses never enter any bit-level path (the six
+e2e anchors are byte-identical across allocator strategies, verified by md5
+this round) - so SASS parity does not apply; the coupling that DOES matter is
+the c10 header/library version (symbol and layout parity with the .so's own
+instance of the same upstream file). Files live at third_party/c10-alloc
+(not under a c10/ prefix) so <c10/cuda/CUDACachingAllocator.h> keeps
+resolving to libtorch's for the cross-drain calls.

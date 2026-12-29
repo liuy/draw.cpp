@@ -324,7 +324,10 @@ add_library(draw_ops STATIC
   src/sdpa_flash.cpp
   src/sdpa_memeff.cpp
   src/kernels.cu
-  src/cutlass_gemm.cu)
+  src/cutlass_gemm.cu
+  third_party/c10-alloc/CUDACachingAllocator.cpp
+  third_party/c10-alloc/CUDAAllocatorConfig.cpp
+  third_party/c10-alloc/CUDAMallocAsyncAllocator.cpp)
 add_dependencies(draw_ops kitchen_sage flash_attn mem_eff)
 set_target_properties(draw_ops PROPERTIES CUDA_ARCHITECTURES "61;89")
 # cutlass_gemm.cu instantiates only the sm80-path int8 kernels sm89 runs; building
@@ -356,6 +359,19 @@ else()
   set_source_files_properties(src/rng.cpp PROPERTIES
     INCLUDE_DIRECTORIES "${CMAKE_SOURCE_DIR}/third_party/avx-mathfun")
 endif()
+# The vendored c10 allocator (de-libtorch round 11): the two upstream .cpp
+# files plus src/tensor.cpp (their only in-tree consumer) see the vendored
+# headers, which shadow nothing - <c10/cuda/CUDACachingAllocator.h> keeps
+# resolving to libtorch's (tensor.cpp cross-drains the .so's pool through it).
+# Compile coupling = the project toolchain (gcc 11.4, C++20) against the
+# libtorch 2.14.0 headers the pin already fixes; allocator code is not a
+# bit-level kernel, so SASS parity does not apply.
+set_source_files_properties(
+  src/tensor.cpp
+  third_party/c10-alloc/CUDACachingAllocator.cpp
+  third_party/c10-alloc/CUDAAllocatorConfig.cpp
+  third_party/c10-alloc/CUDAMallocAsyncAllocator.cpp
+  PROPERTIES INCLUDE_DIRECTORIES "${CMAKE_SOURCE_DIR}/third_party/c10-alloc")
 target_include_directories(draw_ops PUBLIC
   ${CMAKE_SOURCE_DIR}/third_party/cutlass/include
   ${CMAKE_SOURCE_DIR}/third_party/cutlass_extensions
