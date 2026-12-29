@@ -51,31 +51,18 @@ struct DuplicateKeySax {
   std::vector<std::unordered_set<std::string>> levels_;
 };
 
-at::ScalarType dtype_of(const std::string &s) {
-  if (s == "F32") return at::kFloat;
-  if (s == "BF16") return at::kBFloat16;
+DType dtype_of(const std::string &s) {
+  if (s == "F32") return DType::Float;
+  if (s == "BF16") return DType::BFloat16;
   // The flux2 VAE runs fp16, so its alignment fixtures (and its checkpoint) are F16.
-  if (s == "F16") return at::kHalf;
-  if (s == "I8") return at::kChar;
-  if (s == "U8") return at::kByte;
+  if (s == "F16") return DType::Half;
+  if (s == "I8") return DType::Char;
+  if (s == "U8") return DType::Byte;
   // The alignment fixtures carry index tensors, so the integer dtypes they save in are part
   // of what the reader has to understand.
-  if (s == "I64") return at::kLong;
-  if (s == "I32") return at::kInt;
+  if (s == "I64") return DType::Long;
+  if (s == "I32") return DType::Int;
   throw std::runtime_error("safetensors dtype " + s + " is not supported");
-}
-
-size_t element_size(at::ScalarType t) {
-  switch (t) {
-    case at::kFloat: return 4;
-    case at::kBFloat16:
-    case at::kHalf: return 2;
-    case at::kChar:
-    case at::kByte: return 1;
-    case at::kLong: return 8;
-    case at::kInt: return 4;
-    default: throw std::runtime_error("unsupported dtype");
-  }
 }
 
 }  // namespace
@@ -181,12 +168,18 @@ const SafeTensor *SafeFile::find(const std::string &key) const {
   return it == index_.end() ? nullptr : &tensors_[it->second];
 }
 
-at::Tensor SafeFile::load(const std::string &key) const {
+Tensor SafeFile::load(const std::string &key) const {
   const SafeTensor *t = find(key);
   if (t == nullptr) throw std::runtime_error(path_ + ": no tensor named " + key);
   char *base = static_cast<char *>(mapping_->addr) + data_start_ + t->offset;
-  std::shared_ptr<Mapping> keep = mapping_;
-  return at::from_blob(base, t->shape, [keep](void *) {}, at::TensorOptions().dtype(t->dtype));
+  // The mmap span rides the mapping shared_ptr as the storage handle; the view
+  // is contiguous, exactly like the from_blob shape it replaces.
+  Storage st = std::make_shared<StorageImpl>();
+  st->data = base;
+  st->nbytes = static_cast<int64_t>(t->nbytes);
+  st->device = Device(DeviceType::CPU);
+  st->handle = mapping_;
+  return Tensor::make(std::move(st), t->shape, contiguous_strides(t->shape), t->dtype);
 }
 
 std::optional<std::string> SafeFile::comfy_quant(const std::string &layer) const {
@@ -198,27 +191,26 @@ std::optional<std::string> SafeFile::comfy_quant(const std::string &layer) const
 
 namespace {
 
-std::string_view dtype_name(at::ScalarType t) {
+std::string_view dtype_name(DType t) {
   switch (t) {
-    case at::kFloat: return "F32";
-    case at::kBFloat16: return "BF16";
-    case at::kHalf: return "F16";
-    case at::kChar: return "I8";
-    case at::kByte: return "U8";
-    case at::kLong: return "I64";
-    case at::kInt: return "I32";
-    case at::kShort: return "I16";
-    case at::kDouble: return "F64";
-    case at::kBool: return "BOOL";
-    default: throw std::runtime_error(std::string("no safetensors dtype name for ") + at::toString(t));
+    case DType::Float: return "F32";
+    case DType::BFloat16: return "BF16";
+    case DType::Half: return "F16";
+    case DType::Char: return "I8";
+    case DType::Byte: return "U8";
+    case DType::Long: return "I64";
+    case DType::Int: return "I32";
+    case DType::Double: return "F64";
+    case DType::Bool: return "BOOL";
+    default: throw std::runtime_error("no safetensors dtype name for this dtype");
   }
 }
 
 }  // namespace
 
-void save_safetensors(const std::string &path, const std::map<std::string, at::Tensor> &tensors) {
+void save_safetensors(const std::string &path, const std::map<std::string, Tensor> &tensors) {
   // The spec walks tensors in sorted-key order with contiguous data_offsets.
-  std::vector<std::pair<std::string, at::Tensor>> items(tensors.begin(), tensors.end());
+  std::vector<std::pair<std::string, Tensor>> items(tensors.begin(), tensors.end());
   for (auto &[key, tensor] : items) tensor = tensor.contiguous();
   nlohmann::json header = nlohmann::json::object();
   header["__metadata__"] = {{"format", "pt"}};

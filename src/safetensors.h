@@ -8,13 +8,13 @@
 #include <unordered_map>
 #include <vector>
 
-#include <torch/torch.h>
+#include "tensor.h"
 
 namespace draw {
 
 struct SafeTensor {
   std::string key;
-  at::ScalarType dtype;
+  DType dtype;
   std::vector<int64_t> shape;
   size_t offset;  // byte offset from the start of the data section
   size_t nbytes;
@@ -36,8 +36,8 @@ class SafeFile {
   const SafeTensor *find(const std::string &key) const;
 
   // A zero-copy view over the mapping. The returned tensor keeps the mapping alive
-  // through its deleter, so it outlives *this.
-  at::Tensor load(const std::string &key) const;
+  // through its storage handle, so it outlives *this.
+  Tensor load(const std::string &key) const;
 
   // The `{layer}.comfy_quant` U8 blob decoded as a string (it is JSON). nullopt when the
   // layer has no quant marker, which is how a plain bf16 layer is told apart.
@@ -61,6 +61,6 @@ class SafeFile {
 };
 
 /** The write side of the format, for `draw dump`'s alignment artifacts. */
-void save_safetensors(const std::string &path, const std::map<std::string, at::Tensor> &tensors);
+void save_safetensors(const std::string &path, const std::map<std::string, Tensor> &tensors);
 
 }  // namespace draw
