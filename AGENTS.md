@@ -130,6 +130,7 @@ mv_out 搜索前缀跟图内容走、落盘名带 `_2step`。
 | cudnn-frontend | v1.26.0 | NVIDIA/cudnn-frontend (Apache-2.0) | 35fd7b0（= pytorch 2.14 submodule pin；头库，cudnn_sdpa.cpp 与 conv.cpp 专用） |
 | flash-attention（ATen flash SDPA vendor）| 14c3779 | Dao-AILab/flash-attention (BSD-3) | = pytorch v2.14.0 third_party pin；third_party/flash-attn（见 NOTICE）|
 | mem-eff-attention（ATen mem_eff SDPA vendor）| v2.14.0 | pytorch aten 子树（Meta BSD-style）| = pytorch v2.14.0 tag 2b3ec348（= venv214 wheel 08187d9e 的 transformers 子树，git diff 为空）；third_party/mem-eff-attn（见 NOTICE）|
+| avx_mathfun（CPU normal_fill 的 AVX2 sincos/log 多项式）| v2.14.0 | Giovanni Garberoglio 的 sse_mathfun AVX 移植（zlib，头内带许可文本）| = pytorch v2.14.0 的同文件未改动拷贝；third_party/avx-mathfun（见 NOTICE）——ATen 的 AVX2 构建在 CPU randn 的 Box-Muller 段用它而非 libm，位级复刻必须同源 |
 | cutlass（flash + mem_eff 共用）| v4.6.1 | NVIDIA/cutlass (BSD-3/Apache-2.0) | e05f953a（= pytorch v2.14.0 pin；tools/fetch-cutlass-flash.sh，非 git 入库）|
 
 comfy-kitchen vendor 说明：只拷了 SAGE attention 的 `.cu/.cuh`（`sage_attention/` 全量 +
@@ -725,7 +726,12 @@ GEMM 序列不变故位级安全），峰值 <3GB；DiT 相 int8 6.9GB 常驻；
   batch_norm eval，调用点接线与留 ATen 清单见 docs/de-libtorch.md §十四），默认直连；
   `DRAW_OPS_CONV`（第八轮的 conv 族 cuDNN backend-API 直连：qwen/flux2 两 VAE 全部
   conv2d + vision PatchEmbed conv3d，调用形态复刻规则与普查表见 docs/de-libtorch.md
-  §十五），默认直连。
+  §十五），默认直连；`DRAW_OPS_UPSAMPLE`（第九轮的 upsample gather 族：nearest_exact2d
+  + nearest2d 的 CUDA gather 核 + bicubic2d 恒等形态，见 docs/de-libtorch.md §十六），
+  默认直连；`DRAW_OPS_POOL`（第九轮的 CPU 平均池化族：_adaptive_avg_pool2d 的
+  CL/NCHW 两路 + avg_pool2d (2,2) 形态，见 §十六），默认直连；`DRAW_OPS_RNG`（第九轮
+  的 RNG 族：CUDA philox randn + CPU MT19937 normal_fill，generator 本体留 ATen，
+  见 §十六），默认直连。
 - **直连 cuDNN conv 必须复刻 ATen 的 v8 walk**（判例 conv.cpp）：`_convolution` 的
   Cudnn 分支逐句（suggest_memory_format → input.contiguous(mf) → cudnn_convolution 的
   mf 布局输出 + weight.contiguous(mf) → **bias 是 conv 后的广播加**，cuDNN conv 不带

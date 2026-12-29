@@ -690,3 +690,53 @@ flag：`DRAW_OPS_CONV=0` 强制回 ATen 路径（生产逃生口，逐次读 env
 
 留 ATen 登记：conv 的伴生链不重做（group_norm/batch_norm 第七轮已直连）；conv 后的 bias
 广播加与 flux2 bn 的 z*s+m 通道广播留 ATen elementwise（第六轮登记的形状）。
+
+## 十六、upsample / pooling / RNG 三小族（第九轮，2026-12-29）
+
+调用点普查（grep `at::upsample|at::_adaptive_avg_pool2d|at::avg_pool2d|at::randn|Generator`，
+src/*.cpp）+ 可达性判定（沿 o1_prepare_ref 的恒等守卫与 qwen ISTTP 守卫）：
+
+| 调用点 | 位置 | 设备/dtype | 锚链 | 决策 |
+|---|---|---|---|---|
+| `_upsample_nearest_exact2d`（qwen decode dec_resample_chain，分条后每 strip 一次） | qwen_vae.cpp | CUDA bf16 NCHW | qwen t2i/i2i 锚 | **自写 gather 核接管** |
+| `upsample_nearest2d`（flux2 strip_fn，scale=2） | flux2_vae.cpp | CUDA fp16 CL | flux3 dev/base t2i/i2i 锚 | **自写 gather 核接管** |
+| `upsample_bilinear2d`（vision_preprocess 尺寸守卫内） | vision.cpp | CUDA fp32 | **不在锚链**（锚参考图 32 对齐且在像素预算内 → h_bar==h → 跳过；o1 ViT 路同样跳过） | 留 ATen 登记 |
+| `_upsample_lanczos2d_aa`（flux3_lanczos：flux3 i2i ReferenceMultiLatent 1MP + o1 i2i ViT 384 路共用） | pipeline.cpp | CPU fp32 | **在锚链上** | **硬骨头登记留 ATen**（任务书授权的后置；CPU lanczos 权重考古是独立一轮的量） |
+| `upsample_bicubic2d`（o1_resize_tensor 32-patch 流） | pipeline_o1.cpp | CPU fp32 | o1 i2i 锚（**恒等形态**——ISTTP 4MP 恒等守卫使其唯一可达形态是 same-size） | **恒等形态接管**（ATen CUDA 核自身有 same-size copy 特例；CPU 核退化为零偏移 tap，锚上已验位恒等——claim 就是 copy） |
+| `_adaptive_avg_pool2d`（flux3 i2i ISTTP "area"） | pipeline_flux3.cpp | CPU fp32 CL 视图 | flux3 dev/base i2i 锚（恒等形态） | **自写 CPU 核接管**（CL/NCHW 两路） |
+| `avg_pool2d(t,2,2)`（o1 resize_tensor 预减半 while 循环） | pipeline_o1.cpp | CPU fp32 NCHW | **不可达**（min-dim ≥ 4096 才触发，恒等守卫已挡 2048² 以外的 ref） | **自写 CPU 核接管**（本轮任务书点名；形态 (2,2)/(2,2) 无 pad） |
+| `at::randn` CPU（prepare_noise，全族初始噪声） | sampler.cpp make_noise | CPU fp32 MT19937 | 全部锚 | **自写 normal_fill 接管**（含 avx_mathfun vendor，见下） |
+| `at::randn` CUDA（default_noise_sampler 每步噪声） | sampler.cpp sample_lcm | CUDA fp32 Philox | o1 t2i/i2i 锚（28 步 LCM 每步 12.6M） | **自写 philox 核接管** |
+| `at::randn` ×2（dump 工具 cmd_dump_dit/cmd_dump_vae 的输入噪声） | main.cpp | CPU fp32 | fixture 重生成路径 | 接管（manual_seed 留 ATen，randn 走 rng_randn_cpu） |
+
+### 位级考古结论（ATen v2.14.0 源码，逐函数钉死）
+
+| 算子 | ATen 源 | 契约 |
+|---|---|---|
+| nearest/nearest exact 2D | UpSampleNearest2d.cu + UpSample.cuh | **纯 gather，位级 = 索引映射**。scale 在宿主算成 float（`compute_scales_value<float>`：无显式 scales → `(float)src/dst`）；exact 核 `min(floorf((dst+0.5f)*scale), in-1)`、legacy 核 `min(floorf(dst*scale), in-1)`（"buggy OpenCV" BC 形态，flux2 走的就是它）；`h1==h2 ? h2 : fn(...)` 同尺寸捷径；输出 = `empty(sizes, options.memory_format(input.suggest_memory_format()))`（structured meta）；NHWC gather 的门 = suggest==CL ∧ channels≥4 ∧ 输出 CL-contig，否则 NCHW gather，各自先 `input.contiguous(mf)`；同尺寸在 launch 前直接 `output.copy_(input)` |
+| _adaptive_avg_pool2d CPU | AdaptiveAveragePooling.cpp + cpu/AdaptiveAvgPoolKernel.cpp | 输出 `resize_({n,c,oh,ow}, suggest_memory_format(input))`（flux3 的 HWC permute 输入 → CL 输出，下游 lanczos 看到同布局）；窗口界纯整数（AdaptivePooling.h：start=`(a/b)*c+((a%b)*c)/b`、end=`1+((a+1)*c-1)/b`）；NCHW 核 = 按行主序 fp32 顺序累加，**存 `sum/kh/kw` 两次除**；CL 核 = 每 (oh,ow) 输出像素整通道车道一次清零/累加，**除法两副面孔：channels%8==0 的向量化车道除 `kh*kw` 一次，尾部车道 `/kh/kw` 两次**——同一核内两种舍入，逐字复刻（C=3 生产形态全走尾部，位级同 NCHW） |
+| avg_pool2d CPU (2,2) | AveragePool2d.cpp + cpu/AvgPoolKernel.cpp contiguous 路 | 输出 NCHW contiguous（meta 的 memory_format(suggest)）；窗口界先 min 后 clamp，`pool_size` 取 clamp 前的窗口面积（count_include_pad；stride==kernel 时恒 4）；顺序 fp32 累加；**存 `0 + scalar_t(sum/divide_factor)`**（ATen 的零初始化 + `+=` 把 -0 平均翻成 +0，逐字保留） |
+| randn CUDA fp32 | cuda/DistributionTemplates.h normal_kernel → normal_and_transform(float4) → distribution_nullary_kernel | unroll=4；`calc_execution_policy`：block=256，grid.x=min(SMs·(maxThreadsPerMultiProcessor/256), ceil(numel/256))，**counter_offset = ((numel-1)/(block·grid·4)+1)·4**（`philox_cuda_state(counter_offset)` 推进——下一次 randn 的起点）；核 = `curand_init(seed, idx, offset)` 逐线程 + grid-stride `block·grid·4`，每次迭代一个 `curand_normal4`，分量 ii 写 `linear_index + block·grid·ii`，`transformation::normal` 对 mean=0/std=1 是恒等（`rand*1+0`）。curand 设备函数来自与 libtorch 构建同款的 12.6 toolkit 头 → 同状态同位 |
+| randn CPU fp32 | cpu/DistributionTemplates.h normal_kernel → normal_fill<float>（numel≥16 contiguous） | **两遍**：先 `uniform_real<float>(random() & 0xFFFFFF) · 2⁻²⁴` 顺序填满（MT19937 引擎，at::mt19937 标准 MT19937 蒸炼），再逐 16 块**就地 Box-Muller**：`u1=1-data[j], u2=data[j+8]`，`radius=sqrt(-2·log(u1))`，`theta=2pi·u2`，`fma(radius·sincos, std, mean)`——**AVX2 构建用 avx_mathfun 的 log256_ps/sincos256_ps 多项式逼近，不是 libm**（本机 Xeon E5-2696 v3：AVX2 有/AVX512 无 → ATen 运行时恰派 AVX2 构建）；`size%16≠0` 尾块**重抽最后 16 个 fresh uniform 再 Box-Muller**（多消耗 16 个随机数）。generator（at::mt19937、CPUGeneratorImpl、mutex）留 ATen，只接管数字生产 |
+
+### 实现
+
+- `src/upsample.{h,cpp}`（draw_ops：guard/逃生口/路由计数，walk 逐句镜像 upsample_nearest2d_out_cuda_template）+ `src/pool.{h,cpp}`（CPU 核 verbatim 转录 AdaptiveAvgPoolKernel/AvgPoolKernel，含 at::parallel_for 粒度）+ `src/rng.{h,cpp}`（宿主 calc_execution_policy 复刻 + CPU normal_fill）+ `src/kernels.cu` 两段新核（nearest gather 的 NCHW/NHWC 两形态 × 2/4 字节元素；philox `rng_normal_f32_kernel`）。flag **`DRAW_OPS_UPSAMPLE=0` / `DRAW_OPS_POOL=0` / `DRAW_OPS_RNG=0`**（逐次读 env，各自全族回 ATen）。
+- **avx_mathfun vendor**（B 档判例，`third_party/avx-mathfun`，zlib 许可随头）：pytorch v2.14.0 的 `aten/src/ATen/native/cpu/avx_mathfun.h` 未改动拷贝 + NOTICE。rng.cpp 以 CPU_CAPABILITY_AVX2 + -mavx2 -mfma 编译（仅该 TU；CMake 源文件属性），运行时仍按 `__builtin_cpu_supports("avx2"/"fma")` 分派——镜像 ATen 的 capability dispatch；非 x86/无 AVX2 落 libm 标量路径（对应 ATen 的 DEFAULT 构建）。
+- RNG 的 generator 状态本体（seeding、philox offset 记账、mutex）**留 ATen**（CUDAGeneratorImpl/CPUGeneratorImpl）——本族迁移的是数字生产核，不是生成器。capture 路径不 claim（graph 内的指针形态 philox state 回退 ATen；生产 randn 不在捕获区）。
+
+### 留 ATen 登记（如实报告）
+
+- **lanczos_aa**（`_upsample_lanczos2d_aa`，flux3_lanczos）：在 flux3 i2i 与 o1 i2i 锚链上（任务书点名唯一的硬骨头），CPU 权重考古独立成轮，本轮登记后置；e2e 由同一 ATen 路径逐位构造保证。qwen 侧 ISTTP 的 lanczos 模式维持既有恒等守卫（非 4MP 直接拒绝）。
+- **upsample_bilinear2d**（vision.cpp）：不在锚链（32 对齐 + 像素预算内的参考图跳过 resize；守卫已在），生产可达（非对齐 ref）但冷路径，登记后置。
+- avg_pool2d 的生产不可达性如上表；接管是任务书点名 + 防未来守卫放宽。
+
+### 验收（三件套 + 性能）
+
+- A/B：test_quant 6 用例 **91 断言位级**——nearest 两族（qwen strip bf16 NCHW 两形态、flux2 CL fp16、fp32、same-size 捷径、**非整数 scale 索引数学**（exact 与 legacy 映射在此不同，两侧各自逐位）、CPU 回落）；bicubic 恒等（got==x 恒等断言 + 变尺寸回落 + 逃生口）；adaptive（CL 恒等、一般 CL 窗宽 1-2、**channels=8 vs 3 的 vec/尾除法分叉**（窗宽 3-4 时 `kh*kw` 一次除与 `/kh/kw` 两次除位级不同——断言钉住两路）、NCHW n=2 升/降、CUDA 回落）；avg_pool2d（1024²、奇数边、非 claim 形态回落）；rng CPU（4 seed × 5 形状含 1000 尾块重抽与 16 边界、**generator 状态连续性**（我的 fill 之后同一 generator 接 at::randn 与两连 ATen 逐位同——钉死 uniform 消耗数）、<16 回落）；rng CUDA（两 seed 的 LCM 形状、**offset 推进序列**（同 generator 二连抽 = ATen 二连抽逐位——钉死 counter_offset 公式）、grid 钳制小形状、空形状回落）。路由计数与三旗逃生口逐项钉死。
+- memcheck：白名单扩 `up_nearest2d*`/`up_bicubic2d_identity*`/`rng_randn_cuda*`，**30 用例 0 error**。
+- e2e：`make check` 四线全绿（unit 21 套件 / **e2e 6 锚逐字节**（qwen t2i/i2i、flux3 dev t2i/i2i、base t2i/i2i、o1 t2i/i2i——nearest/pool/RNG 三族全部在链上）/ memcheck 0 error / lint 0 告警）。
+- 逃生口：qwen 25 步 gen 三跑（default / `DRAW_OPS_UPSAMPLE=0 DRAW_OPS_POOL=0 DRAW_OPS_RNG=0` / default）PNG 同 md5 `cb513759…`（= 生产锚自身，1.42/1.44/1.44 s/it）；flux3 dev 双跑 on/off 同 md5 `cb737a59…`（0.68/0.68 s/it，vae 1406/1414 ms）；o1 双跑 on/off 同 md5 `0ef38c24…`（0.91/0.91 s/it——每步 12.6M 的 philox randn 在本轮核上无回退）。
+- 性能：qwen txt2img **1.42-1.44 s/it**（基线 1.44）、te 2168-2211 ms（基线 2255）、vae 1221-1227 ms（基线带 1198-1356）；bench op 表见 `make bench` 复跑记录（噪声带内）。
+
+留 ATen 面（本轮后）：lanczos_aa、vision bilinear、kitchen_gn 内部链、vae_rms_norm 尾链、creation/layout 底座族、CPU 面（PNG/tokenizer）——与 §一 分类账同步。
