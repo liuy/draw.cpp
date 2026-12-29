@@ -1,0 +1,39 @@
+mem_eff_attention vendor for the de-libtorch mem-efficient SDPA round
+(docs/de-libtorch.md sections 5/9/12).
+Upstream: pytorch's aten/src/ATen/native/transformers/cuda/mem_eff_attention
+          (vendored by pytorch from xformers, MIT; this subtree carries the
+          Meta BSD-style header - LICENSE is pytorch's).
+Commit:   v2.14.0 tag 2b3ec348 (= the wheel under venv214, built from pytorch
+          08187d9e which is one test-only commit earlier; the whole
+          transformers subtree is identical between them, verified by
+          `git diff 08187d9e v2.14.0 -- aten/src/ATen/native/transformers`
+          being empty).
+License:  pytorch's (see LICENSE).
+Only the forward cutlassF kernels the segment-by-backend census
+(docs/de-libtorch.md section 9) reaches on this GPU are vendored - three
+auto-generated instantiation files plus their header closure (the dispatch
+in cutlassF.h lists them first for cc 80..121):
+  fmha_cutlassF_f32_aligned_64x128_rf_sm80    TE 8B/4B + fp32 vision tower
+  fmha_cutlassF_bf16_aligned_64x128_rf_sm80   qwen DiT short-text (tril bias)
+  fmha_cutlassF_bf16_aligned_32x128_gmem_sm80 qwen VAE (head_dim 768/1152)
+  fmha_cutlassF_f16_aligned_32x128_gmem_sm80  flux2 VAE (head_dim 512)
+Each file also carries the 64x64_rf / other-arch instantiations the generator
+emitted - the arch guards turn those into printf stubs at compute_86, exactly
+as in the wheel's sm_86 cubins. Backward (cutlassB_*), notaligned, and
+dropout files are not vendored (the claim gate stands down on those).
+Files are unmodified; the include prefix
+<ATen/native/transformers/cuda/mem_eff_attention/...> is preserved so the
+.cu files compile against this root as-is. The host-side dispatch (ATen's
+aten/src/ATen/native/transformers/cuda/attention.cu
+_scaled_dot_product_efficient_attention -> _efficient_attention_forward
+launchKernel + dispatch_cutlassF) is transcribed into src/sdpa_memeff.cpp /
+src/sdpa_memeff_kernels.cu with the dispatch narrowed to these
+instantiations. Compilation happens out-of-band in CMakeLists.txt
+(MEMEFF_NVCC/MEMEFF_FLAGS), replicating the torch 2.14.0+cu126 wheel's
+flags (mem_eff gets no flash-style per-target defines - the only per-file
+define is TORCH_ASSERT_NO_OPERATORS; USE_MEM_EFF_ATTENTION and the
+CUTLASS_ENABLE_*/CUTE_SM90_* directory defines are unused by this subtree,
+verified by grep and by the SASS comparison). The required cutlass headers
+are the pytorch pin v4.6.1 (tools/fetch-cutlass-flash.sh,
+third_party/cutlass-flash) - the same pin torch_cuda compiles these files
+against, and not the v3.7.0 tree this repo's cutlass_gemm.cu uses.

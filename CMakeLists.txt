@@ -176,6 +176,84 @@ add_custom_command(OUTPUT ${FLASH_ARCHIVE}
   VERBATIM)
 add_custom_target(flash_attn ALL DEPENDS ${FLASH_ARCHIVE})
 
+# The ATen mem-efficient-attention vendor (de-libtorch round 5, pytorch's own
+# aten mem_eff_attention subtree, see third_party/mem-eff-attn/NOTICE): the
+# three kernel instantiation files the segment-by-backend census
+# (docs/de-libtorch.md section 9) reaches on this GPU plus their header
+# closure. The kernel .cu files must reproduce the wheel's SASS exactly, so
+# they get the torch 2.14.0+cu126 flag set (same archaeology as FLASH_FLAGS,
+# minus the four flash-only defines) - mem_eff's per-file define from
+# caffe2/CMakeLists.txt:911-912 is TORCH_ASSERT_NO_OPERATORS only
+# (USE_MEM_EFF_ATTENTION at 1139-1141 is torch_cuda target-wide and unused by
+# this subtree), verified by cuobjdump -sass against the wheel's sm_86
+# mem_eff cubins (function lists and full instruction streams byte-identical;
+# sm_89 runs the sm_86 cubin like the reference does). The cutlass headers
+# are the same pytorch pin v4.6.1 tree flash uses (third_party/cutlass-flash)
+# - never the v3.7.0 tree cutlass_gemm.cu uses. Our host transcription
+# src/sdpa_memeff_kernels.cu compiles with the same flag set but -std=c++20
+# and without TORCH_ASSERT_NO_OPERATORS (it includes torch/torch.h, which
+# that define #errors on; the SASS parity requirement only binds the vendored
+# kernel objects, and this file emits no device code of its own beyond the
+# launch stubs).
+set(MEMEFF_ATTN_ROOT ${CMAKE_SOURCE_DIR}/third_party/mem-eff-attn)
+set(MEMEFF_CUTLASS ${CMAKE_SOURCE_DIR}/third_party/cutlass-flash/include)
+set(MEMEFF_TORCH_INCLUDES ${TORCH_INCLUDE_DIRS})
+list(TRANSFORM MEMEFF_TORCH_INCLUDES PREPEND "-I")
+set(MEMEFF_NVCC "${CUDAToolkit_NVCC_EXECUTABLE}")
+set(MEMEFF_FLAGS
+  -O3 -DNDEBUG
+  -DLIBCUDACXX_ENABLE_SIMPLIFIED_COMPLEX_OPERATIONS
+  -DONNX_NAMESPACE=onnx_torch
+  -gencode arch=compute_86,code=sm_86
+  -Xcudafe --diag_suppress=cc_clobber_ignored,--diag_suppress=field_without_dll_interface,--diag_suppress=base_class_has_different_dll_interface,--diag_suppress=dll_interface_conflict_none_assumed,--diag_suppress=dll_interface_conflict_dllexport_assumed,--diag_suppress=bad_friend_decl
+  --expt-relaxed-constexpr --expt-extended-lambda
+  -Wno-deprecated-gpu-targets
+  -DCUB_WRAPPED_NAMESPACE=at_cuda_detail
+  -DDISABLE_CUSPARSE_DEPRECATED
+  -DCUDA_HAS_FP16=1
+  -D__CUDA_NO_HALF_OPERATORS__
+  -D__CUDA_NO_HALF_CONVERSIONS__
+  -D__CUDA_NO_HALF2_OPERATORS__
+  -D__CUDA_NO_BFLOAT16_CONVERSIONS__
+  -DC10_NODEPRECATED
+  -I${MEMEFF_ATTN_ROOT}
+  -I${MEMEFF_CUTLASS}
+  ${MEMEFF_TORCH_INCLUDES})
+file(GLOB MEMEFF_HEADERS CONFIGURE_DEPENDS
+  ${MEMEFF_ATTN_ROOT}/ATen/native/transformers/cuda/mem_eff_attention/*.h
+  ${MEMEFF_ATTN_ROOT}/ATen/native/transformers/cuda/mem_eff_attention/*/*.h)
+set(MEMEFF_CU
+  cutlassF_bf16_aligned.cu
+  cutlassF_f16_aligned.cu
+  cutlassF_f32_aligned.cu)
+set(MEMEFF_KERNEL_DIR ${MEMEFF_ATTN_ROOT}/ATen/native/transformers/cuda/mem_eff_attention/kernels)
+set(MEMEFF_OBJS)
+foreach(src ${MEMEFF_CU})
+  get_filename_component(obj ${src} NAME_WE)
+  set(obj ${CMAKE_BINARY_DIR}/mem_eff/${obj}.o)
+  add_custom_command(OUTPUT ${obj}
+    COMMAND ${CMAKE_COMMAND} -E make_directory ${CMAKE_BINARY_DIR}/mem_eff
+    COMMAND ${MEMEFF_NVCC} ${MEMEFF_FLAGS} -DTORCH_ASSERT_NO_OPERATORS -c ${MEMEFF_KERNEL_DIR}/${src} -o ${obj}
+    DEPENDS ${MEMEFF_KERNEL_DIR}/${src} ${MEMEFF_HEADERS}
+    VERBATIM)
+  list(APPEND MEMEFF_OBJS ${obj})
+endforeach()
+set(MEMEFF_HOST_OBJ ${CMAKE_BINARY_DIR}/mem_eff/sdpa_memeff_kernels.o)
+add_custom_command(OUTPUT ${MEMEFF_HOST_OBJ}
+  COMMAND ${CMAKE_COMMAND} -E make_directory ${CMAKE_BINARY_DIR}/mem_eff
+  COMMAND ${MEMEFF_NVCC} ${MEMEFF_FLAGS} -std=c++20
+          -I${CMAKE_SOURCE_DIR}/src
+          -c ${CMAKE_SOURCE_DIR}/src/sdpa_memeff_kernels.cu -o ${MEMEFF_HOST_OBJ}
+  DEPENDS ${CMAKE_SOURCE_DIR}/src/sdpa_memeff_kernels.cu ${CMAKE_SOURCE_DIR}/src/sdpa_memeff.h ${MEMEFF_HEADERS}
+  VERBATIM)
+list(APPEND MEMEFF_OBJS ${MEMEFF_HOST_OBJ})
+set(MEMEFF_ARCHIVE ${CMAKE_BINARY_DIR}/libmem_eff.a)
+add_custom_command(OUTPUT ${MEMEFF_ARCHIVE}
+  COMMAND ar rcs ${MEMEFF_ARCHIVE} ${MEMEFF_OBJS}
+  DEPENDS ${MEMEFF_OBJS}
+  VERBATIM)
+add_custom_target(mem_eff ALL DEPENDS ${MEMEFF_ARCHIVE})
+
 # Layered static libraries, L0..L4 with strictly downward dependencies (each layer links
 # only lower layers; no cycles). The layer split replaces the single draw_core so each
 # test binary links its own closure: a static archive contributes only the objects the
@@ -236,9 +314,10 @@ add_library(draw_ops STATIC
   src/lt.cpp
   src/cudnn_sdpa.cpp
   src/sdpa_flash.cpp
+  src/sdpa_memeff.cpp
   src/kernels.cu
   src/cutlass_gemm.cu)
-add_dependencies(draw_ops kitchen_sage flash_attn)
+add_dependencies(draw_ops kitchen_sage flash_attn mem_eff)
 set_target_properties(draw_ops PROPERTIES CUDA_ARCHITECTURES "61;89")
 # cutlass_gemm.cu instantiates only the sm80-path int8 kernels sm89 runs; building
 # them for sm_61 fails (OpClassTensorOp needs sm_75+) and buys nothing.
@@ -259,7 +338,7 @@ target_include_directories(draw_ops PUBLIC
   ${CMAKE_SOURCE_DIR}/third_party/cutlass/include
   ${CMAKE_SOURCE_DIR}/third_party/cutlass_extensions
   ${CUDAToolkit_INCLUDE_DIRS})
-target_link_libraries(draw_ops PUBLIC draw_base ${KITCHEN_ARCHIVE} ${FLASH_ARCHIVE} CUDA::cublas CUDA::cublasLt
+target_link_libraries(draw_ops PUBLIC draw_base ${KITCHEN_ARCHIVE} ${FLASH_ARCHIVE} ${MEMEFF_ARCHIVE} CUDA::cublas CUDA::cublasLt
   ${CMAKE_SOURCE_DIR}/third_party/libtorch/lib/libcudnn.so.9)
 
 # L2: shared model towers - the Qwen3-VL TE (qwen + flux3 families) and the vision

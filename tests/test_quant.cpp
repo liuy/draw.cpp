@@ -1,6 +1,7 @@
 // Step 3: the int8 convrot core, checked against comfy_kitchen's eager backend
 // (tests/fixtures/quant.safetensors, produced by tools/align/dump_quant.py).
 #include <algorithm>
+#include <limits>
 #include <string>
 #include <utility>
 #include <vector>
@@ -18,6 +19,7 @@
 #include "quant.h"
 #include "safetensors.h"
 #include "sdpa_flash.h"
+#include "sdpa_memeff.h"
 
 namespace {
 
@@ -1248,6 +1250,271 @@ TEST_CASE("sdpa_flash is bitwise at::SDPA's flash branch at the census shapes") 
   }
 
   const draw::SdpaFlashRouteStats after = draw::sdpa_flash_route_stats();
+  CHECK_EQ(after.direct - before.direct, direct_calls + 1);
+  CHECK_EQ(after.fallback - before.fallback, fallback_calls);
+}
+
+// The mem-efficient vendor round (de-libtorch round 5): sdpa_memeff claims the
+// segments the census (docs/de-libtorch.md section 9) lands on mem-efficient -
+// the fp32 TE layers (GQA + the float causal/pad bias), the fp32 vision tower,
+// the qwen DiT short masked text segments (<128K, the global-order branch),
+// and the VAE mid blocks whose head_dim (768/1152/512) only the gmem kernels
+// take. The reference arm pins efficient as the only backend - where both the
+// comfy priority and the global default order land these shapes; the vendored
+// kernels are SASS-identical to libtorch_cuda.so's sm_86 mem_eff cubins, so
+// the got arm replays the reference bit for bit.
+TEST_CASE("sdpa_memeff is bitwise at::SDPA's mem-efficient branch at the census shapes") {
+  if (!at::cuda::is_available()) return;
+  const int64_t seed = 7;
+  const draw::SdpaMemeffRouteStats before = draw::sdpa_memeff_route_stats();
+  long direct_calls = 0;
+
+  const auto bshd = [&](std::initializer_list<int64_t> shape, at::ScalarType dt, int64_t s) {
+    return randn_cuda(shape, dt, s);
+  };
+  const auto permuted = [](const at::Tensor &t) { return t.permute({0, 2, 1, 3}); };
+  const auto me_ref = [&](const at::Tensor &q, const at::Tensor &k, const at::Tensor &v,
+                          const std::optional<at::Tensor> &mask, bool gqa) {
+    at::globalContext().setSDPPriorityOrder({2});  // efficient only
+    at::Tensor o = at::scaled_dot_product_attention(q, k, v, mask, 0.0, false, std::nullopt, gqa);
+    at::globalContext().setSDPPriorityOrder({1, 2, 0, 3, 4});
+    return o;
+  };
+  // te.cpp's mask (llama.py:937): float causal bias at finfo.min/4 above the
+  // diagonal, plus bias on the pad-key columns for every query row.
+  const auto te_mask = [&](int64_t total, int64_t pads) {
+    const float bias = std::numeric_limits<float>::lowest() / 4.0f;
+    at::Tensor m = at::full({total, total}, bias,
+                            at::TensorOptions().dtype(at::kFloat).device(at::kCUDA))
+                       .triu(1);
+    if (pads > 0) {
+      std::vector<float> padv(static_cast<size_t>(total), 0.0f);
+      for (int64_t i = total - pads; i < total; i++) padv[static_cast<size_t>(i)] = bias;
+      m = m + at::tensor(padv, at::TensorOptions().device(at::kCUDA)).unsqueeze(0);
+    }
+    return m;
+  };
+  // qwen_dit.cpp segment_mask: ones bool tril (queries x keys).
+  const auto tril_mask = [&](int64_t rows, int64_t keys) {
+    return at::ones({rows, keys}, at::TensorOptions().dtype(at::kBool).device(at::kCUDA)).tril();
+  };
+
+  // te.cpp's layer attention: fp32 GQA 32/8, (1, total, H, D) view transposed
+  // to (1, H, total, D) - fmha_cutlassF_f32_aligned_64x128_rf_sm80. The three
+  // two-prompt lengths of the 8B encoder, pads included on the pos form.
+  for (const auto &shape : {std::pair<int64_t, int64_t>{52, 6}, {58, 22}, {32, 0}}) {
+    const int64_t total = shape.first, pads = shape.second;
+    at::Tensor q = bshd({1, total, 32, 128}, at::kFloat, seed).transpose(1, 2);
+    at::Tensor k = bshd({1, total, 8, 128}, at::kFloat, seed + 1).transpose(1, 2);
+    at::Tensor v = bshd({1, total, 8, 128}, at::kFloat, seed + 2).transpose(1, 2);
+    at::Tensor mask = te_mask(total, pads);
+    CAPTURE(total);
+    at::Tensor want = me_ref(q, k, v, mask, true);
+    at::Tensor got = draw::sdpa_memeff(q, k, v, mask, 0.0, false, std::nullopt, true);
+    CHECK(at::equal(got, want));
+    direct_calls++;
+  }
+  // flux3 TE 4B's layer attention: 80 tokens, same GQA form, fewer pads.
+  {
+    at::Tensor q = bshd({1, 80, 32, 128}, at::kFloat, seed).transpose(1, 2);
+    at::Tensor k = bshd({1, 80, 8, 128}, at::kFloat, seed + 1).transpose(1, 2);
+    at::Tensor v = bshd({1, 80, 8, 128}, at::kFloat, seed + 2).transpose(1, 2);
+    at::Tensor mask = te_mask(80, 20);
+    at::Tensor want = me_ref(q, k, v, mask, true);
+    at::Tensor got = draw::sdpa_memeff(q, k, v, mask, 0.0, false, std::nullopt, true);
+    CHECK(at::equal(got, want));
+    direct_calls++;
+  }
+  // vision.cpp's fp32 tower: (T, H, D) -> (H, T, D) -> (1, H, T, D), head_dim
+  // 80, no mask - the f32 rf kernel at a non-128 head dim.
+  {
+    at::Tensor q = bshd({1028, 16, 80}, at::kFloat, seed).transpose(0, 1).unsqueeze(0);
+    at::Tensor k = bshd({1028, 16, 80}, at::kFloat, seed + 1).transpose(0, 1).unsqueeze(0);
+    at::Tensor v = bshd({1028, 16, 80}, at::kFloat, seed + 2).transpose(0, 1).unsqueeze(0);
+    at::Tensor want = me_ref(q, k, v, std::nullopt, false);
+    at::Tensor got = draw::sdpa_memeff(q, k, v, std::nullopt, 0.0, false, std::nullopt, false);
+    CHECK(at::equal(got, want));
+    direct_calls++;
+  }
+  // qwen_dit.cpp's short text segments: bf16 + bool tril, the <128K
+  // global-order branch - fmha_cutlassF_bf16_aligned_64x128_rf_sm80. The 18
+  // square form exercises preprocess_mask's pad-to-8 (stride 18 % 8 != 0);
+  // the 8x24 slot form is already aligned.
+  {
+    at::Tensor q = permuted(bshd({1, 18, 32, 128}, at::kBFloat16, seed));
+    at::Tensor k = permuted(bshd({1, 18, 32, 128}, at::kBFloat16, seed + 1));
+    at::Tensor v = permuted(bshd({1, 18, 32, 128}, at::kBFloat16, seed + 2));
+    at::Tensor mask = tril_mask(18, 18).reshape({1, 1, 18, 18});
+    at::Tensor want = me_ref(q, k, v, mask, false);
+    at::Tensor got = draw::sdpa_memeff(q, k, v, mask, 0.0, false, std::nullopt, false);
+    CHECK(at::equal(got, want));
+    direct_calls++;
+  }
+  {
+    at::Tensor q = permuted(bshd({1, 8, 32, 128}, at::kBFloat16, seed));
+    at::Tensor k = permuted(bshd({1, 24, 32, 128}, at::kBFloat16, seed + 1));
+    at::Tensor v = permuted(bshd({1, 24, 32, 128}, at::kBFloat16, seed + 2));
+    at::Tensor mask = tril_mask(8, 24).reshape({1, 1, 8, 24});
+    at::Tensor want = me_ref(q, k, v, mask, false);
+    at::Tensor got = draw::sdpa_memeff(q, k, v, mask, 0.0, false, std::nullopt, false);
+    CHECK(at::equal(got, want));
+    direct_calls++;
+  }
+  // qwen_vae.cpp's mid-block attention: (b, 1, hw, c) contiguous heads, bf16,
+  // head_dim past every rf kernel's kMaxK -
+  // fmha_cutlassF_bf16_aligned_32x128_gmem_sm80 (kMaxK 65536). 1024² runs the
+  // mids at hw 4096; enc c=768, dec c=1152.
+  for (const int64_t c : {int64_t(768), int64_t(1152)}) {
+    at::Tensor q = bshd({1, 1, 4096, c}, at::kBFloat16, seed);
+    at::Tensor k = bshd({1, 1, 4096, c}, at::kBFloat16, seed + 1);
+    at::Tensor v = bshd({1, 1, 4096, c}, at::kBFloat16, seed + 2);
+    CAPTURE(c);
+    at::Tensor want = me_ref(q, k, v, std::nullopt, false);
+    at::Tensor got = draw::sdpa_memeff(q, k, v, std::nullopt, 0.0, false, std::nullopt, false);
+    CHECK(at::equal(got, want));
+    direct_calls++;
+  }
+  // flux2_vae.cpp's attn_block: fp16, head_dim 512, hw 16384 for the 1024²
+  // untiled t2i form - fmha_cutlassF_f16_aligned_32x128_gmem_sm80.
+  {
+    at::Tensor q = bshd({1, 1, 16384, 512}, at::kHalf, seed);
+    at::Tensor k = bshd({1, 1, 16384, 512}, at::kHalf, seed + 1);
+    at::Tensor v = bshd({1, 1, 16384, 512}, at::kHalf, seed + 2);
+    at::Tensor want = me_ref(q, k, v, std::nullopt, false);
+    at::Tensor got = draw::sdpa_memeff(q, k, v, std::nullopt, 0.0, false, std::nullopt, false);
+    CHECK(at::equal(got, want));
+    direct_calls++;
+  }
+
+  const draw::SdpaMemeffRouteStats mid = draw::sdpa_memeff_route_stats();
+  CHECK_EQ(mid.direct - before.direct, direct_calls);
+  CHECK_EQ(mid.fallback - before.fallback, 0);
+
+  long fallback_calls = 0;
+  // The reference arm for the fallback regime is at::SDPA under the wrapper's
+  // own order (SdpPriority >=128K, global default below it).
+  const auto fallback_ref = [&](const at::Tensor &q, const at::Tensor &k, const at::Tensor &v,
+                                const std::optional<at::Tensor> &mask, bool causal, bool gqa) {
+    draw::SdpPriority order(q.numel());
+    return at::scaled_dot_product_attention(q, k, v, mask, 0.0, causal, std::nullopt, gqa);
+  };
+  // is_causal: the wrapper stands down, ATen's mem_eff causal path runs on
+  // both arms (fp32 32/8 GQA, square).
+  {
+    at::Tensor q = bshd({1, 52, 32, 128}, at::kFloat, seed).transpose(1, 2);
+    at::Tensor k = bshd({1, 52, 8, 128}, at::kFloat, seed + 1).transpose(1, 2);
+    at::Tensor v = bshd({1, 52, 8, 128}, at::kFloat, seed + 2).transpose(1, 2);
+    at::Tensor want = fallback_ref(q, k, v, std::nullopt, true, true);
+    at::Tensor got = draw::sdpa_memeff(q, k, v, std::nullopt, 0.0, true, std::nullopt, true);
+    CHECK(at::equal(got, want));
+    fallback_calls++;
+  }
+  // dropout: stands down; the philox stream is reseeded around each arm so
+  // the dropout masks agree bit for bit (the walk lands on mem-efficient both
+  // times - the only fp32 no-mask fused backend that takes dropout).
+  {
+    at::Tensor q = permuted(bshd({1, 128, 8, 128}, at::kFloat, seed));
+    at::Tensor k = permuted(bshd({1, 128, 8, 128}, at::kFloat, seed + 1));
+    at::Tensor v = permuted(bshd({1, 128, 8, 128}, at::kFloat, seed + 2));
+    auto gen = at::cuda::detail::getDefaultCUDAGenerator();
+    gen.set_current_seed(static_cast<uint64_t>(seed));
+    draw::SdpPriority order(q.numel());
+    at::Tensor want = at::scaled_dot_product_attention(q, k, v, std::nullopt, 0.5, false,
+                                                        std::nullopt, false);
+    gen.set_current_seed(static_cast<uint64_t>(seed));
+    at::Tensor got = draw::sdpa_memeff(q, k, v, std::nullopt, 0.5, false, std::nullopt, false);
+    CHECK(at::equal(got, want));
+    fallback_calls++;
+  }
+  // The flash family (bf16, no mask, >=128K): the choice comes back flash, so
+  // the wrapper stands down and the walk lands on ATen's flash - identical to
+  // the flash-pinned reference by construction.
+  {
+    at::Tensor q = permuted(bshd({1, 4096, 32, 128}, at::kBFloat16, seed));
+    at::Tensor k = permuted(bshd({1, 4096, 32, 128}, at::kBFloat16, seed + 1));
+    at::Tensor v = permuted(bshd({1, 4096, 32, 128}, at::kBFloat16, seed + 2));
+    at::globalContext().setSDPPriorityOrder({1});  // flash only
+    at::Tensor want = at::scaled_dot_product_attention(q, k, v, std::nullopt, 0.0, false,
+                                                       std::nullopt, false);
+    at::globalContext().setSDPPriorityOrder({1, 2, 0, 3, 4});
+    at::Tensor got = draw::sdpa_memeff(q, k, v, std::nullopt, 0.0, false, std::nullopt, false);
+    CHECK(at::equal(got, want));
+    fallback_calls++;
+  }
+  // The cudnn family (bf16, bool mask, >=128K, head_dim 128): the choice comes
+  // back cudnn, the wrapper stands down and the priority walk lands on ATen's
+  // cudnn - the long-text segment's own landing.
+  {
+    at::Tensor q = permuted(bshd({1, 218, 32, 128}, at::kBFloat16, seed));
+    at::Tensor k = permuted(bshd({1, 218, 32, 128}, at::kBFloat16, seed + 1));
+    at::Tensor v = permuted(bshd({1, 218, 32, 128}, at::kBFloat16, seed + 2));
+    at::Tensor mask = tril_mask(218, 218).reshape({1, 1, 218, 218});
+    at::globalContext().setSDPPriorityOrder({3});  // cudnn only
+    at::Tensor want = at::scaled_dot_product_attention(q, k, v, mask, 0.0, false, std::nullopt,
+                                                       false);
+    at::globalContext().setSDPPriorityOrder({1, 2, 0, 3, 4});
+    at::Tensor got = draw::sdpa_memeff(q, k, v, mask, 0.0, false, std::nullopt, false);
+    CHECK(at::equal(got, want));
+    fallback_calls++;
+  }
+  // 3D input: the walk normalizes to 4D, but the vendor path is dense-4D only
+  // - it stands down and at::SDPA reproduces the normalized walk.
+  {
+    at::Tensor q = bshd({52, 32, 128}, at::kFloat, seed);
+    at::Tensor k = bshd({52, 8, 128}, at::kFloat, seed + 1);
+    at::Tensor v = bshd({52, 8, 128}, at::kFloat, seed + 2);
+    at::Tensor want = fallback_ref(q, k, v, std::nullopt, false, true);
+    at::Tensor got = draw::sdpa_memeff(q, k, v, std::nullopt, 0.0, false, std::nullopt, true);
+    CHECK(sizes(got) == sizes(want));
+    CHECK(at::equal(got, want));
+    fallback_calls++;
+  }
+  // GQA heads that do not divide: every fused backend rejects, the walk
+  // errors - the wrapper surfaces the same error rather than claiming.
+  {
+    at::Tensor q = permuted(bshd({1, 64, 32, 128}, at::kBFloat16, seed));
+    at::Tensor k = permuted(bshd({1, 64, 7, 128}, at::kBFloat16, seed + 1));
+    at::Tensor v = permuted(bshd({1, 64, 7, 128}, at::kBFloat16, seed + 2));
+    bool threw = false;
+    try {
+      draw::sdpa_memeff(q, k, v, std::nullopt, 0.0, false, std::nullopt, true);
+    } catch (const std::exception &e) {
+      threw = true;
+      CHECK(std::string(e.what()).find("must divide the number of heads in") != std::string::npos);
+    }
+    CHECK(threw);
+    fallback_calls++;
+  }
+  // head_dim 256 with fp32: within every kernel's kMaxK, but the rf
+  // shmem/alignment checks still pass and the gmem kernel runs - a shape
+  // outside the census but inside the vendored set, pinning the dispatch
+  // table's third slot for f32.
+  {
+    at::Tensor q = permuted(bshd({1, 64, 8, 256}, at::kFloat, seed));
+    at::Tensor k = permuted(bshd({1, 64, 8, 256}, at::kFloat, seed + 1));
+    at::Tensor v = permuted(bshd({1, 64, 8, 256}, at::kFloat, seed + 2));
+    at::Tensor want = me_ref(q, k, v, std::nullopt, false);
+    at::Tensor got = draw::sdpa_memeff(q, k, v, std::nullopt, 0.0, false, std::nullopt, false);
+    CHECK(at::equal(got, want));
+    direct_calls++;
+  }
+  // DRAW_SDPA_MEMEFF=0 forces the ATen path (production escape, read per call).
+  {
+    at::Tensor q = bshd({1, 80, 32, 128}, at::kFloat, seed).transpose(1, 2);
+    at::Tensor k = bshd({1, 80, 8, 128}, at::kFloat, seed + 1).transpose(1, 2);
+    at::Tensor v = bshd({1, 80, 8, 128}, at::kFloat, seed + 2).transpose(1, 2);
+    at::Tensor mask = te_mask(80, 20);
+    at::Tensor want = me_ref(q, k, v, mask, true);
+    ::setenv("DRAW_SDPA_MEMEFF", "0", 1);
+    CHECK(at::equal(draw::sdpa_memeff(q, k, v, mask, 0.0, false, std::nullopt, true), want));
+    ::setenv("DRAW_SDPA_MEMEFF", "1", 1);
+    const long direct_before = draw::sdpa_memeff_route_stats().direct;
+    CHECK(at::equal(draw::sdpa_memeff(q, k, v, mask, 0.0, false, std::nullopt, true), want));
+    CHECK_EQ(draw::sdpa_memeff_route_stats().direct, direct_before + 1);
+    fallback_calls++;
+  }
+
+  const draw::SdpaMemeffRouteStats after = draw::sdpa_memeff_route_stats();
   CHECK_EQ(after.direct - before.direct, direct_calls + 1);
   CHECK_EQ(after.fallback - before.fallback, fallback_calls);
 }
