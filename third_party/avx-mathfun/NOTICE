@@ -1,0 +1,15 @@
+avx_mathfun vendor for the de-libtorch RNG round (docs/de-libtorch.md section 16).
+Upstream: ATen's aten/src/ATen/native/cpu/avx_mathfun.h - Giovanni Garberoglio's
+          AVX port of Julien Pommier's sse_mathfun (zlib license, carried in the
+          file header).
+Source:   pytorch v2.14.0 tag 2b3ec348 (/tmp/pytorch214 clone), file unmodified.
+Use:      ATen's CPU_CAPABILITY_AVX2 build of NormalFill16<float> applies the
+          log256_ps/sincos256_ps polynomial approximations inside the CPU
+          normal_fill Box-Muller pass - NOT libm. The bit-exact rng_randn_cpu
+          (src/rng.cpp) includes this same header, so the fill reproduces the
+          AVX2-dispatched at::randn values bit for bit on this machine (Xeon
+          E5-2696 v3: AVX2 yes, AVX512 no - the AVX2 build serves every CPU
+          randn call). The generic-ISA libm path is mirrored in rng.cpp for
+          non-AVX2 dispatches; only the exp/sin/cos/sincos/log functions this
+          fill needs are exercised, the rest of the header is dead weight kept
+          for zero-diff vendoring.

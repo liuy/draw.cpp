@@ -173,6 +173,22 @@ void draw_norm_batch_norm_f16(const void *x_f16, const void *mean_f16, const voi
                               void *out_f16, int64_t total, int c, int hxw, float eps,
                               cudaStream_t stream);
 
+/** The upsample gather family (de-libtorch round 9): out = nearest gather of
+ *  in. Both tensors are dense in the requested layout (elem_size 2 or 4 bytes);
+ *  channels_last selects the NHWC walk (channel innermost), exact the
+ *  floorf((dst+0.5f)*scale) map against floorf(dst*scale). The scales arrive
+ *  host-computed in float (compute_scales_value<float>). */
+void draw_upsample_nearest2d(const void *in, void *out, int64_t channels, int64_t ih,
+                             int64_t iw, int64_t oh, int64_t ow, float hscale, float wscale,
+                             int exact, int channels_last, int elem_size, cudaStream_t stream);
+/** Philox4_32_10 normal(0,1) fill of a fp32 [numel] buffer, replicating ATen's
+ *  distribution_elementwise_grid_stride_kernel with curand_normal4: block 256,
+ *  grid_x from calc_execution_policy, per-thread curand_init(seed, idx, offset),
+ *  grid-stride by block*grid*4, one curand_normal4 per iteration. seed/offset
+ *  come from the CUDAGeneratorImpl's philox_cuda_state (counter_offset applied
+ *  by the caller in rng.cpp). */
+void draw_rng_normal_f32(void *out, int64_t numel, uint64_t seed, uint64_t offset,
+                         uint32_t grid_x, uint32_t block_x, cudaStream_t stream);
 /** Number of compiled CUTLASS tile configs for the fused-scale int8 GEMM. */
 int draw_scaled_mm_num_configs(void);
 /** Configs the first-call autotune race may choose from (the vLLM-table fleet). Wider

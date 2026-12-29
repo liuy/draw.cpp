@@ -22,6 +22,9 @@
 #include "norm.h"
 #include "cudnn_sdpa.h"
 #include "lt.h"
+#include "upsample.h"
+#include "pool.h"
+#include "rng.h"
 #include "ops.h"
 #include "quant.h"
 #include "safetensors.h"
@@ -2216,4 +2219,332 @@ TEST_CASE("the conv escape hatch and the unclaimed forms fall back to ATen") {
     CHECK_EQ(post.fwd_2d - mid.fwd_2d, 1);
     CHECK_EQ(post.fallback - mid.fallback, 0);
   }
+}
+
+// ---- upsample / pooling / RNG families (de-libtorch round 9): the nearest
+// gathers, the CPU average pools, and the two production random-normal draws.
+namespace {
+at::Tensor up_cuda_randn(std::initializer_list<int64_t> shape, at::ScalarType dt, int64_t seed) {
+  at::Generator g = at::make_generator<at::CUDAGeneratorImpl>(c10::Device(at::kCUDA, 0).index());
+  g.set_current_seed(static_cast<uint64_t>(seed));
+  return at::randn(at::IntArrayRef(shape.begin(), shape.end()),
+                   ::std::optional<at::Generator>(g), ::std::optional<at::ScalarType>(dt),
+                   ::std::optional<at::Layout>(), ::std::optional<at::Device>(at::kCUDA),
+                   ::std::optional<bool>());
+}
+at::Tensor up_cpu_randn(std::initializer_list<int64_t> shape, int64_t seed) {
+  at::manual_seed(static_cast<uint64_t>(seed));
+  return at::randn(shape, at::TensorOptions().dtype(at::kFloat));
+}
+at::Generator up_cuda_gen(uint64_t seed) {
+  at::Generator g = at::make_generator<at::CUDAGeneratorImpl>(c10::Device(at::kCUDA, 0).index());
+  g.set_current_seed(seed);
+  return g;
+}
+}  // namespace
+
+TEST_CASE("up_nearest2d is bitwise at::_upsample_nearest_exact2d and at::upsample_nearest2d at the census shapes") {
+  if (!at::cuda::is_available()) return;
+  const draw::UpsampleRouteStats before = draw::upsample_route_stats();
+  // qwen decode dec_resample_chain: NCHW bf16 strip windows (halo rows), scale 2
+  // by output size; the exact-index variant rides this call site.
+  {
+    at::Tensor x = up_cuda_randn({1, 144, 66, 1024}, at::kBFloat16, 11);
+    at::Tensor want = at::_upsample_nearest_exact2d(x, at::IntArrayRef{132, 2048}, std::nullopt);
+    at::Tensor got = draw::up_nearest_exact2d(x, at::IntArrayRef{132, 2048});
+    CHECK(at::equal(got, want));
+    CHECK(got.is_contiguous());
+  }
+  {
+    at::Tensor x = up_cuda_randn({1, 288, 61, 1024}, at::kBFloat16, 12);
+    at::Tensor want = at::_upsample_nearest_exact2d(x, at::IntArrayRef{122, 2048}, std::nullopt);
+    CHECK(at::equal(draw::up_nearest_exact2d(x, at::IntArrayRef{122, 2048}), want));
+  }
+  // flux2 strip_fn: channels-last fp16, the legacy-index variant
+  {
+    at::Tensor x = up_cuda_randn({1, 512, 33, 705}, at::kHalf, 13)
+                       .contiguous(at::MemoryFormat::ChannelsLast);
+    at::Tensor want = at::upsample_nearest2d(x, at::IntArrayRef{66, 1410}, std::nullopt);
+    at::Tensor got = draw::up_nearest2d(x, at::IntArrayRef{66, 1410});
+    CHECK(at::equal(got, want));
+    CHECK(got.is_contiguous(at::MemoryFormat::ChannelsLast));
+    CHECK_FALSE(got.is_contiguous());
+  }
+  // fp32 and the same-size shortcut (ATen copies instead of launching)
+  {
+    at::Tensor x = up_cuda_randn({1, 3, 64, 96}, at::kFloat, 14);
+    at::Tensor want = at::_upsample_nearest_exact2d(x, at::IntArrayRef{64, 96}, std::nullopt);
+    CHECK(at::equal(draw::up_nearest_exact2d(x, at::IntArrayRef{64, 96}), want));
+  }
+  // non-integer scales exercise the float index math (floorf((d+0.5f)*scale)):
+  // the exact and legacy maps differ here, so both must match their ATen twins.
+  {
+    at::Tensor x = up_cuda_randn({1, 16, 66, 1024}, at::kFloat, 15);
+    at::Tensor want_exact =
+        at::_upsample_nearest_exact2d(x, at::IntArrayRef{131, 2047}, std::nullopt);
+    CHECK(at::equal(draw::up_nearest_exact2d(x, at::IntArrayRef{131, 2047}), want_exact));
+    at::Tensor want_legacy = at::upsample_nearest2d(x, at::IntArrayRef{131, 2047}, std::nullopt);
+    CHECK_FALSE(at::equal(want_exact, want_legacy));
+    CHECK(at::equal(draw::up_nearest2d(x, at::IntArrayRef{131, 2047}), want_legacy));
+  }
+  // CPU input is not a claimed regime: ATen runs it and the bits still agree.
+  {
+    at::Tensor x = up_cpu_randn({1, 8, 16, 16}, 16);
+    at::Tensor want = at::_upsample_nearest_exact2d(x, at::IntArrayRef{32, 32}, std::nullopt);
+    CHECK(at::equal(draw::up_nearest_exact2d(x, at::IntArrayRef{32, 32}), want));
+  }
+  const auto mid = draw::upsample_route_stats();
+  CHECK_EQ(mid.nearest_exact - before.nearest_exact, 4);
+  CHECK_EQ(mid.nearest2d - before.nearest2d, 2);
+  CHECK_EQ(mid.bicubic - before.bicubic, 0);
+  CHECK_EQ(mid.fallback - before.fallback, 1);
+  // Escape hatch: the flag routes every call to ATen with the same bits.
+  ::setenv("DRAW_OPS_UPSAMPLE", "0", 1);
+  {
+    at::Tensor x = up_cuda_randn({1, 4, 16, 16}, at::kBFloat16, 17);
+    at::Tensor want = at::_upsample_nearest_exact2d(x, at::IntArrayRef{32, 32}, std::nullopt);
+    CHECK(at::equal(draw::up_nearest_exact2d(x, at::IntArrayRef{32, 32}), want));
+    CHECK(at::equal(draw::up_nearest2d(x, at::IntArrayRef{32, 32}),
+                    at::upsample_nearest2d(x, at::IntArrayRef{32, 32}, std::nullopt)));
+  }
+  ::setenv("DRAW_OPS_UPSAMPLE", "1", 1);
+  const auto after = draw::upsample_route_stats();
+  CHECK_EQ(after.nearest_exact - mid.nearest_exact, 0);
+  CHECK_EQ(after.nearest2d - mid.nearest2d, 0);
+  CHECK_EQ(after.fallback - mid.fallback, 2);
+}
+
+TEST_CASE("up_bicubic2d_identity is bitwise at::upsample_bicubic2d at the o1 same-size form") {
+  at::Tensor x = up_cpu_randn({1, 3, 96, 128}, 21);
+  at::Tensor want = at::upsample_bicubic2d(x, {96, 128}, false, std::nullopt, std::nullopt);
+  at::Tensor got = draw::up_bicubic2d_identity(x, {96, 128});
+  CHECK(at::equal(got, want));
+  CHECK(got.is_contiguous());
+  // The claim itself: ATen's same-size bicubic degenerates to a copy of x.
+  CHECK(at::equal(got, x));
+  // A different-size form is not claimed and must stay bitwise on ATen.
+  at::Tensor want_down = at::upsample_bicubic2d(x, {48, 64}, false, std::nullopt, std::nullopt);
+  CHECK(at::equal(draw::up_bicubic2d_identity(x, {48, 64}), want_down));
+  const auto before = draw::upsample_route_stats();
+  ::setenv("DRAW_OPS_UPSAMPLE", "0", 1);
+  CHECK(at::equal(draw::up_bicubic2d_identity(x, {96, 128}), want));
+  ::setenv("DRAW_OPS_UPSAMPLE", "1", 1);
+  const auto after = draw::upsample_route_stats();
+  CHECK_EQ(after.bicubic - before.bicubic, 0);
+  CHECK_EQ(after.fallback - before.fallback, 1);
+}
+
+TEST_CASE("pool_adaptive_avg2d is bitwise at::_adaptive_avg_pool2d at the census shapes") {
+  // flux3 ISTTP "area" identity form: channels-last, 1x1 windows.
+  {
+    at::Tensor x = up_cpu_randn({1, 3, 92, 108}, 31).contiguous(at::MemoryFormat::ChannelsLast);
+    at::Tensor want = at::_adaptive_avg_pool2d(x, {92, 108});
+    at::Tensor got = draw::pool_adaptive_avg2d(x, {92, 108});
+    CHECK(at::equal(got, want));
+    CHECK(got.is_contiguous(at::MemoryFormat::ChannelsLast));
+  }
+  // General CL windows (upscale-ish, widths 1-2) on the production channels=3.
+  {
+    at::Tensor x = up_cpu_randn({1, 3, 86, 71}, 32).contiguous(at::MemoryFormat::ChannelsLast);
+    at::Tensor want = at::_adaptive_avg_pool2d(x, {131, 107});
+    CHECK(at::equal(draw::pool_adaptive_avg2d(x, {131, 107}), want));
+  }
+  // The vec/scalar divide split: channels % 8 == 0 lanes divide by kh*kw ONCE,
+  // the tail channels /kh/kw TWICE - two roundings that differ for windows >= 3
+  // wide, so this pair pins both paths of ATen's kernel.
+  {
+    at::Tensor x = up_cpu_randn({1, 8, 100, 100}, 33).contiguous(at::MemoryFormat::ChannelsLast);
+    at::Tensor want = at::_adaptive_avg_pool2d(x, {30, 30});
+    CHECK(at::equal(draw::pool_adaptive_avg2d(x, {30, 30}), want));
+  }
+  {
+    at::Tensor x = up_cpu_randn({1, 3, 100, 100}, 34).contiguous(at::MemoryFormat::ChannelsLast);
+    at::Tensor want = at::_adaptive_avg_pool2d(x, {30, 30});
+    CHECK(at::equal(draw::pool_adaptive_avg2d(x, {30, 30}), want));
+  }
+  // The contiguous path (sum / kh / kw, parallel over merged batch*channels;
+  // n=2 keeps the decomposition honest).
+  {
+    at::Tensor x = up_cpu_randn({2, 4, 80, 80}, 35);
+    at::Tensor want_up = at::_adaptive_avg_pool2d(x, {100, 100});
+    CHECK(at::equal(draw::pool_adaptive_avg2d(x, {100, 100}), want_up));
+    at::Tensor want_down = at::_adaptive_avg_pool2d(x, {25, 25});
+    CHECK(at::equal(draw::pool_adaptive_avg2d(x, {25, 25}), want_down));
+  }
+  // CUDA input is not a claimed regime.
+  {
+    at::Tensor x = up_cuda_randn({1, 3, 16, 16}, at::kFloat, 36);
+    at::Tensor want = at::_adaptive_avg_pool2d(x, {8, 8});
+    CHECK(at::equal(draw::pool_adaptive_avg2d(x, {8, 8}), want));
+  }
+  const auto before = draw::pool_route_stats();
+  ::setenv("DRAW_OPS_POOL", "0", 1);
+  {
+    at::Tensor x = up_cpu_randn({1, 3, 92, 108}, 37);
+    at::Tensor want = at::_adaptive_avg_pool2d(x, {64, 64});
+    CHECK(at::equal(draw::pool_adaptive_avg2d(x, {64, 64}), want));
+  }
+  ::setenv("DRAW_OPS_POOL", "1", 1);
+  const auto after = draw::pool_route_stats();
+  CHECK_EQ(after.adaptive - before.adaptive, 0);
+  CHECK_EQ(after.avg - before.avg, 0);
+  CHECK_EQ(after.fallback - before.fallback, 1);
+}
+
+TEST_CASE("pool_avg2d is bitwise at::avg_pool2d at the o1 resize_tensor shape") {
+  {
+    at::Tensor x = up_cpu_randn({1, 3, 1024, 1024}, 41);
+    at::Tensor want = at::avg_pool2d(x, {2, 2}, {2, 2});
+    at::Tensor got = draw::pool_avg2d(x, {2, 2}, {2, 2});
+    CHECK(at::equal(got, want));
+    CHECK(got.is_contiguous());
+  }
+  // Odd input edges (the floor shape, full windows only with stride == kernel).
+  {
+    at::Tensor x = up_cpu_randn({1, 3, 127, 131}, 42);
+    at::Tensor want = at::avg_pool2d(x, {2, 2}, {2, 2});
+    CHECK(at::equal(draw::pool_avg2d(x, {2, 2}, {2, 2}), want));
+  }
+  // Other kernels/strides are not claimed and stay bitwise on ATen.
+  {
+    at::Tensor x = up_cpu_randn({1, 3, 64, 64}, 43);
+    at::Tensor want = at::avg_pool2d(x, {3, 3}, {1, 1});
+    CHECK(at::equal(draw::pool_avg2d(x, {3, 3}, {1, 1}), want));
+  }
+  const auto before = draw::pool_route_stats();
+  ::setenv("DRAW_OPS_POOL", "0", 1);
+  {
+    at::Tensor x = up_cpu_randn({1, 3, 64, 64}, 44);
+    at::Tensor want = at::avg_pool2d(x, {2, 2}, {2, 2});
+    CHECK(at::equal(draw::pool_avg2d(x, {2, 2}, {2, 2}), want));
+  }
+  ::setenv("DRAW_OPS_POOL", "1", 1);
+  const auto after = draw::pool_route_stats();
+  CHECK_EQ(after.avg - before.avg, 0);
+  CHECK_EQ(after.fallback - before.fallback, 1);
+}
+
+TEST_CASE("rng_randn_cpu is bitwise at::randn on the MT19937 normal_fill path") {
+  const draw::RngRouteStats before = draw::rng_route_stats();
+  // The prepare_noise shapes (qwen latent, flux3 latent) plus the size%16 tail
+  // (1000 redraws the LAST 16 from fresh uniforms) and the 16 boundary.
+  const std::vector<std::vector<int64_t>> shapes = {
+      {1, 64, 128, 128}, {1, 32, 64, 64}, {1000}, {16}, {1024, 7},
+  };
+  for (const uint64_t seed : {uint64_t{0}, uint64_t{7}, uint64_t{42},
+                              uint64_t{4294967297ULL}}) {
+    for (const auto &shape : shapes) {
+      at::manual_seed(seed);
+      at::Tensor want =
+          at::randn(at::IntArrayRef(shape), at::TensorOptions().dtype(at::kFloat));
+      at::manual_seed(seed);
+      at::Tensor got = draw::rng_randn_cpu(at::IntArrayRef(shape));
+      CHECK(at::equal(got, want));
+    }
+  }
+  const auto mid = draw::rng_route_stats();
+  CHECK_EQ(mid.cpu - before.cpu, 20);
+  CHECK_EQ(mid.fallback - before.fallback, 0);
+  // Generator-state continuity: the fill consumes exactly ATen's uniform count,
+  // so a following at::randn on the same generator continues the sequence.
+  {
+    at::manual_seed(11);
+    const at::Tensor a = draw::rng_randn_cpu({1, 16, 16});
+    const at::Tensor b = at::randn({64}, at::TensorOptions().dtype(at::kFloat));
+    at::manual_seed(11);
+    const at::Tensor a2 = at::randn({1, 16, 16}, at::TensorOptions().dtype(at::kFloat));
+    const at::Tensor b2 = at::randn({64}, at::TensorOptions().dtype(at::kFloat));
+    CHECK(at::equal(a, a2));
+    CHECK(at::equal(b, b2));
+  }
+  // Sub-16 falls back to ATen's serial Box-Muller path unchanged.
+  {
+    at::manual_seed(12);
+    at::Tensor want = at::randn({8}, at::TensorOptions().dtype(at::kFloat));
+    at::manual_seed(12);
+    at::Tensor got = draw::rng_randn_cpu({8});
+    CHECK(at::equal(got, want));
+  }
+  const auto post = draw::rng_route_stats();
+  CHECK_EQ(post.cpu - mid.cpu, 1);
+  CHECK_EQ(post.fallback - mid.fallback, 1);
+  // Escape hatch.
+  ::setenv("DRAW_OPS_RNG", "0", 1);
+  {
+    at::manual_seed(7);
+    at::Tensor want = at::randn({1, 16, 16}, at::TensorOptions().dtype(at::kFloat));
+    at::manual_seed(7);
+    CHECK(at::equal(draw::rng_randn_cpu({1, 16, 16}), want));
+  }
+  ::setenv("DRAW_OPS_RNG", "1", 1);
+  const auto fin = draw::rng_route_stats();
+  CHECK_EQ(fin.cpu - post.cpu, 0);
+  CHECK_EQ(fin.fallback - post.fallback, 1);
+}
+
+TEST_CASE("rng_randn_cuda is bitwise at::randn on the philox path at the LCM noise shapes") {
+  if (!at::cuda::is_available()) return;
+  const at::Device dev(at::kCUDA, 0);
+  const draw::RngRouteStats before = draw::rng_route_stats();
+  // The o1 per-step noise rides {1,3,2048,2048}; the unit shape keeps the lane
+  // fast while still crossing the grid-stride loop (numel over block*grid*4).
+  const std::vector<int64_t> noise{1, 3, 512, 512};
+  for (const uint64_t seed : {uint64_t{7}, uint64_t{4294967297ULL}}) {
+    at::Tensor want = at::randn(at::IntArrayRef(noise),
+                                c10::optional<at::Generator>(up_cuda_gen(seed)), at::kFloat,
+                                std::nullopt, dev, std::nullopt);
+    at::Tensor got = draw::rng_randn_cuda(at::IntArrayRef(noise), up_cuda_gen(seed), dev);
+    CHECK(at::equal(got, want));
+  }
+  const auto mid = draw::rng_route_stats();
+  CHECK_EQ(mid.cuda - before.cuda, 2);
+  CHECK_EQ(mid.fallback - before.fallback, 0);
+  // The offset advance: two draws from the same generator reproduce ATen's
+  // counter_offset walk (the second draw starts at base + ((numel-1)/(...)+1)*4).
+  {
+    at::Generator g = up_cuda_gen(13);
+    const at::Tensor n1 = draw::rng_randn_cuda(at::IntArrayRef(noise), g, dev);
+    const at::Tensor n2 = draw::rng_randn_cuda(at::IntArrayRef(noise), g, dev);
+    at::Generator g2 = up_cuda_gen(13);
+    const at::Tensor w1 = at::randn(at::IntArrayRef(noise),
+                                    c10::optional<at::Generator>(g2), at::kFloat, std::nullopt,
+                                    dev, std::nullopt);
+    const at::Tensor w2 = at::randn(at::IntArrayRef(noise),
+                                    c10::optional<at::Generator>(g2), at::kFloat, std::nullopt,
+                                    dev, std::nullopt);
+    CHECK(at::equal(n1, w1));
+    CHECK(at::equal(n2, w2));
+  }
+  // A grid-clamped small shape (grid = ceil(numel/256) below the SM bound).
+  {
+    at::Tensor want = at::randn(at::IntArrayRef{17, 3},
+                                c10::optional<at::Generator>(up_cuda_gen(5)), at::kFloat,
+                                std::nullopt, dev, std::nullopt);
+    CHECK(at::equal(draw::rng_randn_cuda(at::IntArrayRef{17, 3}, up_cuda_gen(5), dev), want));
+  }
+  // An empty shape is not a claimed regime (ATen returns an empty tensor).
+  {
+    at::Tensor want = at::randn(at::IntArrayRef{0, 3},
+                                c10::optional<at::Generator>(up_cuda_gen(6)), at::kFloat,
+                                std::nullopt, dev, std::nullopt);
+    at::Tensor got = draw::rng_randn_cuda(at::IntArrayRef{0, 3}, up_cuda_gen(6), dev);
+    CHECK_EQ(got.numel(), 0);
+    CHECK_EQ(got.sizes()[0], 0);
+    CHECK_EQ(got.sizes()[1], 3);
+  }
+  const auto post = draw::rng_route_stats();
+  CHECK_EQ(post.cuda - mid.cuda, 3);
+  CHECK_EQ(post.fallback - mid.fallback, 1);
+  // Escape hatch.
+  ::setenv("DRAW_OPS_RNG", "0", 1);
+  {
+    at::Tensor want = at::randn(at::IntArrayRef(noise),
+                                c10::optional<at::Generator>(up_cuda_gen(7)), at::kFloat,
+                                std::nullopt, dev, std::nullopt);
+    CHECK(at::equal(draw::rng_randn_cuda(at::IntArrayRef(noise), up_cuda_gen(7), dev), want));
+  }
+  ::setenv("DRAW_OPS_RNG", "1", 1);
+  const auto fin = draw::rng_route_stats();
+  CHECK_EQ(fin.cuda - post.cuda, 0);
+  CHECK_EQ(fin.fallback - post.fallback, 1);
 }

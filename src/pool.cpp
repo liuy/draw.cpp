@@ -1,0 +1,184 @@
+// Host side of the pooling C family: guards, the escape hatch, routing counters,
+// and the ATen fallbacks. The kernels are verbatim transcriptions of
+// cpu_adaptive_avg_pool2d{,_channels_last} and cpu_avg_pool2d
+// (cpu/AdaptiveAvgPoolKernel.cpp, cpu/AvgPoolKernel.cpp v2.14.0) including their
+// at::parallel_for grain, so the only possible bit divergence would come from an
+// arithmetic shortcut this file does not take.
+#include "pool.h"
+#include <ATen/Parallel.h>
+#include <cstdlib>
+namespace draw {
+namespace {
+bool pool_enabled() {
+  // Per-call read (the DRAW_* convention): the escape hatch must be flippable
+  // mid-process, which is how the A/B tests exercise both routes.
+  const char *flag = std::getenv("DRAW_OPS_POOL");
+  return !(flag && *flag == '0');
+}
+PoolRouteStats &stats() {
+  static PoolRouteStats s;
+  return s;
+}
+// AdaptivePooling.h start_index/end_index - integer-only, no float rounding.
+inline int64_t pool_start_index(int64_t a, int64_t b, int64_t c) {
+  return (a / b) * c + ((a % b) * c) / b;
+}
+inline int64_t pool_end_index(int64_t a, int64_t b, int64_t c) {
+  return 1 + ((a + 1) * c - 1) / b;
+}
+bool pool_dtype(const at::Tensor &x) {
+  return x.scalar_type() == at::kFloat && x.device().is_cpu();
+}
+/** cpu_adaptive_avg_pool2d (contiguous path): parallel over the merged batch*
+ *  channels dim like ATen, fp32 sums, store = sum / kh / kw - two roundings. */
+void adaptive_avg_nchw(const float *in, float *out, int64_t nc, int64_t ih, int64_t iw,
+                       int64_t oh, int64_t ow) {
+  at::parallel_for(0, nc, 0, [&](int64_t begin, int64_t end) {
+    for (int64_t c = begin; c < end; c++) {
+      const float *in_ptr = in + c * ih * iw;
+      float *out_ptr = out + c * oh * ow;
+      for (int64_t r = 0; r < oh; r++) {
+        const int64_t ih0 = pool_start_index(r, oh, ih), ih1 = pool_end_index(r, oh, ih);
+        const int64_t kh = ih1 - ih0;
+        for (int64_t q = 0; q < ow; q++) {
+          const int64_t iw0 = pool_start_index(q, ow, iw), iw1 = pool_end_index(q, ow, iw);
+          const int64_t kw = iw1 - iw0;
+          float sum = 0;
+          for (int64_t y = ih0; y < ih1; y++) {
+            for (int64_t x = iw0; x < iw1; x++) {
+              sum += in_ptr[y * iw + x];
+            }
+          }
+          out_ptr[r * ow + q] =
+              static_cast<float>(sum / static_cast<float>(kh) / static_cast<float>(kw));
+        }
+      }
+    }
+  });
+}
+/** cpu_adaptive_avg_pool2d_channels_last: parallel over n*oh*ow output pixels;
+ *  the zero/sum passes are plain fp32 adds (vector lanes add the same values in
+ *  the same order as scalars), but pass III divides the first channels%8==0
+ *  lanes by kh*kw ONCE and the tail lanes /kh/kw TWICE - the vec/scalar split of
+ *  the ATen kernel with its two different roundings. */
+void adaptive_avg_cl(const float *in, float *out, int64_t nbatch, int64_t channels, int64_t ih,
+                     int64_t iw, int64_t oh, int64_t ow) {
+  constexpr int64_t kVec = 8;  // Vectorized<float>::size() on the AVX2 builds
+  const int64_t vec_end = channels - channels % kVec;
+  at::parallel_for(0, nbatch * oh * ow, 0, [&](int64_t begin, int64_t end) {
+    for (int64_t i = begin; i < end; i++) {
+      int64_t t = i;
+      const int64_t q = t % ow;
+      t /= ow;
+      const int64_t r = t % oh;
+      const int64_t n = t / oh;
+      const int64_t ih0 = pool_start_index(r, oh, ih), ih1 = pool_end_index(r, oh, ih);
+      const int64_t iw0 = pool_start_index(q, ow, iw), iw1 = pool_end_index(q, ow, iw);
+      const int64_t kh = ih1 - ih0, kw = iw1 - iw0;
+      float *out_lane = out + i * channels;
+      for (int64_t d = 0; d < channels; d++) {
+        out_lane[d] = 0.0f;
+      }
+      for (int64_t y = ih0; y < ih1; y++) {
+        for (int64_t x = iw0; x < iw1; x++) {
+          const float *in_lane =
+              in + ((n * ih + y) * iw + x) * channels;
+          for (int64_t d = 0; d < channels; d++) {
+            out_lane[d] += in_lane[d];
+          }
+        }
+      }
+      const float kpk = static_cast<float>(kh * kw);
+      for (int64_t d = 0; d < vec_end; d++) {
+        out_lane[d] = out_lane[d] / kpk;
+      }
+      for (int64_t d = vec_end; d < channels; d++) {
+        out_lane[d] = out_lane[d] / static_cast<float>(kh) / static_cast<float>(kw);
+      }
+    }
+  });
+}
+}  // namespace
+at::Tensor pool_adaptive_avg2d(const at::Tensor &input, at::IntArrayRef out_size) {
+  // The claim mirrors _adaptive_avg_pool2d's CPU preconditions; everything else
+  // (dtypes, 3D input, CUDA) hands the call to ATen for the exact same behavior.
+  const bool claim = pool_enabled() && out_size.size() == 2 && input.dim() == 4 &&
+                     pool_dtype(input) && input.numel() > 0 && out_size[0] > 0 && out_size[1] > 0;
+  if (!claim) {
+    stats().fallback++;
+    return at::_adaptive_avg_pool2d(input, out_size);
+  }
+  const int64_t n = input.size(0), c = input.size(-3);
+  const int64_t ih = input.size(-2), iw = input.size(-1);
+  const int64_t oh = out_size[0], ow = out_size[1];
+  const auto mf = input.suggest_memory_format();
+  if (mf != at::MemoryFormat::Contiguous && mf != at::MemoryFormat::ChannelsLast) {
+    stats().fallback++;
+    return at::_adaptive_avg_pool2d(input, out_size);
+  }
+  // adaptive_avg_pool2d_out_cpu_template: resize_ with the input's suggested
+  // format; the kernel then contiguous(mf)s both sides (no-ops on fresh tensors
+  // allocated in mf).
+  at::Tensor output = at::empty({n, c, oh, ow}, input.options().memory_format(mf));
+  const at::Tensor in = input.contiguous(mf);
+  if (mf == at::MemoryFormat::ChannelsLast) {
+    adaptive_avg_cl(in.const_data_ptr<float>(), output.mutable_data_ptr<float>(), n, c, ih, iw,
+                    oh, ow);
+  } else {
+    adaptive_avg_nchw(in.const_data_ptr<float>(), output.mutable_data_ptr<float>(), n * c, ih,
+                      iw, oh, ow);
+  }
+  stats().adaptive++;
+  return output;
+}
+at::Tensor pool_avg2d(const at::Tensor &input, at::IntArrayRef kernel_size,
+                      at::IntArrayRef stride) {
+  const bool claim = pool_enabled() && kernel_size.size() == 2 && stride.size() == 2 &&
+                     input.dim() == 4 && pool_dtype(input) && input.numel() > 0 &&
+                     input.suggest_memory_format() == at::MemoryFormat::Contiguous &&
+                     kernel_size[0] == 2 && kernel_size[1] == 2 && stride[0] == 2 &&
+                     stride[1] == 2 && input.size(-1) >= 2 && input.size(-2) >= 2;
+  if (!claim) {
+    stats().fallback++;
+    return at::avg_pool2d(input, kernel_size, stride, {0, 0}, /*ceil_mode=*/false,
+                          /*count_include_pad=*/true, std::nullopt);
+  }
+  const int64_t n = input.size(0), c = input.size(1);
+  const int64_t ih = input.size(2), iw = input.size(3);
+  // pooling_output_shape<int64_t>(in, k=2, pad=0, d=2, dilation=1, ceil=false):
+  // floor((in + 2*0 - dilation*(2-1) - 1)/2) + 1.
+  const int64_t oh = (ih - 2) / 2 + 1, ow = (iw - 2) / 2 + 1;
+  const at::Tensor output =
+      at::empty({n, c, oh, ow}, input.options().memory_format(at::MemoryFormat::Contiguous));
+  const at::Tensor in = input.contiguous();
+  const float *in_data = in.const_data_ptr<float>();
+  float *out_data = output.mutable_data_ptr<float>();
+  const int64_t total = n * c * oh * ow;
+  at::parallel_for(0, total, 0, [&](int64_t begin, int64_t end) {
+    for (int64_t i = begin; i < end; i++) {
+      int64_t t = i / ow;
+      const int64_t q = i - t * ow;
+      const int64_t r = t % oh;
+      const int64_t nc = t / oh;
+      const int64_t ih0 = r * 2, iw0 = q * 2;
+      // The window bounds pre-clamping set pool_size = the divisor
+      // (count_include_pad), exactly as AvgPoolKernel.cpp lines 56-64.
+      const int64_t ih1 = std::min(ih0 + 2, ih), iw1 = std::min(iw0 + 2, iw);
+      const int64_t pool_size = (ih1 - ih0) * (iw1 - iw0);
+      const int64_t y0 = std::max<int64_t>(ih0, 0), x0 = std::max<int64_t>(iw0, 0);
+      const int64_t y1 = std::min<int64_t>(ih1, ih), x1 = std::min<int64_t>(iw1, iw);
+      float sum = 0;
+      for (int64_t y = y0; y < y1; y++) {
+        const float *row = in_data + (nc * ih + y) * iw;
+        for (int64_t x = x0; x < x1; x++) {
+          sum += row[x];
+        }
+      }
+      out_data[i] = 0.0f + static_cast<float>(sum / static_cast<float>(pool_size));
+    }
+  });
+  stats().avg++;
+  return output;
+}
+const PoolRouteStats &pool_route_stats() { return stats(); }
+}  // namespace draw

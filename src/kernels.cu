@@ -7,6 +7,7 @@
 #include <cuda.h>
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
+#include <curand_kernel.h>
 
 #include <c10/cuda/CUDAException.h>
 
@@ -1664,3 +1665,136 @@ extern "C" void draw_norm_batch_norm_f16(const void *x_f16, const void *mean_f16
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
+
+// ---------------------------------------------------------------------------
+// Upsample gather family (de-libtorch round 9). Pure gathers: bitwise equality
+// rides entirely on the index map, replicated from UpSample.cuh /
+// UpSampleNearest2d.cu v2.14.0 (nearest_neighbor_{,exact_}compute_source_index,
+// with the host-computed float scales and the same-size shortcuts the ATen walk
+// takes before any launch). Receipts in upsample.cpp / docs/de-libtorch.md.
+namespace {
+__device__ __forceinline__ int up_nn_index(bool exact, float scale, int dst, int in) {
+  const float f = exact ? (static_cast<float>(dst) + 0.5f) * scale
+                        : static_cast<float>(dst) * scale;
+  return min(static_cast<int>(floorf(f)), in - 1);
+}
+template <int ELEM>
+__global__ void up_nearest_nchw_kernel(const unsigned char *__restrict__ in,
+                                       unsigned char *__restrict__ out, int64_t total, int c,
+                                       int ih, int iw, int oh, int ow, float hscale, float wscale,
+                                       int exact) {
+  const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+  for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < total;
+       i += stride) {
+    int64_t t = i / ow;
+    const int w2 = static_cast<int>(i - t * ow);
+    const int h2 = static_cast<int>(t % oh);
+    const int64_t nc = t / oh;
+    const int ch = static_cast<int>(nc % c);
+    const int h1 = ih == oh ? h2 : up_nn_index(exact != 0, hscale, h2, ih);
+    const int w1 = iw == ow ? w2 : up_nn_index(exact != 0, wscale, w2, iw);
+    const int64_t src = (nc * ih + h1) * iw + w1;
+    if (ELEM == 4) {
+      reinterpret_cast<uint32_t *>(out)[i] = reinterpret_cast<const uint32_t *>(in)[src];
+    } else {
+      reinterpret_cast<uint16_t *>(out)[i] = reinterpret_cast<const uint16_t *>(in)[src];
+    }
+  }
+}
+template <int ELEM>
+__global__ void up_nearest_nhwc_kernel(const unsigned char *__restrict__ in,
+                                       unsigned char *__restrict__ out, int64_t out_numel, int c,
+                                       int ih, int iw, int oh, int ow, float hscale, float wscale,
+                                       int exact) {
+  const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+  for (int64_t index = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+       index < out_numel; index += stride) {
+    const int ch = static_cast<int>(index % c);
+    int64_t t = index / c;
+    const int w2 = static_cast<int>(t % ow);
+    t /= ow;
+    const int h2 = static_cast<int>(t % oh);
+    const int64_t n = t / oh;
+    const int h1 = ih == oh ? h2 : up_nn_index(exact != 0, hscale, h2, ih);
+    const int w1 = iw == ow ? w2 : up_nn_index(exact != 0, wscale, w2, iw);
+    const int64_t src = ((n * ih + h1) * iw + w1) * c + ch;
+    if (ELEM == 4) {
+      reinterpret_cast<uint32_t *>(out)[index] = reinterpret_cast<const uint32_t *>(in)[src];
+    } else {
+      reinterpret_cast<uint16_t *>(out)[index] = reinterpret_cast<const uint16_t *>(in)[src];
+    }
+  }
+}
+}  // namespace
+extern "C" void draw_upsample_nearest2d(const void *in, void *out, int64_t channels, int64_t ih,
+                                        int64_t iw, int64_t oh, int64_t ow, float hscale,
+                                        float wscale, int exact, int channels_last, int elem_size,
+                                        cudaStream_t stream) {
+  const int64_t threads = 256;
+  const int64_t out_numel = channels * oh * ow;
+  const int64_t blocks = std::min<int64_t>((out_numel + threads - 1) / threads, 32768);
+  if (channels_last) {
+    if (elem_size == 4) {
+      up_nearest_nhwc_kernel<4><<<static_cast<unsigned int>(blocks), static_cast<unsigned int>(threads),
+                                0, stream>>>(
+          static_cast<const unsigned char *>(in), static_cast<unsigned char *>(out), out_numel,
+          static_cast<int>(channels), static_cast<int>(ih), static_cast<int>(iw),
+          static_cast<int>(oh), static_cast<int>(ow), hscale, wscale, exact);
+    } else {
+      up_nearest_nhwc_kernel<2><<<static_cast<unsigned int>(blocks), static_cast<unsigned int>(threads),
+                                0, stream>>>(
+          static_cast<const unsigned char *>(in), static_cast<unsigned char *>(out), out_numel,
+          static_cast<int>(channels), static_cast<int>(ih), static_cast<int>(iw),
+          static_cast<int>(oh), static_cast<int>(ow), hscale, wscale, exact);
+    }
+  } else {
+    if (elem_size == 4) {
+      up_nearest_nchw_kernel<4><<<static_cast<unsigned int>(blocks), static_cast<unsigned int>(threads),
+                                0, stream>>>(
+          static_cast<const unsigned char *>(in), static_cast<unsigned char *>(out), out_numel,
+          static_cast<int>(channels), static_cast<int>(ih), static_cast<int>(iw),
+          static_cast<int>(oh), static_cast<int>(ow), hscale, wscale, exact);
+    } else {
+      up_nearest_nchw_kernel<2><<<static_cast<unsigned int>(blocks), static_cast<unsigned int>(threads),
+                                0, stream>>>(
+          static_cast<const unsigned char *>(in), static_cast<unsigned char *>(out), out_numel,
+          static_cast<int>(channels), static_cast<int>(ih), static_cast<int>(iw),
+          static_cast<int>(oh), static_cast<int>(ow), hscale, wscale, exact);
+    }
+  }
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+// ---------------------------------------------------------------------------
+// RNG family (de-libtorch round 9). The CUDA normal(0,1) fill replicates ATen's
+// distribution_elementwise_grid_stride_kernel for float (unroll 4): per-thread
+// curand_init(seed, idx, offset) over the Philox4_32_10 counter, grid-stride by
+// block*grid*4, one curand_normal4 per iteration; the curand device functions are
+// the same 12.6 toolkit headers libtorch was built with, so the bits ride on the
+// launch geometry (block 256, grid from calc_execution_policy) and the counter
+// offset ATen consumes - both computed by the host in rng.cpp.
+__global__ void rng_normal_f32_kernel(float *__restrict__ out, int64_t numel, uint64_t seed,
+                                      uint64_t offset, int64_t total_threads) {
+  const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  curandStatePhilox4_32_10_t state;
+  curand_init(seed, idx, offset, &state);
+  const int64_t rounded_size = ((numel - 1) / (total_threads * 4) + 1) * total_threads * 4;
+  for (int64_t linear_index = idx; linear_index < rounded_size;
+       linear_index += total_threads * 4) {
+    const float4 rand = curand_normal4(&state);
+#pragma unroll
+    for (int ii = 0; ii < 4; ii++) {
+      const int64_t li = linear_index + total_threads * ii;
+      if (li < numel) {
+        out[li] = (&rand.x)[ii] * 1.0f + 0.0f;  // transformation::normal(rand, 0, 1)
+      }
+    }
+  }
+}
+extern "C" void draw_rng_normal_f32(void *out, int64_t numel, uint64_t seed, uint64_t offset,
+                                    uint32_t grid_x, uint32_t block_x, cudaStream_t stream) {
+  rng_normal_f32_kernel<<<grid_x, block_x, 0, stream>>>(static_cast<float *>(out), numel, seed,
+                                                        offset,
+                                                        static_cast<int64_t>(grid_x) * block_x);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}

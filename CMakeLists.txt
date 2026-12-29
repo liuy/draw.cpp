@@ -312,6 +312,9 @@ add_library(draw_ops STATIC
   src/elt.cpp
   src/norm.cpp
   src/conv.cpp
+  src/upsample.cpp
+  src/pool.cpp
+  src/rng.cpp
   src/kitchen_attn.cpp
   src/kitchen_gn.cpp
   src/lt.cpp
@@ -338,6 +341,19 @@ set_source_files_properties(src/cudnn_sdpa.cpp src/conv.cpp PROPERTIES
 set_source_files_properties(src/sdpa_flash.cpp PROPERTIES
   INCLUDE_DIRECTORIES "${FLASH_ATTN_SRC};${FLASH_ATTN_CUTLASS}"
   COMPILE_DEFINITIONS "FLASH_NAMESPACE=pytorch_flash")
+# rng.cpp only: the CPU normal_fill's AVX2 NormalFill16 path (ATen's own
+# CPU_CAPABILITY_AVX2 build uses the avx_mathfun polynomial approximations, so
+# the bit-exact fill needs the same intrinsics + the vendored header). The
+# runtime still guards on __builtin_cpu_supports like ATen's capability dispatch.
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+  set_source_files_properties(src/rng.cpp PROPERTIES
+    INCLUDE_DIRECTORIES "${CMAKE_SOURCE_DIR}/third_party/avx-mathfun"
+    COMPILE_DEFINITIONS "CPU_CAPABILITY_AVX2"
+    COMPILE_OPTIONS "-mavx2;-mfma")
+else()
+  set_source_files_properties(src/rng.cpp PROPERTIES
+    INCLUDE_DIRECTORIES "${CMAKE_SOURCE_DIR}/third_party/avx-mathfun")
+endif()
 target_include_directories(draw_ops PUBLIC
   ${CMAKE_SOURCE_DIR}/third_party/cutlass/include
   ${CMAKE_SOURCE_DIR}/third_party/cutlass_extensions

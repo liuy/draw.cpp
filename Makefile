@@ -53,7 +53,7 @@ check-e2e: build
 check-mem: build
 	DRAW_FIXTURE_DIR=tests/fixtures PYTORCH_NO_CUDA_MEMORY_CACHING=1 \
 	python3 tools/verdict.py mem --build $(BUILD) -- \
-		compute-sanitizer --tool memcheck $(BUILD)/test_quant "--test-case=hadamard*,QuantLinear*,int8_gemm_lt*,the CUDA fused path*,the K=4096 fused*,a non-bf16 CUDA*,forward_swiglu*,int8_mm pads*,pack_qkv*,scaled_mm_bf16,sdpa_flash*,sdpa_memeff*,elt_addcmul*,elt_silu*,elt_gelu*,elt_add is*,the fp32 sampler*,elt_where*,the elementwise route*,norm_rms_norm*,norm_layer_norm*,norm_group_norm*,norm_batch_norm*,the norm route*,conv2d is bitwise*,conv3d is bitwise*,the conv escape*" \
+		compute-sanitizer --tool memcheck $(BUILD)/test_quant "--test-case=hadamard*,QuantLinear*,int8_gemm_lt*,the CUDA fused path*,the K=4096 fused*,a non-bf16 CUDA*,forward_swiglu*,int8_mm pads*,pack_qkv*,scaled_mm_bf16,sdpa_flash*,sdpa_memeff*,elt_addcmul*,elt_silu*,elt_gelu*,elt_add is*,the fp32 sampler*,elt_where*,the elementwise route*,norm_rms_norm*,norm_layer_norm*,norm_group_norm*,norm_batch_norm*,the norm route*,conv2d is bitwise*,conv3d is bitwise*,the conv escape*,up_nearest2d*,up_bicubic2d_identity*,rng_randn_cuda*" \
 		> /tmp/draw_memcheck.log 2>&1 || { cat /tmp/draw_memcheck.log; exit 1; }
 	@grep -E "ERROR SUMMARY|test cases" /tmp/draw_memcheck.log
 lint:
