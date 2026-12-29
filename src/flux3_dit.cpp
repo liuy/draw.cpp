@@ -11,6 +11,7 @@
 #include <nlohmann/json.hpp>
 
 #include "elt.h"
+#include "create.h"
 #include "kitchen_attn.h"
 #include "lt.h"
 #include "ops.h"
@@ -141,8 +142,8 @@ at::Tensor Flux3DiT::image_ids(int64_t h, int64_t w, int64_t index) const {
   // model.py:107-113: (t, row * 0.5, col * 0.5, l); references share the l axis.
   const at::TensorOptions f32 = at::TensorOptions().dtype(at::kFloat).device(device_);
   at::Tensor ids = at::zeros({h, w, 4}, f32);
-  ids.select(-1, 1) = at::arange(h, f32).unsqueeze(1) * config_.image_rope_scale;
-  ids.select(-1, 2) = at::arange(w, f32).unsqueeze(0) * config_.image_rope_scale;
+  ids.select(-1, 1) = draw::create_arange(h, f32).unsqueeze(1) * config_.image_rope_scale;
+  ids.select(-1, 2) = draw::create_arange(w, f32).unsqueeze(0) * config_.image_rope_scale;
   ids.select(-1, 3) += static_cast<double>(index);
   return ids.flatten(0, 1);
 }
@@ -151,7 +152,7 @@ at::Tensor Flux3DiT::text_ids(int64_t length) const {
   // model.py:118-121: only the l axis moves, 0..length-1.
   const at::TensorOptions f32 = at::TensorOptions().dtype(at::kFloat).device(device_);
   at::Tensor ids = at::zeros({length, 4}, f32);
-  ids.select(-1, 3) = at::arange(length, f32);
+  ids.select(-1, 3) = draw::create_arange(length, f32);
   return ids;
 }
 
@@ -310,14 +311,14 @@ std::pair<at::Tensor, at::Tensor> Flux3DiT::ref_stream(
   for (const at::Tensor &ref : ref_latents) {
     flat.push_back(ref.flatten(2).transpose(1, 2));
   }
-  at::Tensor refs = lt_linear(at::cat(flat, 1), emb_in_cond_);
+  at::Tensor refs = lt_linear(draw::create_cat(flat, 1), emb_in_cond_);
   std::vector<at::Tensor> rids;
   rids.reserve(ref_latents.size());
   for (size_t i = 0; i < ref_latents.size(); i++) {
     rids.push_back(image_ids(ref_latents[i].size(-2), ref_latents[i].size(-1),
                              -1 - static_cast<int64_t>(i)));
   }
-  at::Tensor ids = at::cat(rids, 0);
+  at::Tensor ids = draw::create_cat(rids, 0);
   dbg("dbg_ref_ids", ids);
   const auto [c_shift, c_scale, c_gate] = mod3(early_cond_, vec0);
   at::Tensor pe = rope(ids);
@@ -399,7 +400,7 @@ at::Tensor Flux3DiT::forward(const at::Tensor &x, const at::Tensor &t,
       rids.push_back(image_ids(ref_shapes[i][0], ref_shapes[i][1],
                                -1 - static_cast<int64_t>(i)));
     }
-    ref_pe_ids = at::cat(rids, 0);
+    ref_pe_ids = draw::create_cat(rids, 0);
   } else if (!ref_latents.empty()) {
     auto [refs_out, ids] = ref_stream(ref_latents, vec0);
     refs = refs_out;
@@ -410,7 +411,7 @@ at::Tensor Flux3DiT::forward(const at::Tensor &x, const at::Tensor &t,
   // references sit at t = 0. The cat is [timestep(B,), 0]: vec_img is one row per
   // sample, vec_zero the single t=0 row (model.py:237).
   at::Tensor vec = mlp_embed(time_in_1_, time_in_2_,
-                             timestep_embedding(at::cat({t, at::zeros({1}, t.options())})
+                             timestep_embedding(draw::create_cat({t, at::zeros({1}, t.options())})
                                                     .to(at::kBFloat16),
                                                 256));
   if (vec_target.defined()) vec = vec + vec_target;
@@ -456,7 +457,7 @@ at::Tensor Flux3DiT::forward(const at::Tensor &x, const at::Tensor &t,
   }
   id_parts.push_back(text_ids(txt.size(1)));
   joint_parts.push_back(txt);
-  at::Tensor ids_joint = at::cat(id_parts, 0);
+  at::Tensor ids_joint = draw::create_cat(id_parts, 0);
   dbg("dbg_joint_ids", ids_joint);
   at::Tensor pe = rope(ids_joint);
   dbg("dbg_span0_shift", std::get<2>(spans[0]));
@@ -467,7 +468,7 @@ at::Tensor Flux3DiT::forward(const at::Tensor &x, const at::Tensor &t,
   dbg("dbg_span_last_gate", std::get<4>(spans.back()));
 
   // model.py:210: torch.cat([img, refs, txt], dim=1).
-  at::Tensor joint = at::cat(joint_parts, 1);
+  at::Tensor joint = draw::create_cat(joint_parts, 1);
   for (size_t bi = 0; bi < single_blocks_.size(); bi++) {
     joint = block_forward(single_blocks_[bi], joint, pe, spans,
                           "dbg_joint_b" + std::to_string(bi));

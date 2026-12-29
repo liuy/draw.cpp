@@ -13,6 +13,7 @@
 
 #include "lt.h"
 #include "elt.h"
+#include "create.h"
 #include "norm.h"
 #include "ops.h"
 #include "sdpa_memeff.h"
@@ -44,7 +45,7 @@ at::Tensor te_apply_rope_split_half1(const at::Tensor &x, const at::Tensor &m) {
 std::tuple<at::Tensor, at::Tensor, at::Tensor> te_freqs_cis(int64_t seq_len, at::Device device,
                                                             const TEConfig &cfg) {
   return te_freqs_cis(
-      at::arange(seq_len, at::TensorOptions().device(device)).to(at::kFloat).unsqueeze(0), cfg);
+      draw::create_arange(seq_len, at::TensorOptions().device(device)).to(at::kFloat).unsqueeze(0), cfg);
 }
 
 std::tuple<at::Tensor, at::Tensor, at::Tensor> te_freqs_cis(const at::Tensor &position_ids,
@@ -56,7 +57,7 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> te_freqs_cis(const at::Tensor &po
   // dims 60..63 keep T).
   const int64_t axes = position_ids.size(0);
   at::Tensor numerator =
-      at::arange(0, cfg.head_dim, 2, at::TensorOptions().device(position_ids.device())).to(at::kFloat);
+      draw::create_arange(0, cfg.head_dim, 2, at::TensorOptions().device(position_ids.device())).to(at::kFloat);
   at::Tensor inv_freq =
       1.0 / at::pow(at::scalar_tensor(cfg.rope_theta, at::TensorOptions().dtype(at::kFloat)
                                                                  .device(position_ids.device())),
@@ -66,7 +67,7 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> te_freqs_cis(const at::Tensor &po
           .transpose(1, 2);  // (axes, S, head_dim/2)
   at::Tensor emb, cos, sin;
   if (axes == 1) {
-    emb = at::cat({freqs.select(0, 0), freqs.select(0, 0)}, -1);  // (S, head_dim)
+    emb = draw::create_cat({freqs.select(0, 0), freqs.select(0, 0)}, -1);  // (S, head_dim)
     cos = emb.cos().unsqueeze(0).unsqueeze(1);                    // (1, 1, S, head_dim)
     sin = emb.sin().unsqueeze(0).unsqueeze(1);
   } else {
@@ -75,7 +76,7 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> te_freqs_cis(const at::Tensor &po
       const int64_t length = cfg.rope_dims[axis] * int64_t{3};
       inter.slice(-1, offset, length, /*step=*/3) = freqs.select(0, axis).slice(-1, offset, length, 3);
     }
-    emb = at::cat({inter, inter}, -1);  // (S, head_dim)
+    emb = draw::create_cat({inter, inter}, -1);  // (S, head_dim)
     cos = emb.cos().unsqueeze(0);       // (1, S, head_dim)
     sin = emb.sin().unsqueeze(0);
   }
@@ -98,7 +99,7 @@ at::Tensor te_rope_matrix(const at::Tensor &cos, const at::Tensor &sin,
                           const at::Tensor &neg_sin) {
   const int64_t half = sin.size(-1);
   at::Tensor matrix =
-      at::stack({cos.slice(-1, 0, half), neg_sin, sin, cos.slice(-1, half, cos.size(-1))}, -1);
+      draw::create_stack({cos.slice(-1, 0, half), neg_sin, sin, cos.slice(-1, half, cos.size(-1))}, -1);
   std::vector<int64_t> shape = cos.sizes().vec();
   shape.back() = half;
   shape.push_back(2);
@@ -139,7 +140,7 @@ TEContext te_slice_context_with_images(const at::Tensor &hidden,
     keep.slice(0, start, start + size).fill_(false);
     out.slots.push_back(static_cast<int>(keep.slice(0, 0, start).sum().item<int64_t>()));
   }
-  out.context = hidden.index_select(1, at::nonzero(keep).flatten());
+  out.context = draw::create_index_select(hidden, 1, at::nonzero(keep).flatten());
   return out;
 }
 
@@ -313,7 +314,7 @@ TEPromptRun Qwen3VL8B::prepare_prompt(const std::vector<int32_t> &tokens,
     // sd1_clip.py:216-219: the merged vision rows REPLACE the <|image_pad|> token - the
     // dict entry never reaches tokens_temp, so the pad's own embedding row is skipped.
     const int64_t n = image->merged.size(0);
-    x = at::cat({x.slice(0, 0, image->start), image->merged.to(device_),
+    x = draw::create_cat({x.slice(0, 0, image->start), image->merged.to(device_),
                  x.slice(0, image->start + 1, S)},
                 0);
     mask = at::zeros({S - 1 + n}, at::TensorOptions().dtype(at::kBool).device(device_));
@@ -411,7 +412,7 @@ void Qwen3VL8B::run_layer(TEPromptRun &run, const at::Tensor (&w)[7], int i) con
 TEOutput Qwen3VL8B::finish_prompt(TEPromptRun &run) const {
   TEOutput out;
   out.hidden = run.x;
-  if (!run.pres.empty()) out.prelayers = at::stack(run.pres, 1);  // (1, n, S, hidden)
+  if (!run.pres.empty()) out.prelayers = draw::create_stack(run.pres, 1);  // (1, n, S, hidden)
   return out;
 }
 

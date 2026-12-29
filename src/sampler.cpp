@@ -5,6 +5,7 @@
 #include <ATen/cuda/CUDAGeneratorImpl.h>
 
 #include "elt.h"
+#include "create.h"
 #include "rng.h"
 
 #include <cmath>
@@ -122,7 +123,7 @@ std::vector<double> normal_sigmas(double shift, int steps) {
   // the BasicScheduler path reads it before any device move - the whole schedule stays
   // CPU (the CUDA fold of div-by-scalar is a reciprocal multiply and differs in the last
   // ulp, which is exactly what the fixture pins).
-  at::Tensor ts = at::arange(1, 1001, at::TensorOptions().dtype(at::kFloat));
+  at::Tensor ts = draw::create_arange(1, 1001, at::TensorOptions().dtype(at::kFloat));
   at::Tensor buffer = discrete_flow_sigma(ts, shift, 1000.0);
   const at::Tensor start = buffer[buffer.size(0) - 1] * 1000.0;
   const at::Tensor end = buffer[0] * 1000.0;
@@ -136,7 +137,7 @@ std::vector<double> normal_sigmas(double shift, int steps) {
     append_zero = false;
   }
   const at::Tensor timesteps =
-      at::linspace(start, end, n, at::TensorOptions().dtype(at::kFloat));
+      draw::create_linspace(start, end, n, at::TensorOptions().dtype(at::kFloat));
   std::vector<double> sigs;
   sigs.reserve(static_cast<size_t>(n) + 1);
   for (int i = 0; i < n; i++) {

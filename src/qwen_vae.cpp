@@ -5,6 +5,7 @@
 #include <stdexcept>
 
 #include "elt.h"
+#include "create.h"
 #include "conv.h"
 #include "upsample.h"
 #include "ops.h"
@@ -418,7 +419,7 @@ at::Tensor VAE::avg_down(const at::Tensor &x, int64_t out_dim, int64_t factor_t,
   // channel-pooled block mean. With in_dim*factor == out_dim*group_size the channel count
   // never actually changes: factor_t*factor_s^2 blocks of in_dim channels average out.
   const int64_t pad_t = (factor_t - x.size(2) % factor_t) % factor_t;
-  at::Tensor p = at::constant_pad_nd(x, {0, 0, 0, 0, pad_t, 0}, 0.0);
+  at::Tensor p = draw::create_pad(x, {0, 0, 0, 0, pad_t, 0}, 0.0);
   const int64_t b = p.size(0), c = p.size(1), t = p.size(2), h = p.size(3), w = p.size(4);
   p = p.view({b, c, t / factor_t, factor_t, h / factor_s, factor_s, w / factor_s, factor_s});
   p = p.permute({0, 1, 3, 5, 7, 2, 4, 6}).contiguous();
@@ -554,7 +555,7 @@ at::Tensor VAE::encode(const at::Tensor &image, const StageSink &sink) const {
       // over the folded (b t) batch; downsample3d's time_conv only runs with a feat cache.
       const int64_t t = main.size(2);
       at::Tensor r = main.reshape({main.size(0) * t, main.size(1), main.size(3), main.size(4)});
-      r = at::constant_pad_nd(r, {0, 1, 0, 1}, 0.0);
+      r = draw::create_pad(r, {0, 1, 0, 1}, 0.0);
       r = draw::conv2d(r, g.resample.w,
                        g.resample.b.defined() ? std::optional<at::Tensor>(g.resample.b) : std::nullopt,
                        /*stride=*/2, at::IntArrayRef{0});

@@ -6,6 +6,7 @@
 
 #include "kernels.h"
 #include "norm.h"
+#include "create.h"
 
 #include <cmath>
 #include <stdexcept>
@@ -24,12 +25,12 @@ at::Tensor timestep_embedding(const at::Tensor &t, int dim, double max_period, d
   at::Tensor ts = time_factor * t;
   const int64_t half = dim / 2;
   at::Tensor freqs = at::exp(-std::log(max_period) *
-                             at::arange(0, half, at::TensorOptions().dtype(at::kFloat).device(t.device())) /
+                             draw::create_arange(0, half, at::TensorOptions().dtype(at::kFloat).device(t.device())) /
                              static_cast<double>(half));
   at::Tensor args = ts.unsqueeze(-1).to(at::kFloat) * freqs.unsqueeze(0);
-  at::Tensor embedding = at::cat({at::cos(args), at::sin(args)}, -1);
+  at::Tensor embedding = draw::create_cat({at::cos(args), at::sin(args)}, -1);
   if (dim % 2) {
-    embedding = at::cat({embedding, at::zeros_like(embedding.slice(-1, 0, 1))}, -1);
+    embedding = draw::create_cat({embedding, at::zeros_like(embedding.slice(-1, 0, 1))}, -1);
   }
   if (t.is_floating_point()) embedding = embedding.to(t.options());
   return embedding;
@@ -42,12 +43,12 @@ at::Tensor rope_pos(const at::Tensor &pos, int dim, int theta) {
   // the low-order pairs enough to show up after 32 blocks.
   at::Device device = supports_fp64() ? pos.device() : at::Device(at::kCPU);
   const int64_t half = dim / 2;
-  at::Tensor scale = at::linspace(0.0, static_cast<double>(dim - 2) / dim, half,
+  at::Tensor scale = draw::create_linspace(0.0, static_cast<double>(dim - 2) / dim, half,
                                   at::TensorOptions().dtype(at::kDouble).device(device));
   at::Tensor omega = 1.0 / at::pow(static_cast<double>(theta), scale);
   // einsum("...n,d->...nd") is an outer product against the frequency vector.
   at::Tensor out = pos.to(at::TensorOptions().dtype(at::kFloat).device(device)).unsqueeze(-1) * omega;
-  out = at::stack({at::cos(out), -at::sin(out), at::sin(out), at::cos(out)}, -1);
+  out = draw::create_stack({at::cos(out), -at::sin(out), at::sin(out), at::cos(out)}, -1);
   std::vector<int64_t> shape = out.sizes().vec();
   shape.pop_back();  // the 4 becomes (2, 2)
   shape.push_back(2);
@@ -67,7 +68,7 @@ at::Tensor embed_nd(const at::Tensor &ids, const std::vector<int> &axes_dim, int
   for (int64_t i = 0; i < n_axes; i++) {
     parts.push_back(rope_pos(ids.select(-1, i), axes_dim[i], theta));
   }
-  return at::cat(parts, -3).unsqueeze(1);
+  return draw::create_cat(parts, -3).unsqueeze(1);
 }
 
 at::Tensor apply_rope1(const at::Tensor &x, const at::Tensor &pe) {

@@ -15,6 +15,7 @@
 #include <cublasLt.h>
 
 #include "kernels.h"
+#include "create.h"
 #include "lt.h"
 
 #include <cfloat>
@@ -97,12 +98,12 @@ int64_t round_up(int64_t value, int64_t alignment) { return ((value + alignment 
 
 at::Tensor pad_rows(const at::Tensor &t, int64_t rows) {
   if (rows == 0) return t;
-  return at::cat({t, at::zeros({rows, t.size(1)}, t.options())}, 0);
+  return draw::create_cat({t, at::zeros({rows, t.size(1)}, t.options())}, 0);
 }
 
 at::Tensor pad_cols(const at::Tensor &t, int64_t cols) {
   if (cols == 0) return t;
-  return at::cat({t, at::zeros({t.size(0), cols}, t.options())}, 1);
+  return draw::create_cat({t, at::zeros({t.size(0), cols}, t.options())}, 1);
 }
 
 }  // namespace
@@ -540,8 +541,8 @@ QuantLinear pack_qkv(const QuantLinear &q, const QuantLinear &k, const QuantLine
   QuantLinear out;
   out.group = q.group;
   out.mode = QuantMode::INT8_MM;
-  out.w = at::cat({q.w, k.w, v.w}, 0).contiguous();
-  out.w_scale = at::cat({q.w_scale, k.w_scale, v.w_scale}, 0).contiguous();
+  out.w = draw::create_cat({q.w, k.w, v.w}, 0).contiguous();
+  out.w_scale = draw::create_cat({q.w_scale, k.w_scale, v.w_scale}, 0).contiguous();
   return out;
 }
 

@@ -2,6 +2,7 @@
 // changes): generate_flux3 carries the TE phase, the flow-map (distilled) and
 // batched-CFG (base) sampling legs, and the FLUX.2 VAE decode.
 #include "pipeline.h"
+#include "create.h"
 
 #include "text_encode.h"
 
@@ -155,10 +156,10 @@ GenResult Pipeline::generate_flux3(const SampleParams &params) {
     // official i2i graph wires ReferenceMultiLatent over positive and negative, so
     // cond_cat sees two identical ref_states entries and stacks them as-is.
     auto denoise_pair = [&](const at::Tensor &x, double sigma) {
-      at::Tensor x2 = at::cat({x, x});
+      at::Tensor x2 = draw::create_cat({x, x});
       at::Tensor t2 = at::tensor({sigma, sigma}, x.options());
-      at::Tensor ts2 = at::cat({ts_neg, ts_pos});
-      at::Tensor rs2 = ref_states.defined() ? at::cat({ref_states, ref_states}) : ref_states;
+      at::Tensor ts2 = draw::create_cat({ts_neg, ts_pos});
+      at::Tensor rs2 = ref_states.defined() ? draw::create_cat({ref_states, ref_states}) : ref_states;
       at::Tensor out = flux3_dit_->forward(x2.to(at::kBFloat16), t2, at::Tensor(), sigmas,
                                            {}, ts2, rs2, ref_shapes);
       // apply_model folds CONST.calculate_denoised over the whole batch before the

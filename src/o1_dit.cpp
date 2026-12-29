@@ -10,6 +10,7 @@
 #include <stdexcept>
 
 #include "elt.h"
+#include "create.h"
 #include "norm.h"
 #include "ops.h"
 #include "sdpa_flash.h"
@@ -49,12 +50,12 @@ at::Tensor load_bf16(const SafeFile &file, const std::string &key, at::Device de
 at::Tensor mmdit_timestep_embedding(const at::Tensor &t, int dim, double max_period) {
   const int64_t half = dim / 2;
   at::Tensor freqs = at::exp(-std::log(max_period) *
-                             at::arange(0, half, at::TensorOptions().dtype(at::kFloat)
+                             draw::create_arange(0, half, at::TensorOptions().dtype(at::kFloat)
                                                               .device(t.device())) /
                              half);
   at::Tensor args = t.unsqueeze(1) * freqs.unsqueeze(0);
-  at::Tensor embedding = at::cat({at::cos(args), at::sin(args)}, -1);
-  if (dim % 2) embedding = at::cat({embedding, at::zeros_like(embedding.slice(-1, 0, 1))}, -1);
+  at::Tensor embedding = draw::create_cat({at::cos(args), at::sin(args)}, -1);
+  if (dim % 2) embedding = draw::create_cat({embedding, at::zeros_like(embedding.slice(-1, 0, 1))}, -1);
   return embedding;
 }
 
@@ -132,7 +133,7 @@ at::Tensor HiDreamO1DiT::two_pass_attention(const at::Tensor &q, const at::Tenso
   if (ar_len <= 0) return ops_sdpa(q, k, v, false);
   at::Tensor out_ar =
       ops_sdpa(q.slice(2, 0, ar_len), k.slice(2, 0, ar_len), v.slice(2, 0, ar_len), true);
-  return at::cat({out_ar, ops_sdpa(q.slice(2, ar_len), k, v, false)}, 2);
+  return draw::create_cat({out_ar, ops_sdpa(q.slice(2, ar_len), k, v, false)}, 2);
 }
 
 at::Tensor HiDreamO1DiT::forward(const at::Tensor &x, const at::Tensor &timestep,
@@ -159,7 +160,7 @@ at::Tensor HiDreamO1DiT::forward(const at::Tensor &x, const at::Tensor &timestep
                      .permute({0, 2, 4, 1, 3, 5})
                      .reshape({B, tgt, config_.patch_ch()});
   at::Tensor vinputs =
-      ref_patches.defined() ? at::cat({z, ref_patches.to(z.scalar_type())}, 1) : z;
+      ref_patches.defined() ? draw::create_cat({z, ref_patches.to(z.scalar_type())}, 1) : z;
 
   at::Tensor ids = at::tensor(tokens, at::TensorOptions().dtype(at::kLong)).to(device_);
   // The embedding keeps the checkpoint granularity like every int8 table: dequant in fp32,
@@ -199,7 +200,7 @@ at::Tensor HiDreamO1DiT::forward(const at::Tensor &x, const at::Tensor &timestep
 
   at::Tensor vinputs_embedded = x_proj2_.forward(x_proj1_.forward(vinputs));
   dbg("dbg_vemb", vinputs_embedded);
-  inputs_embeds = at::cat({inputs_embeds, vinputs_embedded}, 1);
+  inputs_embeds = draw::create_cat({inputs_embeds, vinputs_embedded}, 1);
   dbg("dbg_seq", inputs_embeds);
 
   // model.py:200-201: freqs from the (3, T) ids, then the bf16 cast the layers run in.
@@ -241,8 +242,8 @@ at::Tensor HiDreamO1DiT::forward(const at::Tensor &x, const at::Tensor &timestep
     // ahead of the fresh rows (a new tensor each layer, like the reference).
     int64_t kv_len = seq;
     if (hot) {
-      k = at::cat({cache->kv[i].first, k}, 2);
-      v = at::cat({cache->kv[i].second, v}, 2);
+      k = draw::create_cat({cache->kv[i].first, k}, 2);
+      v = draw::create_cat({cache->kv[i].second, v}, 2);
       kv_len = ar_len + seq;
     } else if (cache != nullptr) {
       cache->kv[i] = {k.slice(2, 0, ar_len).contiguous(), v.slice(2, 0, ar_len).contiguous()};

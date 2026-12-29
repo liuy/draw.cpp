@@ -1,4 +1,5 @@
 #include "pipeline.h"
+#include "create.h"
 
 #include "qwen_latent.h"
 #include "safetensors.h"
@@ -363,7 +364,7 @@ GenResult Pipeline::generate(const SampleParams &params) {
     // vae.encode(s) on the same resized pixels (nodes_qwen.py:173): RGB grows an opaque
     // alpha channel inside encode; process_latent_in lands right before the DiT sees it.
     at::Tensor pixels = ref_rgb.permute({0, 3, 1, 2}).to(device_);
-    pixels = at::constant_pad_nd(pixels, {0, 0, 0, 0, 0, static_cast<int64_t>(4) - pixels.size(1)}, 1.0);
+    pixels = draw::create_pad(pixels, {0, 0, 0, 0, 0, static_cast<int64_t>(4) - pixels.size(1)}, 1.0);
     pixels = pixels * 2.0 - 1.0;
     VAE enc_vae(VAEConfig{}, device_, *vae_file_);
     // sd.py:1418 upcasts the encoder's output to vae_output_dtype (fp32) before it can

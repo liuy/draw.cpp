@@ -17,6 +17,7 @@
 
 #include "cudnn_sdpa.h"
 #include "elt.h"
+#include "create.h"
 #include "lt.h"
 #include "ops.h"
 #include "sdpa_flash.h"
@@ -139,7 +140,7 @@ struct DiTGraph {
 };
 
 at::Tensor text_ids(int64_t pos, int64_t n, at::Device device) {
-  return at::arange(pos, pos + n, at::TensorOptions().dtype(at::kFloat).device(device))
+  return draw::create_arange(pos, pos + n, at::TensorOptions().dtype(at::kFloat).device(device))
       .unsqueeze(1)
       .expand({n, 3});
 }
@@ -150,11 +151,11 @@ at::Tensor image_ids(int64_t pos, int64_t h, int64_t w, int64_t target_h, int64_
   // model.py:284-285, copied verbatim. The parity term centres a reference grid whose side
   // has the other parity on the target, at half a token.
   // h - h/2 is python's h - h//2: integer division is the upstream semantic.
-  at::Tensor hh = at::arange(h, f32) - static_cast<double>(h - h / 2) +  // NOLINT(bugprone-integer-division)
+  at::Tensor hh = draw::create_arange(h, f32) - static_cast<double>(h - h / 2) +  // NOLINT(bugprone-integer-division)
                   0.5 * static_cast<double>((h % 2) - (target_h % 2));
-  at::Tensor ww = at::arange(w, f32) - static_cast<double>(w - w / 2) +  // NOLINT(bugprone-integer-division)
+  at::Tensor ww = draw::create_arange(w, f32) - static_cast<double>(w - w / 2) +  // NOLINT(bugprone-integer-division)
                   0.5 * static_cast<double>((w % 2) - (target_w % 2));
-  return at::stack({at::full({h, w}, static_cast<double>(pos), f32), hh.unsqueeze(1).expand({h, w}),
+  return draw::create_stack({at::full({h, w}, static_cast<double>(pos), f32), hh.unsqueeze(1).expand({h, w}),
                     ww.unsqueeze(0).expand({h, w})},
                    -1)
       .flatten(0, 1);
@@ -250,8 +251,8 @@ DiT::Sequence DiT::build_sequence(const at::Tensor &x, const at::Tensor &context
   }
 
   Sequence seq;
-  seq.hidden = at::cat(parts, 1);
-  seq.pe = embed_nd(at::cat(ids, 0).unsqueeze(0), {config_.axes_dim[0], config_.axes_dim[1],
+  seq.hidden = draw::create_cat(parts, 1);
+  seq.pe = embed_nd(draw::create_cat(ids, 0).unsqueeze(0), {config_.axes_dim[0], config_.axes_dim[1],
                                                   config_.axes_dim[2]},
                     config_.rope_theta)
                .transpose(1, 2)
@@ -277,7 +278,7 @@ at::Tensor DiT::attention(const Block &block, const at::Tensor &x, const at::Ten
   if (kv_out != nullptr) {
     // model.py:226: the cache payload is stack([k, v], 1) - batch first, so the unbound
     // views keep per-(token, head) rows.
-    *kv_out = at::stack({k, v}, 1);
+    *kv_out = draw::create_stack({k, v}, 1);
   }
 
   // block_causal_attention (model.py:170-172): one SDPA per segment, K/V cut at the
@@ -307,7 +308,7 @@ at::Tensor DiT::attention(const Block &block, const at::Tensor &x, const at::Ten
                        : draw::sdpa_flash(qs, ks, vs, 0.0, false, std::nullopt, false);
     outs.push_back(o.permute({0, 2, 1, 3}).reshape({B, seg.end - seg.start, int64_t{heads} * hd}));
   }
-  at::Tensor merged = outs.size() == 1 ? outs[0] : at::cat(outs, 1);
+  at::Tensor merged = outs.size() == 1 ? outs[0] : draw::create_cat(outs, 1);
   return block.to_out.forward(merged);
 }
 
@@ -329,8 +330,8 @@ at::Tensor DiT::attention_cached(const Block &block, const at::Tensor &x, const 
   // the (B, N, H, D) rows so the transposed SDPA view has the reference's strides.
   // The census's flash family: the vendored kernels claim it (the wrapper owns the
   // comfy.ops branch, i.e. the SdpPriority the call site used to hold).
-  at::Tensor ks = at::cat({prefix_kv.select(1, 0), k}, 1).permute({0, 2, 1, 3});
-  at::Tensor vs = at::cat({prefix_kv.select(1, 1), v}, 1).permute({0, 2, 1, 3});
+  at::Tensor ks = draw::create_cat({prefix_kv.select(1, 0), k}, 1).permute({0, 2, 1, 3});
+  at::Tensor vs = draw::create_cat({prefix_kv.select(1, 1), v}, 1).permute({0, 2, 1, 3});
   at::Tensor qs = q.permute({0, 2, 1, 3});
   at::Tensor o = draw::sdpa_flash(qs, ks, vs, 0.0, false, std::nullopt, false);
   at::Tensor merged = o.permute({0, 2, 1, 3}).reshape({B, N, int64_t{heads} * hd});
@@ -474,7 +475,7 @@ at::Tensor DiT::forward_impl(const at::Tensor &x, const at::Tensor &t, const at:
   // model.py:316: the pipeline rounds t*1000 into the compute dtype before dividing back.
   at::Tensor tt = ((t.to(at::kFloat) * 1000.0).to(dtype) / 1000.0).to(dtype);
   // model.py:317: a second row at t = 0 carries the modulation for the text and reference rows.
-  at::Tensor temb_in = timestep_embedding(at::cat({tt, at::zeros({1}, tt.options())}).to(at::kFloat),
+  at::Tensor temb_in = timestep_embedding(draw::create_cat({tt, at::zeros({1}, tt.options())}).to(at::kFloat),
                                           256)
                            .to(dtype);
   at::Tensor temb = lt_linear(draw::elt_silu(lt_linear(temb_in, time_lin1_w_)), time_lin2_w_);

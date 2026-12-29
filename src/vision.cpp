@@ -3,6 +3,7 @@
 #include "vision.h"
 
 #include "elt.h"
+#include "create.h"
 #include "conv.h"
 #include "lt.h"
 #include "norm.h"
@@ -115,21 +116,21 @@ at::Tensor vision_mrope_position_ids(int64_t seq, int64_t start, int64_t size, c
   const int64_t len_max = grid.max().item<int64_t>() / 2;
   const int64_t start_next = len_max + start;
   at::Tensor ids = at::zeros({3, seq}, f32);
-  ids.slice(1, 0, start) = at::arange(start, f32);
+  ids.slice(1, 0, start) = draw::create_arange(start, f32);
   ids.slice(1, end, seq) =
-      at::arange(start_next, start_next + (seq - end), f32);
+      draw::create_arange(start_next, start_next + (seq - end), f32);
   // :108: T axis is constant across the span.
   ids.slice(0, 0, 1).slice(1, start, end).fill_(static_cast<double>(start));
   // :109-110: H counts up the merged grid's rows, tiled over the rows of the grid.
   const int64_t max_dh = gh / 2;
-  at::Tensor rows = at::arange(start, start + max_dh, f32)
+  at::Tensor rows = draw::create_arange(start, start + max_dh, f32)
                         .unsqueeze(1)
                         .repeat({1, (size + max_dh - 1) / max_dh})
                         .flatten(0);
   ids.slice(0, 1, 2).slice(1, start, end) = rows.slice(0, 0, size);
   // :111-112: W counts up the merged grid's columns, repeated per row.
   const int64_t max_dw = gw / 2;
-  at::Tensor cols = at::arange(start, start + max_dw, f32)
+  at::Tensor cols = draw::create_arange(start, start + max_dw, f32)
                         .unsqueeze(0)
                         .repeat({(size + max_dw - 1) / max_dw, 1})
                         .flatten(0);
@@ -227,8 +228,8 @@ VisionOutput Qwen3VLVisionModel::forward(const at::Tensor &patches, const at::Te
   const int64_t side = cfg_.grid_per_side();
   const auto f32 = at::TensorOptions().dtype(at::kFloat).device(x.device());
   const auto bf16 = at::TensorOptions().dtype(at::kBFloat16).device(x.device());
-  const at::Tensor h_idxs = at::linspace(0, side - 1, gh, f32);
-  const at::Tensor w_idxs = at::linspace(0, side - 1, gw, f32);
+  const at::Tensor h_idxs = draw::create_linspace(0, side - 1, gh, f32);
+  const at::Tensor w_idxs = draw::create_linspace(0, side - 1, gw, f32);
   const at::Tensor hf = h_idxs.to(at::kInt).to(at::kFloat);
   const at::Tensor wf = w_idxs.to(at::kInt).to(at::kFloat);
   const at::Tensor hc = (h_idxs.to(at::kInt) + 1).clamp_max(side - 1);
@@ -242,13 +243,13 @@ VisionOutput Qwen3VLVisionModel::forward(const at::Tensor &patches, const at::Te
   const auto weight = [&](const at::Tensor &dhv, const at::Tensor &dwv) {
     return (dhv.unsqueeze(1) * dwv.unsqueeze(0)).flatten().to(at::kBFloat16);
   };
-  at::Tensor pe = pos_embed_.index_select(0, corner(base_h, wf)).to(bf16) *
+  at::Tensor pe = draw::create_index_select(pos_embed_, 0, corner(base_h, wf)).to(bf16) *
                       weight(1 - dh, 1 - dw).unsqueeze(1) +
-                  pos_embed_.index_select(0, corner(base_h, wc)).to(bf16) *
+                  draw::create_index_select(pos_embed_, 0, corner(base_h, wc)).to(bf16) *
                       weight(1 - dh, dw).unsqueeze(1) +
-                  pos_embed_.index_select(0, corner(base_hc, wf)).to(bf16) *
+                  draw::create_index_select(pos_embed_, 0, corner(base_hc, wf)).to(bf16) *
                       weight(dh, 1 - dw).unsqueeze(1) +
-                  pos_embed_.index_select(0, corner(base_hc, wc)).to(bf16) *
+                  draw::create_index_select(pos_embed_, 0, corner(base_hc, wc)).to(bf16) *
                       weight(dh, dw).unsqueeze(1);
   // :658-664: raster (h, w) -> patch order (block row, block col, intra row, intra col).
   pe = pe.view({1, gh / cfg_.spatial_merge, cfg_.spatial_merge, gw / cfg_.spatial_merge,
@@ -263,12 +264,12 @@ VisionOutput Qwen3VLVisionModel::forward(const at::Tensor &patches, const at::Te
   const int64_t mh = gh / cfg_.spatial_merge, mw = gw / cfg_.spatial_merge, ms = cfg_.spatial_merge;
   // :598-605 verbatim: row_idx (mh, 1, ms, 1), col_idx (1, mw, 1, ms) - the expand pads
   // dims on the left, so the intra axes must sit exactly where the reference puts them.
-  const at::Tensor rows = (at::arange(mh, f32).unsqueeze(-1).unsqueeze(-1).unsqueeze(-1) * ms +
-                           at::arange(ms, f32).unsqueeze(0).unsqueeze(0).unsqueeze(-1))
+  const at::Tensor rows = (draw::create_arange(mh, f32).unsqueeze(-1).unsqueeze(-1).unsqueeze(-1) * ms +
+                           draw::create_arange(ms, f32).unsqueeze(0).unsqueeze(0).unsqueeze(-1))
                               .expand({mh, mw, ms, ms})
                               .reshape(-1);
-  const at::Tensor cols = (at::arange(mw, f32).unsqueeze(0).unsqueeze(-1).unsqueeze(-1) * ms +
-                           at::arange(ms, f32).unsqueeze(0).unsqueeze(0).unsqueeze(0))
+  const at::Tensor cols = (draw::create_arange(mw, f32).unsqueeze(0).unsqueeze(-1).unsqueeze(-1) * ms +
+                           draw::create_arange(ms, f32).unsqueeze(0).unsqueeze(0).unsqueeze(0))
                               .expand({mh, mw, ms, ms})
                               .reshape(-1);
   const int64_t max_hw = std::max(gh, gw);
@@ -277,21 +278,21 @@ VisionOutput Qwen3VLVisionModel::forward(const at::Tensor &patches, const at::Te
   // on the CPU - CUDA's pow kernel rounds the last ulp differently, and the error grows
   // through the freq table into every block's rope (3.8e-6 on the matrix, 2e-5 by mid).
   at::Tensor inv_freq =
-      1.0 / at::pow(10000.0, at::arange(0, rope_dim, 2, at::TensorOptions().dtype(at::kFloat)) /
+      1.0 / at::pow(10000.0, draw::create_arange(0, rope_dim, 2, at::TensorOptions().dtype(at::kFloat)) /
                                     static_cast<double>(rope_dim));
-  at::Tensor freqs = at::outer(at::arange(max_hw, f32), inv_freq.to(f32.device()));  // (max_hw, rope_dim/2)
+  at::Tensor freqs = at::outer(draw::create_arange(max_hw, f32), inv_freq.to(f32.device()));  // (max_hw, rope_dim/2)
   // freq_table[pos_ids] with pos_ids (tokens, 2) = (row, col): (tokens, 2, 18), then the
   // per-axis halves are concatenated by flatten(1).
   at::Tensor embeds =
-      at::stack({freqs.index_select(0, rows.to(at::kLong)), freqs.index_select(0, cols.to(at::kLong))}, 1)
+      draw::create_stack({draw::create_index_select(freqs, 0, rows.to(at::kLong)), draw::create_index_select(freqs, 0, cols.to(at::kLong))}, 1)
           .flatten(1);  // (tokens, rope_dim)
-  at::Tensor emb = at::cat({embeds, embeds}, -1);      // (tokens, head_dim)
+  at::Tensor emb = draw::create_cat({embeds, embeds}, -1);      // (tokens, head_dim)
   at::Tensor cos = emb.cos().unsqueeze(-2);            // (tokens, 1, head_dim)
   at::Tensor sin = emb.sin().unsqueeze(-2);
   const int64_t sin_half = sin.size(-1) / 2;
   // llama.py:561-567 rope_matrix over the (cos, sin, -sin) triple; the head axis broadcasts.
   at::Tensor matrix =
-      at::stack({cos.slice(-1, 0, sin_half), -sin.slice(-1, sin_half, sin.size(-1)),
+      draw::create_stack({cos.slice(-1, 0, sin_half), -sin.slice(-1, sin_half, sin.size(-1)),
                  sin.slice(-1, 0, sin_half), cos.slice(-1, sin_half, cos.size(-1))}, -1)
           .reshape({cos.size(0), 1, sin_half, 2, 2});
 

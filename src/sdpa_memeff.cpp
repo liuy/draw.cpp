@@ -28,6 +28,7 @@
 #include <c10/cuda/CUDAGuard.h>
 
 #include "ops.h"
+#include "create.h"
 
 #include <cmath>
 #include <limits>
@@ -79,7 +80,7 @@ at::Tensor pad_bias8(const at::Tensor &attn_bias) {
   constexpr int alignment = 8;
   const auto last_dim_size = attn_bias.size(-1);
   auto pad_count = alignment - (last_dim_size % alignment);
-  auto padded_bias = at::pad(attn_bias, {0, pad_count});
+  auto padded_bias = draw::create_pad(attn_bias, {0, pad_count});
   return padded_bias.slice(-1, 0, last_dim_size);
 }
 
