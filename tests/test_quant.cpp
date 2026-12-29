@@ -55,7 +55,7 @@ std::vector<int64_t> sizes(const at::Tensor &t) { return t.sizes().vec(); }
 
 TEST_CASE("hadamard(256) is the reference matrix, bit for bit") {
   const auto &f = quant_fixture();
-  at::Tensor want = f.load("hadamard_f32");
+  at::Tensor want = drawtest::A(f.load("hadamard_f32"));
   at::Tensor got = draw::hadamard(256, at::kCPU);
   CHECK(sizes(got) == std::vector<int64_t>({256, 256}));
   CHECK(at::equal(got, want));
@@ -74,8 +74,8 @@ TEST_CASE("hadamard(256) is the reference matrix, bit for bit") {
 
 TEST_CASE("rotate_act matches _rotate_activation bit for bit") {
   const auto &f = quant_fixture();
-  at::Tensor x = f.load("x_bf16");
-  at::Tensor want = f.load("x_rot_bf16");
+  at::Tensor x = drawtest::A(f.load("x_bf16"));
+  at::Tensor want = drawtest::A(f.load("x_rot_bf16"));
   at::Tensor h = draw::hadamard(256, at::kCPU, at::kBFloat16);
   at::Tensor got = draw::rotate_act(x, h);
   CHECK(sizes(got) == sizes(want));
@@ -88,9 +88,9 @@ TEST_CASE("rotate_act matches _rotate_activation bit for bit") {
 
 TEST_CASE("quant_rowwise matches quantize_int8_rowwise bit for bit") {
   const auto &f = quant_fixture();
-  at::Tensor x_rot = f.load("x_rot_bf16");
-  at::Tensor want_q = f.load("q_int8");
-  at::Tensor want_s = f.load("row_scale_f32");
+  at::Tensor x_rot = drawtest::A(f.load("x_rot_bf16"));
+  at::Tensor want_q = drawtest::A(f.load("q_int8"));
+  at::Tensor want_s = drawtest::A(f.load("row_scale_f32"));
 
   at::Tensor q, s;
   std::tie(q, s) = draw::quant_rowwise(x_rot);
@@ -107,39 +107,41 @@ TEST_CASE("quant_rowwise matches quantize_int8_rowwise bit for bit") {
 
 TEST_CASE("QuantLinear::forward matches eager int8_linear") {
   const auto &f = quant_fixture();
-  at::Tensor x = f.load("x_bf16");
-  at::Tensor w = f.load("w_int8");
-  at::Tensor wscale = f.load("w_scale_f32");
+  at::Tensor x = drawtest::A(f.load("x_bf16"));
+  at::Tensor w = drawtest::A(f.load("w_int8"));
+  at::Tensor wscale = drawtest::A(f.load("w_scale_f32"));
 
   draw::QuantLinear layer;
-  layer.w = w;
-  layer.w_scale = wscale;
+  layer.w = drawtest::D(w);
+  layer.w_scale = drawtest::D(wscale);
   layer.group = 256;
   layer.mode = draw::QuantMode::INT8_MM;
-  CHECK(sizes(layer.w) == std::vector<int64_t>({256, 512}));
+  CHECK(sizes(drawtest::A(layer.w)) == std::vector<int64_t>({256, 512}));
 
   // CPU: the same ATen ops in the same order, so this is exact rather than approximate.
-  at::Tensor got_cpu = layer.forward(x);
-  CHECK(sizes(got_cpu) == sizes(f.load("y_cpu_bf16")));
+  at::Tensor got_cpu = drawtest::forward(layer, x);
+  CHECK(sizes(got_cpu) == sizes(drawtest::A(f.load("y_cpu_bf16"))));
   CHECK_EQ(drawtest::dtype_str(got_cpu.scalar_type()), drawtest::dtype_str(at::kBFloat16));
-  CHECK(at::equal(got_cpu, f.load("y_cpu_bf16")));
+  CHECK(at::equal(got_cpu, drawtest::A(f.load("y_cpu_bf16"))));
 
   if (at::cuda::is_available()) {
-    draw::QuantLinear lc{layer.w.to(at::kCUDA), layer.w_scale.to(at::kCUDA), {}, {}, 256,
-                         draw::QuantMode::INT8_MM};
-    at::Tensor got_cuda = lc.forward(x.to(at::kCUDA)).to(at::kCPU);
+    draw::QuantLinear lc = drawtest::QL(layer.w.to(draw::kCUDA), layer.w_scale.to(draw::kCUDA),
+                                    256, draw::QuantMode::INT8_MM);
+    at::Tensor got_cuda = drawtest::forward(lc, x.to(at::kCUDA)).to(at::kCPU);
     // The int32 GEMM accumulation is exact on every route (cuBLASLt, _int_mm, CPU), so
     // after the identical bf16 rescale all routes agree bit for bit with the CPU path.
-    CHECK(drawtest::rel_err(got_cuda, f.load("y_cuda_bf16"), 1e-3) <= 3e-2);
-    CHECK_EQ(drawtest::max_abs(got_cuda, f.load("y_cpu_bf16")), 0.0);
+    CHECK(drawtest::rel_err(got_cuda, drawtest::A(f.load("y_cuda_bf16")), 1e-3) <= 3e-2);
+    CHECK_EQ(drawtest::max_abs(got_cuda, drawtest::A(f.load("y_cpu_bf16"))), 0.0);
   }
 }
 
 TEST_CASE("int8_gemm_lt is bit-identical to int8_mm everywhere") {
   const auto &f = quant_fixture();
-  at::Tensor w = f.load("w_int8");  // [256, 512]
+  at::Tensor w = drawtest::A(f.load("w_int8"));  // [256, 512]
   at::Tensor q, s;
-  std::tie(q, s) = draw::quant_rowwise(f.load("x_rot_bf16"));
+  {
+    std::tie(q, s) = draw::quant_rowwise(drawtest::A(f.load("x_rot_bf16")));
+  }
 
   at::Tensor want = draw::int8_mm(q, w.t().contiguous());
   at::Tensor got_cpu = draw::int8_gemm_lt(q, w);
@@ -197,8 +199,8 @@ TEST_CASE("the CUDA fused path is bitwise the ATen chain at the sampler's real s
     at::Tensor ws = (at::rand({n, 1}, at::TensorOptions().dtype(at::kFloat).device(at::kCUDA)) * 0.01);
 
     // The fused forward.
-    draw::QuantLinear fused{w, ws, {}, {}, 256, draw::QuantMode::INT8_MM};
-    at::Tensor got = fused.forward(x);
+    draw::QuantLinear fused = drawtest::QL(w, ws, 256, draw::QuantMode::INT8_MM);;
+    at::Tensor got = drawtest::forward(fused, x);
 
     // The reference chain, op by op, ON CUDA - the same ATen calls round 1 ran there, so
     // any difference is the fused code, not the device's matmul reduction order.
@@ -251,8 +253,8 @@ TEST_CASE("a non-bf16 CUDA input takes the ATen chain, not the bf16 fused kernel
   at::Tensor w = at::randint(-127, 128, {n, k}, iopts);
   at::Tensor ws = at::rand({n, 1}, fopts) * 0.01;
 
-  draw::QuantLinear layer{w, ws, {}, {}, 256, draw::QuantMode::INT8_MM};
-  at::Tensor got = layer.forward(x);
+  draw::QuantLinear layer = drawtest::QL(w, ws, 256, draw::QuantMode::INT8_MM);;
+  at::Tensor got = drawtest::forward(layer, x);
   CHECK_EQ(drawtest::dtype_str(got.scalar_type()), drawtest::dtype_str(at::kFloat));
 
   // Op-by-op reference on the same device; quant_rowwise runs in the input's dtype, so the
@@ -270,8 +272,8 @@ TEST_CASE("a non-bf16 CUDA input takes the ATen chain, not the bf16 fused kernel
   at::Tensor x2 = at::randn({m, 2 * k}, fopts);
   at::Tensor w2 = at::randint(-127, 128, {n, k}, iopts);
   at::Tensor ws2 = at::rand({n, 1}, fopts) * 0.01;
-  draw::QuantLinear layer2{w2, ws2, {}, {}, 256, draw::QuantMode::INT8_MM};
-  at::Tensor got2 = layer2.forward_swiglu(x2);
+  draw::QuantLinear layer2 = drawtest::QL(w2, ws2, 256, draw::QuantMode::INT8_MM);;
+  at::Tensor got2 = drawtest::forward_swiglu(layer2, x2);
   CHECK_EQ(drawtest::dtype_str(got2.scalar_type()), drawtest::dtype_str(at::kFloat));
 
   at::Tensor act = draw::swiglu(x2);
@@ -303,8 +305,8 @@ TEST_CASE("forward_swiglu folds the activation bitwise at the sampler's real sha
     at::Tensor q_want, xs_want;
     std::tie(q_want, xs_want) = draw::quant_rowwise(x_rot);
 
-    draw::QuantLinear fused{w, ws, {}, {}, 256, draw::QuantMode::INT8_MM};
-    at::Tensor got = fused.forward_swiglu(x);
+    draw::QuantLinear fused = drawtest::QL(w, ws, 256, draw::QuantMode::INT8_MM);;
+    at::Tensor got = drawtest::forward_swiglu(fused, x);
     at::Tensor acc = draw::int8_mm(q_want, w.t().contiguous());
     at::Tensor want = (acc.to(at::kFloat) * (xs_want * ws.reshape({1, -1}))).to(at::kBFloat16);
 
@@ -325,25 +327,25 @@ TEST_CASE("forward_swiglu folds the activation bitwise at the sampler's real sha
 
 TEST_CASE("pre-transposing the weight at load time changes nothing") {
   const auto &f = quant_fixture();
-  at::Tensor x = f.load("x_bf16");
-  at::Tensor w = f.load("w_int8");
-  at::Tensor wscale = f.load("w_scale_f32");
+  at::Tensor x = drawtest::A(f.load("x_bf16"));
+  at::Tensor w = drawtest::A(f.load("w_int8"));
+  at::Tensor wscale = drawtest::A(f.load("w_scale_f32"));
 
-  draw::QuantLinear pre{w, wscale, {}, {}, 256, draw::QuantMode::INT8_MM};
-  at::Tensor a = pre.forward(x);
+  draw::QuantLinear pre = drawtest::QL(w, wscale, 256, draw::QuantMode::INT8_MM);;
+  at::Tensor a = drawtest::forward(pre, x);
 
   // The stored layout is the only layout now; a second layer over the same tensors must
   // agree, which also pins the LT plan cache against shape-key mixups.
-  draw::QuantLinear fresh{w.clone(), wscale, {}, {}, 256, draw::QuantMode::INT8_MM};
-  at::Tensor b = fresh.forward(x);
+  draw::QuantLinear fresh = drawtest::QL(w.clone(), wscale, 256, draw::QuantMode::INT8_MM);;
+  at::Tensor b = drawtest::forward(fresh, x);
   CHECK(at::equal(a, b));
-  CHECK(at::equal(a, f.load("y_cpu_bf16")));
+  CHECK(at::equal(a, drawtest::A(f.load("y_cpu_bf16"))));
 }
 
 TEST_CASE("dequant_convrot_weight matches dequantize_int8_convrot_weight bit for bit") {
   const auto &f = quant_fixture();
-  at::Tensor got = draw::dequant_convrot_weight(f.load("w_int8"), f.load("w_scale_f32"), 256, at::kFloat);
-  at::Tensor want = f.load("w_dequant_f32");
+  at::Tensor got = draw::dequant_convrot_weight(drawtest::A(f.load("w_int8")), drawtest::A(f.load("w_scale_f32")), 256, at::kFloat);
+  at::Tensor want = drawtest::A(f.load("w_dequant_f32"));
   CHECK(sizes(got) == sizes(want));
   CHECK_EQ(drawtest::dtype_str(got.scalar_type()), drawtest::dtype_str(at::kFloat));
   CHECK(at::equal(got, want));
@@ -351,44 +353,47 @@ TEST_CASE("dequant_convrot_weight matches dequantize_int8_convrot_weight bit for
   // The un-rotated weight must sit near the original, which is what the rotation buys:
   // int8 error stays at the quantization level instead of being amplified by H.
   auto meta = quant_meta();
-  double err = (got - f.load("w_orig_bf16").to(at::kFloat)).abs().max().item<double>();
+  double err = (got - drawtest::A(f.load("w_orig_bf16")).to(at::kFloat)).abs().max().item<double>();
   CHECK(err <= 2.0 * meta["dequant_vs_orig_max_abs"].get<double>());
 
-  CHECK_THROWS_AS((draw::dequant_convrot_weight(f.load("w_int8"), f.load("w_scale_f32"), 300, at::kFloat)),
+  CHECK_THROWS_AS((draw::dequant_convrot_weight(drawtest::A(f.load("w_int8")), drawtest::A(f.load("w_scale_f32")), 300, at::kFloat)),
                   std::runtime_error);
 }
 
 TEST_CASE("dequant_embedding gathers, scales and un-rotates only the requested rows") {
   const auto &f = quant_fixture();
-  at::Tensor got = draw::dequant_embedding(f.load("e_int8"), f.load("e_scale_f32"), f.load("e_ids"), 256);
-  at::Tensor want = f.load("e_dequant_f32");
+  at::Tensor got = draw::dequant_embedding(drawtest::A(f.load("e_int8")), drawtest::A(f.load("e_scale_f32")), drawtest::A(f.load("e_ids")), 256);
+  at::Tensor want = drawtest::A(f.load("e_dequant_f32"));
   CHECK(sizes(got) == sizes(want));
   CHECK(at::equal(got, want));
 
   // group <= 0 means the table is not rotated: the rows come back scaled only.
-  at::Tensor flat = draw::dequant_embedding(f.load("e_int8"), f.load("e_scale_f32"), f.load("e_ids"), 0);
-  at::Tensor manual = f.load("e_int8").index({f.load("e_ids")}).to(at::kFloat) *
-                      f.load("e_scale_f32").index({f.load("e_ids")}).to(at::kFloat);
+  at::Tensor flat = draw::dequant_embedding(drawtest::A(f.load("e_int8")), drawtest::A(f.load("e_scale_f32")), drawtest::A(f.load("e_ids")), 0);
+  at::Tensor manual = drawtest::A(f.load("e_int8")).index({drawtest::A(f.load("e_ids"))})
+                          .to(at::kFloat) *
+                      drawtest::A(f.load("e_scale_f32"))
+                          .index({drawtest::A(f.load("e_ids"))})
+                          .to(at::kFloat);
   CHECK(at::equal(flat, manual));
   CHECK_FALSE(at::equal(flat, want));
 }
 
 TEST_CASE("swiglu folds into the quantized row the way input_act does") {
   const auto &f = quant_fixture();
-  at::Tensor x2 = f.load("x2_bf16");
+  at::Tensor x2 = drawtest::A(f.load("x2_bf16"));
   at::Tensor act = draw::swiglu(x2);
   CHECK(sizes(act) == std::vector<int64_t>({100, 512}));
 
-  draw::QuantLinear layer{f.load("w_int8"), f.load("w_scale_f32"), {}, {}, 256,
-                          draw::QuantMode::INT8_MM};
-  CHECK(at::equal(layer.forward(act), f.load("y_swiglu_bf16")));
+  draw::QuantLinear layer = drawtest::QL(drawtest::A(f.load("w_int8")), drawtest::A(f.load("w_scale_f32")), 256, draw::QuantMode::INT8_MM);;
+  CHECK(at::equal(drawtest::forward(layer, act), drawtest::A(f.load("y_swiglu_bf16"))));
 }
 
 TEST_CASE("a K the group size does not divide is rejected") {
   auto w = at::zeros({64, 510}, at::TensorOptions().dtype(at::kChar));
-  draw::QuantLinear layer{w, at::ones({64, 1}), {}, {}, 256, draw::QuantMode::INT8_MM};
+  draw::QuantLinear layer =
+      drawtest::QL(w, at::ones({64, 1}), 256, draw::QuantMode::INT8_MM);
   at::Tensor x = at::zeros({4, 510}, at::kBFloat16);
-  CHECK_THROWS_AS((layer.forward(x)), std::runtime_error);
+  CHECK_THROWS_AS((drawtest::forward(layer, x)), std::runtime_error);
 }
 
 TEST_CASE("int8_mm pads to the cuBLASLt alignment and crops back") {
@@ -399,8 +404,10 @@ TEST_CASE("int8_mm pads to the cuBLASLt alignment and crops back") {
 
   const auto &f = quant_fixture();
   at::Tensor q, s;
-  std::tie(q, s) = draw::quant_rowwise(f.load("x_rot_bf16"));
-  at::Tensor wT = f.load("w_int8").t().contiguous();
+  {
+    std::tie(q, s) = draw::quant_rowwise(drawtest::A(f.load("x_rot_bf16")));
+  }
+  at::Tensor wT = drawtest::A(f.load("w_int8")).t().contiguous();
 
   at::Tensor cpu = draw::int8_mm(q, wT);
   CHECK(sizes(cpu) == std::vector<int64_t>({100, 256}));
@@ -427,24 +434,24 @@ TEST_CASE("int8_mm pads to the cuBLASLt alignment and crops back") {
 
 TEST_CASE("DEQUANT mode reproduces the full-precision linear the TE uses") {
   const auto &f = quant_fixture();
-  at::Tensor w_deq = draw::dequant_convrot_weight(f.load("w_int8"), f.load("w_scale_f32"), 256, at::kBFloat16);
-  draw::QuantLinear layer{f.load("w_int8"), f.load("w_scale_f32"), w_deq, {}, 256,
-                          draw::QuantMode::DEQUANT};
-  at::Tensor got = layer.forward(f.load("x_bf16"));
-  at::Tensor want = at::linear(f.load("x_bf16"), w_deq);
+  at::Tensor w_deq = draw::dequant_convrot_weight(drawtest::A(f.load("w_int8")), drawtest::A(f.load("w_scale_f32")), 256, at::kBFloat16);
+  draw::QuantLinear layer = drawtest::QL(drawtest::A(f.load("w_int8")), drawtest::A(f.load("w_scale_f32")), w_deq, {}, 256, draw::QuantMode::DEQUANT);;
+  at::Tensor got = drawtest::forward(layer, drawtest::A(f.load("x_bf16")));
+  at::Tensor want = at::linear(drawtest::A(f.load("x_bf16")), w_deq);
   CHECK(sizes(got) == sizes(want));
   CHECK(at::equal(got, want));
   // Dequantizing is a different numeric path from the int8 GEMM, so it must not coincide.
-  CHECK_FALSE(at::equal(got, f.load("y_cpu_bf16")));
+  CHECK_FALSE(at::equal(got, drawtest::A(f.load("y_cpu_bf16"))));
 
   // full_precision_mm's reference is one plain linear (comfy.ops cast_bias_weight
   // dequantizes, F.linear folds the bias into the addmm): the bias must be added once,
   // not once by at::linear and once more by the int8 tail add.
   at::Tensor bias = (at::randn({256}) * 0.5).to(at::kBFloat16);
-  draw::QuantLinear biased{f.load("w_int8"), f.load("w_scale_f32"), w_deq, bias, 256,
-                           draw::QuantMode::DEQUANT};
-  at::Tensor got_b = biased.forward(f.load("x_bf16"));
-  at::Tensor want_b = at::linear(f.load("x_bf16"), w_deq, bias);
+  draw::QuantLinear biased =
+      drawtest::QL(f.load("w_int8"), f.load("w_scale_f32"), drawtest::D(w_deq),
+                   drawtest::D(bias), 256, draw::QuantMode::DEQUANT);
+  at::Tensor got_b = drawtest::forward(biased, drawtest::A(f.load("x_bf16")));
+  at::Tensor want_b = at::linear(drawtest::A(f.load("x_bf16")), w_deq, bias);
   CHECK(sizes(got_b) == sizes(want_b));
   CHECK(at::equal(got_b, want_b));
 }
@@ -455,12 +462,17 @@ TEST_CASE("pack_qkv's forward is bitwise the three separate q/k/v GEMMs") {
   for (int i = 0; i < 3; i++) {
     at::Tensor w = at::randint(-127, 128, {n, k}, iopts);
     at::Tensor s = at::rand({n, 1}) * 0.01;
-    parts.push_back(draw::QuantLinear{w, s, {}, {}, 256, draw::QuantMode::INT8_MM});
+    parts.push_back(drawtest::QL(w, s, 256, draw::QuantMode::INT8_MM));
   }
   draw::QuantLinear packed = draw::pack_qkv(parts[0], parts[1], parts[2]);
-  CHECK(at::equal(packed.w, at::cat({parts[0].w, parts[1].w, parts[2].w}, 0)));
-  CHECK(at::equal(packed.w_scale,
-                  at::cat({parts[0].w_scale, parts[1].w_scale, parts[2].w_scale}, 0)));
+  CHECK(at::equal(drawtest::A(packed.w),
+                  at::cat({drawtest::A(parts[0].w), drawtest::A(parts[1].w),
+                           drawtest::A(parts[2].w)},
+                          0)));
+  CHECK(at::equal(drawtest::A(packed.w_scale),
+                  at::cat({drawtest::A(parts[0].w_scale), drawtest::A(parts[1].w_scale),
+                           drawtest::A(parts[2].w_scale)},
+                          0)));
   CHECK_EQ(packed.group, 256);
   CHECK(packed.mode == draw::QuantMode::INT8_MM);
 
@@ -470,9 +482,9 @@ TEST_CASE("pack_qkv's forward is bitwise the three separate q/k/v GEMMs") {
   // tens of seconds of dead compute per gate run.)
   const int64_t cm = 128;
   at::Tensor x_cpu = (at::randn({cm, k}) * 3).to(at::kBFloat16);
-  at::Tensor got_cpu = packed.forward(x_cpu);
-  at::Tensor want_cpu = at::cat({parts[0].forward(x_cpu), parts[1].forward(x_cpu),
-                                 parts[2].forward(x_cpu)}, -1);
+  at::Tensor got_cpu = drawtest::forward(packed, x_cpu);
+  at::Tensor want_cpu = at::cat({drawtest::forward(parts[0], x_cpu), drawtest::forward(parts[1], x_cpu),
+                                 drawtest::forward(parts[2], x_cpu)}, -1);
   CHECK(sizes(got_cpu) == std::vector<int64_t>({cm, 3 * n}));
   CHECK(at::equal(got_cpu, want_cpu));
 
@@ -483,13 +495,13 @@ TEST_CASE("pack_qkv's forward is bitwise the three separate q/k/v GEMMs") {
   const int64_t m = 4148;
   at::Tensor x = (at::randn({m, k}, bopts) * 3).to(at::kBFloat16);
   for (auto &p : parts) {
-    p.w = p.w.to(at::kCUDA);
-    p.w_scale = p.w_scale.to(at::kCUDA);
+    p.w = p.w.to(draw::kCUDA);
+    p.w_scale = p.w_scale.to(draw::kCUDA);
   }
-  packed.w = packed.w.to(at::kCUDA);
-  packed.w_scale = packed.w_scale.to(at::kCUDA);
-  at::Tensor got = packed.forward(x);
-  at::Tensor want = at::cat({parts[0].forward(x), parts[1].forward(x), parts[2].forward(x)}, -1);
+  packed.w = packed.w.to(draw::kCUDA);
+  packed.w_scale = packed.w_scale.to(draw::kCUDA);
+  at::Tensor got = drawtest::forward(packed, x);
+  at::Tensor want = at::cat({drawtest::forward(parts[0], x), drawtest::forward(parts[1], x), drawtest::forward(parts[2], x)}, -1);
   CHECK(sizes(got) == std::vector<int64_t>({m, 3 * n}));
   CHECK(at::equal(got, want));
 }
@@ -3497,7 +3509,7 @@ TEST_CASE("the tensor foundation allocates through a working cache with fenced r
       draw::Storage s = draw::alloc_storage(1 << 20, 0);
       CHECK(s->data != nullptr);
       CHECK_EQ(s->nbytes, 1 << 20);
-      CHECK_EQ(s->device_index, 0);
+      CHECK_EQ(s->device.index, 0);
     }
   }
   const draw::AllocatorStats mid = draw::allocator_stats();
@@ -3508,12 +3520,13 @@ TEST_CASE("the tensor foundation allocates through a working cache with fenced r
   // and ChannelsLast strides match at::empty's own CL allocation.
   {
     const draw::Storage s = draw::alloc_storage(2 * 3 * 4 * 5 * 4, 0);
-    const at::Tensor t = draw::to_aten(s, {2, 3, 4, 5}, {60, 20, 5, 1}, at::kFloat);
+    const at::Tensor t = draw::compat::to_aten(s, {2, 3, 4, 5}, {60, 20, 5, 1}, at::kFloat);
     CHECK_EQ(t.data_ptr(), s->data);
     CHECK_EQ(t.device(), dev);
     CHECK(t.is_contiguous());
-    const at::Tensor cl = draw::to_aten(s, {2, 3, 4, 5}, draw::channels_last_strides({2, 3, 4, 5}),
-                                        at::kFloat);
+    const at::Tensor cl =
+        draw::compat::to_aten(s, {2, 3, 4, 5}, draw::channels_last_strides({2, 3, 4, 5}),
+                              at::kFloat);
     const at::Tensor ref = at::empty({2, 3, 4, 5}, at::TensorOptions().dtype(at::kFloat).device(
                                                             dev).memory_format(
                                                             at::MemoryFormat::ChannelsLast));
@@ -3555,7 +3568,7 @@ TEST_CASE("the tensor foundation allocates through a working cache with fenced r
   // CPU face: 64B alignment (the c10 CPU allocator contract vectorized loops rely on).
   {
     draw::Storage s = draw::alloc_storage(1000, -1);
-    CHECK_EQ(s->device_index, -1);
+    CHECK_EQ(s->device.index, -1);
     CHECK_EQ(reinterpret_cast<uintptr_t>(s->data) % 64, 0);
   }
 }

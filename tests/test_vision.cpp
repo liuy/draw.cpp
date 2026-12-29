@@ -6,6 +6,8 @@
 #include "test_util.h"
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <doctest/doctest.h>
+
+using namespace drawtest;
 #include <ATen/cuda/CUDAContext.h>
 #include "vision.h"
 #include "safetensors.h"
@@ -20,9 +22,9 @@ TEST_CASE("the vision tower matches ComfyUI on the grey1024 reference") {
   std::ifstream probe(large);
   REQUIRE_MESSAGE(probe, "missing fixture: " << large << " (run tools/align/dump_vision.py)");
   draw::SafeFile f(large);
-  at::Tensor image_vl = f.load("image_vl");          // (1024,1024,3) fp32 0-1
-  at::Tensor patches_flat = f.load("patches_flat");  // (4096, 1536) fp32
-  at::Tensor merged_want = f.load("merged");         // (1024, 4096) fp32
+  at::Tensor image_vl = A(f.load("image_vl"));          // (1024,1024,3) fp32 0-1
+  at::Tensor patches_flat = A(f.load("patches_flat"));  // (4096, 1536) fp32
+  at::Tensor merged_want = A(f.load("merged"));         // (1024, 4096) fp32
   const auto grid_want = drawtest::json_ints(drawtest::load_json("vision_meta.json")["grid"]);
 
   draw::VisionConfig cfg;
@@ -52,7 +54,7 @@ TEST_CASE("the vision tower matches ComfyUI on the grey1024 reference") {
   CHECK(merged_rel == 0.0);
   REQUIRE_EQ(out.deepstack.size(), static_cast<size_t>(3));
   for (int i = 0; i < 3; i++) {
-    at::Tensor want = f.load("deepstack_" + std::to_string(i));
+    at::Tensor want = A(f.load("deepstack_" + std::to_string(i)));
     REQUIRE(sizes(out.deepstack[i]) == sizes(want));
     const double rel = drawtest::rel_err(out.deepstack[i].cpu(), want, 1e-6);
     MESSAGE("deepstack " << i << " rel err = " << rel);

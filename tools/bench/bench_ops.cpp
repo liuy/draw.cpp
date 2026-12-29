@@ -15,6 +15,11 @@
 #include "kernels.h"
 #include "ops.h"
 #include "quant.h"
+#include "compat.h"
+#include "aten_bridge.h"
+#include "quant.h"
+#include "compat.h"
+#include "aten_bridge.h"
 
 namespace {
 
@@ -120,12 +125,12 @@ void bench_gemm(int64_t m) {
     bench_row("int8_gemm", shape, [&] { draw::int8_gemm_lt(q, w); });
 
     draw::QuantLinear ql;
-    ql.w = w;
-    ql.w_scale = at::rand({n, 1}, f32) * 1e-3 + 1e-4;
+    ql.w = draw::compat::from_aten(w);
+    ql.w_scale = draw::compat::from_aten(at::rand({n, 1}, f32) * 1e-3 + 1e-4);
     ql.group = 256;
     ql.mode = draw::QuantMode::INT8_MM;
     at::Tensor x = at::randn({1, m, kDim}, bf16);
-    bench_row("int8_fwd", shape, [&] { ql.forward(x); });
+    bench_row("int8_fwd", shape, [&] { ql.forward(draw::compat::from_aten(x)); });
   }
 }
 

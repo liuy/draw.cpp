@@ -10,6 +10,8 @@
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <doctest/doctest.h>
 
+using namespace drawtest;
+
 #include "qwen_dit.h"
 #include "ops.h"
 #include "safetensors.h"
@@ -137,10 +139,10 @@ TEST_CASE("build_sequence's mask and rope table match the tensors ComfyUI dumped
 
   nlohmann::json meta = drawtest::load_json("dit_meta.json");
   draw::SafeFile f(large);
-  at::Tensor x = f.load("x").to(at::kBFloat16);
-  at::Tensor context = f.load("context").to(at::kBFloat16);
-  at::Tensor want_mask = f.load("mask0").to(at::kBool);
-  at::Tensor want_pe = f.load("pe");
+  at::Tensor x = A(f.load("x")).to(at::kBFloat16);
+  at::Tensor context = A(f.load("context")).to(at::kBFloat16);
+  at::Tensor want_mask = A(f.load("mask0")).to(at::kBool);
+  at::Tensor want_pe = A(f.load("pe"));
 
   draw::DiTConfig cfg;
   // build_sequence needs the real projections; the fixture only carries activations.

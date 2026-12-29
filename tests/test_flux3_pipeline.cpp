@@ -11,8 +11,10 @@
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <doctest/doctest.h>
 
+using namespace drawtest;
+
 #include "pipeline.h"
-#include "sampler.h"
+#include "draw_core/sampler.h"
 
 namespace {
 const char *MODELS_DIR = "/home/yliu/.gbot/plugins/data/draw/models";

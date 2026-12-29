@@ -15,6 +15,8 @@
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <doctest/doctest.h>
 
+using namespace drawtest;
+
 #include "qwen_vae.h"
 #include "ops.h"
 #include "pipeline.h"
@@ -137,7 +139,7 @@ TEST_CASE("the staged decode matches the python hook dump op by op") {
       bad++;
       return;
     }
-    at::Tensor want = ref.load(key);
+    at::Tensor want = A(ref.load(key));
     at::Tensor got = t.cpu();
     checked++;
     if (got.sizes() != want.sizes() ||
@@ -153,7 +155,7 @@ TEST_CASE("the staged decode matches the python hook dump op by op") {
       bad++;
     }
   };
-  at::Tensor img = vae.decode(fx.load("latent"), sink);
+  at::Tensor img = vae.decode(A(fx.load("latent")), sink);
   for (const draw::SafeTensor &st : ref.tensors()) {
     // "z"/"out"/"final" belong to the python wrapper's own captures: the C++ decode's
     // return value IS "out" and "final" is the pipeline-level fp32 process_output image.
@@ -187,11 +189,11 @@ TEST_CASE("decode reproduces the python reference's raw output bitwise") {
       std::printf("[vae-trace] %s\n", name.c_str());
       std::fflush(stdout);
     };
-    got = vae.decode(fx.load("latent"), trace_sink);
+    got = vae.decode(A(fx.load("latent")), trace_sink);
   } else {
-    got = vae.decode(fx.load("latent"));
+    got = vae.decode(A(fx.load("latent")));
   }
-  at::Tensor want = fx.load("out");
+  at::Tensor want = A(fx.load("out"));
   REQUIRE(sizes(got) == sizes(want));
   // doctest cannot stringify at::ScalarType (see AGENTS.md); cast to int.
   REQUIRE(static_cast<int>(got.scalar_type()) == static_cast<int>(want.scalar_type()));
@@ -222,7 +224,7 @@ TEST_CASE("decoding the sampler latents reproduces ComfyUI's PNG bytes") {
     draw::SafeFile fx(latent_path);
     draw::VAE vae(draw::VAEConfig{}, at::Device(at::kCUDA), wf);
 
-    at::Tensor img = vae.decode(fx.load(tc.latent_key)).to(at::kFloat).cpu();
+    at::Tensor img = vae.decode(A(fx.load(tc.latent_key))).to(at::kFloat).cpu();
     img = img.add_(1.0).div_(2.0).clamp_(0.0, 1.0);  // sd.py:513 process_output
     REQUIRE(sizes(img) == std::vector<int64_t>({1, 4, 1024, 1024}));
     const std::vector<uint8_t> got = draw::encode_png(img);

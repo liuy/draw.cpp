@@ -8,8 +8,10 @@
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <doctest/doctest.h>
 
+using namespace drawtest;
+
 #include "qwen_latent.h"
-#include "sampler.h"
+#include "draw_core/sampler.h"
 #include "qwen_dit.h"
 #include "safetensors.h"
 
@@ -57,7 +59,7 @@ TEST_CASE("make_noise matches ComfyUI's prepare_noise bit for bit") {
   std::vector<double> want;
   for (const auto &v : gt["noise_head8"]) want.push_back(v.get<double>());
 
-  at::Tensor n = draw::make_noise(42, {1, 64, 64, 64});
+  at::Tensor n = A(draw::make_noise(42, {1, 64, 64, 64}));
   CHECK(sizes(n) == std::vector<int64_t>({1, 64, 64, 64}));
   CHECK_EQ(drawtest::dtype_str(n.scalar_type()), drawtest::dtype_str(at::kFloat));
   at::Tensor head = n.flatten().slice(0, 0, 8).to(at::kDouble);
@@ -65,8 +67,8 @@ TEST_CASE("make_noise matches ComfyUI's prepare_noise bit for bit") {
   CHECK(std::abs(n.mean().item<double>() - gt["noise_mean"].get<double>()) < 1e-9);
 
   // The seed is re-set on every call, so the same seed gives the same noise.
-  CHECK(at::equal(n, draw::make_noise(42, {1, 64, 64, 64})));
-  CHECK_FALSE(at::equal(n, draw::make_noise(43, {1, 64, 64, 64})));
+  CHECK(at::equal(n, A(draw::make_noise(42, {1, 64, 64, 64}))));
+  CHECK_FALSE(at::equal(n, A(draw::make_noise(43, {1, 64, 64, 64}))));
 }
 
 TEST_CASE("isclose_one matches math.isclose(cfg, 1.0)") {
@@ -80,12 +82,12 @@ TEST_CASE("isclose_one matches math.isclose(cfg, 1.0)") {
 
 TEST_CASE("the Euler step matches k_diffusion's update") {
   const std::vector<double> sigmas = draw::simple_sigmas(0.69, 25);
-  at::Tensor noise = draw::make_noise(7, {1, 64, 8, 8});
+  at::Tensor noise = A(draw::make_noise(7, {1, 64, 8, 8}));
 
   // A model that predicts the noise itself (out = x/sigma) denoises to zero, so the step
   // must land exactly on x scaled to the next sigma.
   int calls = 0;
-  draw::DenoiseFn noise_predictor = [&](const at::Tensor &x, double sigma, const at::Tensor &) {
+  std::function<at::Tensor(const at::Tensor &, double, const at::Tensor &)> noise_predictor = [&](const at::Tensor &x, double sigma, const at::Tensor &) {
     calls++;
     return x - (x.to(at::kFloat) / sigma) * sigma;  // CONST.calculate_denoised
   };
@@ -96,7 +98,7 @@ TEST_CASE("the Euler step matches k_diffusion's update") {
   CHECK(drawtest::rel_err(one_step, noise * (sigmas[1] / sigmas[0]), 1e-6) <= 1e-6);
 
   // A model that outputs nothing leaves x untouched: denoised == x, so d == 0.
-  draw::DenoiseFn zero_out = [&](const at::Tensor &x, double sigma, const at::Tensor &) {
+  std::function<at::Tensor(const at::Tensor &, double, const at::Tensor &)> zero_out = [&](const at::Tensor &x, double sigma, const at::Tensor &) {
     return x - at::zeros_like(x) * sigma;
   };
   at::Tensor still = draw::sample(zero_out, {}, {}, noise, sigmas, 2.5);
@@ -111,7 +113,7 @@ TEST_CASE("cfg combines the two denoised predictions, and cfg 1.0 skips the nega
   // branch denoises to 0.75 and the unconditional to 0.25. cfg 2.5 combines them as
   // 0.25 + (0.75 - 0.25) * 2.5 = 1.5, and the Euler step gives 1 + (1 - 1.5)/1 * (0.5-1).
   int pos_calls = 0, neg_calls = 0;
-  draw::DenoiseFn fn = [&](const at::Tensor &x, double sigma, const at::Tensor &ctx) {
+  std::function<at::Tensor(const at::Tensor &, double, const at::Tensor &)> fn = [&](const at::Tensor &x, double sigma, const at::Tensor &ctx) {
     const bool is_pos = ctx.defined() && ctx.flatten()[0].item<double>() > 0.5;
     const double target = is_pos ? 0.25 : 0.75;
     if (is_pos) pos_calls++; else neg_calls++;
@@ -171,18 +173,18 @@ at::Tensor one_real_step(const std::string &latent_path, int64_t seed, double cf
   std::ifstream probe(latent_path);
   REQUIRE_MESSAGE(probe, "missing fixture: " << latent_path << " (run tools/align/dump_sample.py)");
   draw::SafeFile sf(latent_path);
-  at::Tensor ctx_pos = sf.load("context_pos");
-  at::Tensor ctx_neg = sf.load("context_neg");
+  at::Tensor ctx_pos = A(sf.load("context_pos"));
+  at::Tensor ctx_neg = A(sf.load("context_neg"));
 
   draw::SafeFile weights(DIT_PATH);
   draw::DiTConfig cfg_dit;
   draw::DiT dit(cfg_dit, at::Device(at::kCUDA), weights);
 
-  at::Tensor noise = draw::make_noise(seed, {1, 64, 64, 64});
+  at::Tensor noise = A(draw::make_noise(seed, {1, 64, 64, 64}));
   const std::vector<double> sigmas = draw::simple_sigmas(0.69, 1);
   REQUIRE_EQ(sigmas.size(), 2);
 
-  draw::DenoiseFn denoise = [&](const at::Tensor &x, double sigma, const at::Tensor &context) {
+  std::function<at::Tensor(const at::Tensor &, double, const at::Tensor &)> denoise = [&](const at::Tensor &x, double sigma, const at::Tensor &context) {
     calls++;
     at::Tensor t = at::tensor({sigma}, x.options());
     at::Tensor out = dit.forward(x.to(at::kBFloat16).to(at::kCUDA), t.to(at::kCUDA),
@@ -203,7 +205,7 @@ at::Tensor one_real_step(const std::string &latent_path, int64_t seed, double cf
 
 TEST_CASE("one real Euler step at 1024x1024 matches ComfyUI's latent") {
   const std::string path = drawtest::fixture_dir() + "/large/s1_latent.safetensors";
-  at::Tensor want = draw::SafeFile(path).load("latent_raw");
+  at::Tensor want = A(draw::SafeFile(path).load("latent_raw"));
 
   int calls = 0;
   at::Tensor got = one_real_step(path, 42, 2.5, calls);
@@ -221,7 +223,7 @@ TEST_CASE("one real Euler step at 1024x1024 matches ComfyUI's latent") {
 
 TEST_CASE("cfg 1.0 runs one forward per step and matches ComfyUI's single-branch latent") {
   const std::string path = drawtest::fixture_dir() + "/large/s1cfg1_latent.safetensors";
-  at::Tensor want = draw::SafeFile(path).load("latent_raw");
+  at::Tensor want = A(draw::SafeFile(path).load("latent_raw"));
 
   int calls = 0;
   at::Tensor got = one_real_step(path, 42, 1.0, calls);

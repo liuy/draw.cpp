@@ -9,12 +9,16 @@
 #include <vector>
 
 #include <nlohmann/json.hpp>
+
 #include <stb_image_write.h>
 
 #include "image.h"
+#include "test_util.h"
 #include "qwen_latent.h"
 #include "pipeline.h"
 #include "safetensors.h"
+
+using namespace drawtest;
 
 namespace {
 
@@ -108,9 +112,9 @@ int main() {
       const at::Tensor cpu_mean =
           draw::QwenImage21Latent::mean(at::Device(at::kCPU), at::kFloat);
       const at::Tensor cpu_std = draw::QwenImage21Latent::std(at::Device(at::kCPU), at::kFloat);
-      const at::Tensor round_tripped = (r.latent.cpu() - cpu_mean) / cpu_std;
-      if (!at::equal(round_tripped, ref_fixture.load("latent_raw"))) {
-        const double err = (round_tripped.to(at::kFloat) - ref_fixture.load("latent_raw"))
+      const at::Tensor round_tripped = (A(r.latent.cpu()) - cpu_mean) / cpu_std;
+      if (!at::equal(round_tripped, A(ref_fixture.load("latent_raw")))) {
+        const double err = (round_tripped.to(at::kFloat) - A(ref_fixture.load("latent_raw")))
                                .abs()
                                .max()
                                .item<double>();

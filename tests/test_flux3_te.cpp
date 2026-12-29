@@ -6,6 +6,12 @@
 #include "test_util.h"
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <doctest/doctest.h>
+
+using namespace drawtest;
+
+namespace {
+std::vector<int64_t> sizes(const at::Tensor &t) { return t.sizes().vec(); }
+}  // namespace
 #include "safetensors.h"
 #include "te.h"
 #include "text_encode.h"
@@ -68,7 +74,7 @@ TEST_CASE("the flux3 TE contexts match ComfyUI bitwise") {
   REQUIRE_MESSAGE(probe, "missing fixture: " << fixture << " (run tools/align/dump_flux3.py)");
   draw::SafeFile fx(fixture);
   draw::SafeFile wf(TE4B_PATH);
-  draw::Qwen3VL8B te(flux3_te_config(), at::Device(at::kCUDA), wf);
+  draw::Qwen3VL8B te(flux3_te_config(), drawtest::Dev(at::Device(at::kCUDA)), wf);
 
   draw::Qwen2Tokenizer tok(TOK_DIR);
   const draw::Flux3Prompt pos = draw::flux3_tokenize(tok, meta["pos_text"].get<std::string>());
@@ -83,16 +89,16 @@ TEST_CASE("the flux3 TE contexts match ComfyUI bitwise") {
   REQUIRE(pos_out.prelayers.defined());
   REQUIRE(neg_out.prelayers.defined());
   // llama.py stacks the tap INPUTS as (1, n_taps, S, hidden).
-  REQUIRE(pos_out.prelayers.sizes() ==
+  REQUIRE(sizes(A(pos_out.prelayers)) ==
           std::vector<int64_t>({1, 8, static_cast<int64_t>(pos.ids.size()), 2560}));
 
-  at::Tensor ctx_pos = draw::flux3_context(pos_out);
-  at::Tensor ctx_neg = draw::flux3_context(neg_out);
-  REQUIRE(ctx_pos.sizes() == std::vector<int64_t>({1, static_cast<int64_t>(pos.ids.size()), 20480}));
-  const at::Tensor want_pos = fx.load("context_pos");
-  const at::Tensor want_neg = fx.load("context_neg");
-  REQUIRE(want_pos.sizes() == ctx_pos.sizes());
-  REQUIRE(want_neg.sizes() == ctx_neg.sizes());
+  at::Tensor ctx_pos = A(draw::flux3_context(pos_out));
+  at::Tensor ctx_neg = A(draw::flux3_context(neg_out));
+  REQUIRE(sizes(ctx_pos) == std::vector<int64_t>({1, static_cast<int64_t>(pos.ids.size()), 20480}));
+  const at::Tensor want_pos = A(fx.load("context_pos"));
+  const at::Tensor want_neg = A(fx.load("context_neg"));
+  REQUIRE(sizes(want_pos) == sizes(ctx_pos));
+  REQUIRE(sizes(want_neg) == sizes(ctx_neg));
   // fp32 stream, no reduction-order freedom: bitwise equal, not merely close.
   const double e_pos = drawtest::rel_err(ctx_pos.cpu(), want_pos);
   const double e_neg = drawtest::rel_err(ctx_neg.cpu(), want_neg);

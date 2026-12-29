@@ -8,6 +8,8 @@
 #include "test_util.h"
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <doctest/doctest.h>
+
+using namespace drawtest;
 #include "qwen_vae.h"
 #include "safetensors.h"
 
@@ -20,8 +22,8 @@ TEST_CASE("the VAE encoder reproduces the reference latent") {
   std::ifstream probe(large);
   REQUIRE_MESSAGE(probe, "missing fixture: " << large << " (run tools/align/dump_vision.py)");
   draw::SafeFile fx(large);
-  at::Tensor image_vl = fx.load("image_vl");  // (1024,1024,3) fp32 0-1
-  at::Tensor want = fx.load("ref_latent");    // (1,64,64,64) fp32
+  at::Tensor image_vl = A(fx.load("image_vl"));  // (1024,1024,3) fp32 0-1
+  at::Tensor want = A(fx.load("ref_latent"));    // (1,64,64,64) fp32
 
   draw::VAEConfig cfg;
   draw::SafeFile weights("/home/yliu/apps/ComfyUI/models/vae/qwen_image_2.1_vae_bf16.safetensors");
@@ -61,7 +63,7 @@ TEST_CASE("the staged encode matches the python hook dump stage by stage") {
   std::ifstream probe(large);
   REQUIRE_MESSAGE(probe, "missing fixture: " << large << " (run tools/align/dump_vision.py)");
   draw::SafeFile fx(large);
-  at::Tensor image_vl = fx.load("image_vl");
+  at::Tensor image_vl = A(fx.load("image_vl"));
 
   draw::VAEConfig cfg;
   draw::SafeFile weights("/home/yliu/apps/ComfyUI/models/vae/qwen_image_2.1_vae_bf16.safetensors");
@@ -85,7 +87,7 @@ TEST_CASE("the staged encode matches the python hook dump stage by stage") {
       bad++;
       return;
     }
-    at::Tensor want = ref.load(name);
+    at::Tensor want = A(ref.load(name));
     at::Tensor got = t.cpu().to(at::kFloat);
     checked++;
     if (got.sizes() != want.sizes()) {

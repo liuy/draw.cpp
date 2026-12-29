@@ -10,6 +10,8 @@
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <doctest/doctest.h>
 
+using namespace drawtest;
+
 #include "qwen_dit.h"
 #include "qwen_latent.h"
 #include "ops.h"
@@ -30,11 +32,11 @@ TEST_CASE("one DiT step on the GPU matches ComfyUI's reference forward") {
   REQUIRE_MESSAGE(probe, "missing fixture: " << large << " (run tools/align/dump_dit.py)");
 
   draw::SafeFile f(large);
-  at::Tensor x = f.load("x").to(at::kBFloat16);
-  at::Tensor context = f.load("context").to(at::kBFloat16);
-  at::Tensor t = f.load("timesteps").to(at::kFloat);
-  at::Tensor want_out = f.load("out").to(at::kBFloat16);
-  at::Tensor want_hidden = f.load("hidden").to(at::kBFloat16);
+  at::Tensor x = A(f.load("x")).to(at::kBFloat16);
+  at::Tensor context = A(f.load("context")).to(at::kBFloat16);
+  at::Tensor t = A(f.load("timesteps")).to(at::kFloat);
+  at::Tensor want_out = A(f.load("out")).to(at::kBFloat16);
+  at::Tensor want_hidden = A(f.load("hidden")).to(at::kBFloat16);
 
   draw::DiTConfig cfg;
   REQUIRE_EQ(cfg.layers, 32);
@@ -69,9 +71,9 @@ TEST_CASE("the prefix-KV split step matches ComfyUI's cached forward bitwise") {
   }
 
   draw::SafeFile f(path);
-  at::Tensor x = f.load("x").to(at::kBFloat16).to(at::kCUDA);
-  at::Tensor context = f.load("context").to(at::kBFloat16).to(at::kCUDA);
-  at::Tensor t = f.load("timesteps").to(at::kFloat).to(at::kCUDA);
+  at::Tensor x = A(f.load("x")).to(at::kBFloat16).to(at::kCUDA);
+  at::Tensor context = A(f.load("context")).to(at::kBFloat16).to(at::kCUDA);
+  at::Tensor t = A(f.load("timesteps")).to(at::kFloat).to(at::kCUDA);
 
   draw::DiTConfig cfg;
   REQUIRE_EQ(cfg.layers, 32);
@@ -81,32 +83,32 @@ TEST_CASE("the prefix-KV split step matches ComfyUI's cached forward bitwise") {
   draw::PrefixKV cache;
   at::Tensor out = dit.forward(x, t, context, {}, {}, &cache);
   REQUIRE(cache.valid);
-  REQUIRE_EQ(cache.prefix_len, f.load("prefix_len").cpu().item<int64_t>());
+  REQUIRE_EQ(cache.prefix_len, A(f.load("prefix_len")).cpu().item<int64_t>());
   REQUIRE_EQ(cache.layers.size(), static_cast<size_t>(cfg.layers));
-  MESSAGE("step-1 out bitwise: " << at::equal(out.cpu(), f.load("out").to(at::kBFloat16)));
-  CHECK(at::equal(out.cpu(), f.load("out").to(at::kBFloat16)));
+  MESSAGE("step-1 out bitwise: " << at::equal(out.cpu(), A(f.load("out")).to(at::kBFloat16)));
+  CHECK(at::equal(out.cpu(), A(f.load("out")).to(at::kBFloat16)));
   for (int i = 0; i < cfg.layers; i++) {
     const at::Tensor kv = cache.layers[static_cast<size_t>(i)];
-    if (!at::equal(kv.select(1, 0).cpu(), f.load("kv" + std::to_string(i) + "_k")) ||
-        !at::equal(kv.select(1, 1).cpu(), f.load("kv" + std::to_string(i) + "_v"))) {
+    if (!at::equal(kv.select(1, 0).cpu(), A(f.load("kv" + std::to_string(i) + "_k"))) ||
+        !at::equal(kv.select(1, 1).cpu(), A(f.load("kv" + std::to_string(i) + "_v")))) {
       MESSAGE("cached K/V diverge at layer " << i);
       CHECK(false);
       break;
     }
   }
 
-  at::Tensor x2 = f.load("x2").to(at::kBFloat16).to(at::kCUDA);
-  at::Tensor t2 = f.load("timesteps2").to(at::kFloat).to(at::kCUDA);
+  at::Tensor x2 = A(f.load("x2")).to(at::kBFloat16).to(at::kCUDA);
+  at::Tensor t2 = A(f.load("timesteps2")).to(at::kFloat).to(at::kCUDA);
   at::Tensor out2 = dit.forward(x2, t2, context, {}, {}, &cache);
-  MESSAGE("step-2 (cached) out bitwise: " << at::equal(out2.cpu(), f.load("out2").to(at::kBFloat16)));
-  CHECK(at::equal(out2.cpu(), f.load("out2").to(at::kBFloat16)));
+  MESSAGE("step-2 (cached) out bitwise: " << at::equal(out2.cpu(), A(f.load("out2")).to(at::kBFloat16)));
+  CHECK(at::equal(out2.cpu(), A(f.load("out2")).to(at::kBFloat16)));
 
   // A value comparison cannot see a refill (recomputing the prefix would give
   // identical bits), so the third forward pins what is actually observable here: the
   // cache-hit path is deterministic - step-1's inputs re-run against the cache the
   // later forwards exercised must reproduce step-1's output bitwise.
   at::Tensor out3 = dit.forward(x, t, context, {}, {}, &cache);
-  CHECK(at::equal(out3.cpu(), f.load("out").to(at::kBFloat16)));
+  CHECK(at::equal(out3.cpu(), A(f.load("out")).to(at::kBFloat16)));
 }
 
 TEST_CASE("the img2img prefix-KV step matches ComfyUI's cached forward bitwise") {
@@ -122,12 +124,12 @@ TEST_CASE("the img2img prefix-KV step matches ComfyUI's cached forward bitwise")
   }
 
   draw::SafeFile f(path);
-  at::Tensor x = f.load("x").to(at::kBFloat16).to(at::kCUDA);
-  at::Tensor context = f.load("context").to(at::kBFloat16).to(at::kCUDA);
-  at::Tensor t = f.load("timesteps").to(at::kFloat).to(at::kCUDA);
-  at::Tensor ref = draw::QwenImage21Latent::process_in(f.load("ref_latent")).to(at::kBFloat16)
+  at::Tensor x = A(f.load("x")).to(at::kBFloat16).to(at::kCUDA);
+  at::Tensor context = A(f.load("context")).to(at::kBFloat16).to(at::kCUDA);
+  at::Tensor t = A(f.load("timesteps")).to(at::kFloat).to(at::kCUDA);
+  at::Tensor ref = draw::QwenImage21Latent::process_in(A(f.load("ref_latent"))).to(at::kBFloat16)
                        .to(at::kCUDA);
-  const int slot = f.load("slots").cpu().item<int>();
+  const int slot = A(f.load("slots")).cpu().item<int>();
   const std::vector<int> slots{slot};
 
   draw::DiTConfig cfg;
@@ -137,22 +139,22 @@ TEST_CASE("the img2img prefix-KV step matches ComfyUI's cached forward bitwise")
   draw::PrefixKV cache;
   at::Tensor out = dit.forward(x, t, context, {ref}, slots, &cache);
   REQUIRE(cache.valid);
-  MESSAGE("step-1 out bitwise: " << at::equal(out.cpu(), f.load("out").to(at::kBFloat16)));
-  CHECK(at::equal(out.cpu(), f.load("out").to(at::kBFloat16)));
+  MESSAGE("step-1 out bitwise: " << at::equal(out.cpu(), A(f.load("out")).to(at::kBFloat16)));
+  CHECK(at::equal(out.cpu(), A(f.load("out")).to(at::kBFloat16)));
   for (int i : {0, 16, 31}) {
     const at::Tensor kv = cache.layers[static_cast<size_t>(i)];
-    if (!at::equal(kv.select(1, 0).cpu(), f.load("kv" + std::to_string(i) + "_k")) ||
-        !at::equal(kv.select(1, 1).cpu(), f.load("kv" + std::to_string(i) + "_v"))) {
+    if (!at::equal(kv.select(1, 0).cpu(), A(f.load("kv" + std::to_string(i) + "_k"))) ||
+        !at::equal(kv.select(1, 1).cpu(), A(f.load("kv" + std::to_string(i) + "_v")))) {
       MESSAGE("cached K/V diverge at layer " << i);
       CHECK(false);
     }
   }
 
-  at::Tensor x2 = f.load("x2").to(at::kBFloat16).to(at::kCUDA);
-  at::Tensor t2 = f.load("timesteps2").to(at::kFloat).to(at::kCUDA);
+  at::Tensor x2 = A(f.load("x2")).to(at::kBFloat16).to(at::kCUDA);
+  at::Tensor t2 = A(f.load("timesteps2")).to(at::kFloat).to(at::kCUDA);
   at::Tensor out2 = dit.forward(x2, t2, context, {ref}, slots, &cache);
-  MESSAGE("step-2 (cached) out bitwise: " << at::equal(out2.cpu(), f.load("out2").to(at::kBFloat16)));
-  CHECK(at::equal(out2.cpu(), f.load("out2").to(at::kBFloat16)));
+  MESSAGE("step-2 (cached) out bitwise: " << at::equal(out2.cpu(), A(f.load("out2")).to(at::kBFloat16)));
+  CHECK(at::equal(out2.cpu(), A(f.load("out2")).to(at::kBFloat16)));
 }
 
 TEST_CASE("img2img real-shape DiT step (M=8250) is bitwise the python sampler probe") {
@@ -168,12 +170,12 @@ TEST_CASE("img2img real-shape DiT step (M=8250) is bitwise the python sampler pr
   }
 
   draw::SafeFile f(path);
-  at::Tensor x = f.load("x").to(at::kBFloat16).to(at::kCUDA);
-  at::Tensor context = f.load("context").to(at::kBFloat16).to(at::kCUDA);
-  at::Tensor t = f.load("timesteps").to(at::kFloat).to(at::kCUDA);
-  at::Tensor ref = draw::QwenImage21Latent::process_in(f.load("ref_latent")).to(at::kBFloat16)
+  at::Tensor x = A(f.load("x")).to(at::kBFloat16).to(at::kCUDA);
+  at::Tensor context = A(f.load("context")).to(at::kBFloat16).to(at::kCUDA);
+  at::Tensor t = A(f.load("timesteps")).to(at::kFloat).to(at::kCUDA);
+  at::Tensor ref = draw::QwenImage21Latent::process_in(A(f.load("ref_latent"))).to(at::kBFloat16)
                        .to(at::kCUDA);
-  const int slot = f.load("slots").cpu().item<int>();
+  const int slot = A(f.load("slots")).cpu().item<int>();
   const std::vector<int> slots{slot};
 
   draw::DiTConfig cfg;
@@ -182,19 +184,19 @@ TEST_CASE("img2img real-shape DiT step (M=8250) is bitwise the python sampler pr
 
   // The op the python run served through comfy_kitchen's registry (eager backend): the
   // C++ rms_rope must reproduce it bitwise at this shape too.
-  auto [qg, kg] = draw::rms_rope(f.load("rms_q_in").to(at::kCUDA), f.load("rms_k_in").to(at::kCUDA),
-                                 f.load("rms_pe").to(at::kCUDA), f.load("rms_qs").to(at::kCUDA),
-                                 f.load("rms_ks").to(at::kCUDA), 1e-6);
-  CHECK(at::equal(qg.cpu(), f.load("rms_q_out")));
-  CHECK(at::equal(kg.cpu(), f.load("rms_k_out")));
+  auto [qg, kg] = draw::rms_rope(A(f.load("rms_q_in")).to(at::kCUDA), A(f.load("rms_k_in")).to(at::kCUDA),
+                                 A(f.load("rms_pe")).to(at::kCUDA), A(f.load("rms_qs")).to(at::kCUDA),
+                                 A(f.load("rms_ks")).to(at::kCUDA), 1e-6);
+  CHECK(at::equal(qg.cpu(), A(f.load("rms_q_out"))));
+  CHECK(at::equal(kg.cpu(), A(f.load("rms_k_out"))));
 
   auto seq = dit.build_sequence(x, context, {ref}, slots);
   CHECK(drawtest::dtype_str(seq.pe.scalar_type()) == "Float");
-  CHECK(at::equal(seq.pe.cpu(), f.load("pe")));
-  MESSAGE("hidden bitwise: " << at::equal(seq.hidden.cpu(), f.load("hidden")));
-  CHECK(at::equal(seq.hidden.cpu(), f.load("hidden")));
+  CHECK(at::equal(seq.pe.cpu(), A(f.load("pe"))));
+  MESSAGE("hidden bitwise: " << at::equal(seq.hidden.cpu(), A(f.load("hidden"))));
+  CHECK(at::equal(seq.hidden.cpu(), A(f.load("hidden"))));
 
   at::Tensor out = dit.forward(x, t, context, {ref}, slots);
-  MESSAGE("out bitwise: " << at::equal(out.cpu(), f.load("out").to(at::kBFloat16)));
-  CHECK(at::equal(out.cpu(), f.load("out").to(at::kBFloat16)));
+  MESSAGE("out bitwise: " << at::equal(out.cpu(), A(f.load("out")).to(at::kBFloat16)));
+  CHECK(at::equal(out.cpu(), A(f.load("out")).to(at::kBFloat16)));
 }

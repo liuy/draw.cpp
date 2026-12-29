@@ -10,8 +10,14 @@
 #include "test_util.h"
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <doctest/doctest.h>
+
+using namespace drawtest;
+
+namespace {
+std::vector<int64_t> sizes(const at::Tensor &t) { return t.sizes().vec(); }
+}  // namespace
 #include "flux3_dit.h"
-#include "sampler.h"
+#include "draw_core/sampler.h"
 #include "safetensors.h"
 
 namespace {
@@ -35,7 +41,7 @@ draw::SafeFile &fixture() {
 
 draw::Flux3DiT &dit() {
   static draw::SafeFile wf(DIT_PATH);
-  static draw::Flux3DiT model(draw::Flux3Config{}, at::Device(at::kCUDA), wf);
+  static draw::Flux3DiT model(draw::Flux3Config{}, drawtest::Dev(at::Device(at::kCUDA)), wf);
   return model;
 }
 
@@ -66,7 +72,7 @@ draw::SafeFile &base_i2i_te_fixture() {
 
 draw::Flux3DiT &base_dit() {
   static draw::SafeFile wf(BASE_DIT_PATH);
-  static draw::Flux3DiT model(draw::Flux3Config{}, at::Device(at::kCUDA), wf);
+  static draw::Flux3DiT model(draw::Flux3Config{}, drawtest::Dev(at::Device(at::kCUDA)), wf);
   return model;
 }
 }  // namespace
@@ -77,23 +83,23 @@ TEST_CASE("one flux3 DiT forward matches ComfyUI's capture bitwise") {
   const int steps = meta["steps"].get<int>();
   REQUIRE(sigmas.size() == static_cast<size_t>(steps) + 1);
   draw::SafeFile &fx = fixture();
-  at::Tensor ctx = fx.load("ctx0").cuda();
+  at::Tensor ctx = A(fx.load("ctx0")).cuda();
   REQUIRE(drawtest::dtype_str(ctx.scalar_type()) == "BFloat16");
   REQUIRE(ctx.sizes() == std::vector<int64_t>({1, 80, 20480}));
 
   // The first and the last sampler forward; every intermediate step shares the code path.
   for (const std::string step : std::vector<std::string>{"0", std::to_string(steps - 1)}) {
-    at::Tensor x = fx.load("x" + step).to(at::kBFloat16).cuda();
-    at::Tensor t = fx.load("t" + step).cuda();
+    at::Tensor x = A(fx.load("x" + step)).to(at::kBFloat16).cuda();
+    at::Tensor t = A(fx.load("t" + step)).cuda();
     REQUIRE(x.sizes() == std::vector<int64_t>({1, 128, 64, 64}));
     REQUIRE(drawtest::dtype_str(t.scalar_type()) == "Float");
-    at::Tensor out = dit().forward(x, t, ctx, sigmas);
-    REQUIRE(out.sizes() == std::vector<int64_t>({1, 128, 64, 64}));
+    at::Tensor out = A(dit().forward(D(x), D(t), D(ctx), sigmas));
+    REQUIRE(sizes(out) == std::vector<int64_t>({1, 128, 64, 64}));
     // The fixture holds the fp32 copy of the reference's bf16 output; the cast back is
     // exact, so bitwise equality is the gate.
-    const double e = drawtest::rel_err(out.cpu().to(at::kFloat), fx.load("out" + step));
+    const double e = drawtest::rel_err(out.cpu().to(at::kFloat), A(fx.load("out" + step)));
     MESSAGE("step " << step << " rel err = " << e);
-    CHECK(out.cpu().to(at::kFloat).equal(fx.load("out" + step)));
+    CHECK(out.cpu().to(at::kFloat).equal(A(fx.load("out" + step))));
   }
 }
 
@@ -102,17 +108,17 @@ TEST_CASE("16 euler steps from the fixture noise reproduce the clean latent bitw
   const std::vector<double> sigmas = json_sigmas(meta);
   const int steps = meta["steps"].get<int>();
   draw::SafeFile &fx = fixture();
-  at::Tensor noise = fx.load("noise").cuda();
-  at::Tensor ctx = fx.load("ctx0").cuda();
+  at::Tensor noise = A(fx.load("noise")).cuda();
+  at::Tensor ctx = A(fx.load("ctx0")).cuda();
 
   int calls = 0;
   std::vector<at::Tensor> step_inputs;
-  const draw::DenoiseFn denoise = [&](const at::Tensor &x, double sigma,
+  const std::function<at::Tensor(const at::Tensor &, double, const at::Tensor &)> denoise = [&](const at::Tensor &x, double sigma,
                                       const at::Tensor &c) {
     calls++;
     step_inputs.push_back(x.to(at::kBFloat16).cpu());
     at::Tensor t = at::tensor({sigma}, x.options());
-    at::Tensor out = dit().forward(x.to(at::kBFloat16), t, c, sigmas);
+    at::Tensor out = A(dit().forward(D(x.to(at::kBFloat16)), D(t), D(c), sigmas));
     // CONST.calculate_denoised, exactly what the production denoise closure folds in.
     return x - out.to(at::kFloat) * sigma;
   };
@@ -125,7 +131,7 @@ TEST_CASE("16 euler steps from the fixture noise reproduce the clean latent bitw
   int first_bad = -1;
   double first_err = 0.0;
   for (int i = 0; i < steps; i++) {
-    at::Tensor want = fx.load("x" + std::to_string(i));
+    at::Tensor want = A(fx.load("x" + std::to_string(i)));
     if (!step_inputs[i].to(at::kFloat).equal(want)) {
       if (first_bad < 0) {
         first_bad = i;
@@ -137,9 +143,9 @@ TEST_CASE("16 euler steps from the fixture noise reproduce the clean latent bitw
     MESSAGE("loop state first diverges at step " << first_bad << ", rel err " << first_err);
   }
   CHECK(first_bad == -1);
-  const double e = drawtest::rel_err(latent.cpu(), fx.load("latent_raw"));
+  const double e = drawtest::rel_err(latent.cpu(), A(fx.load("latent_raw")));
   MESSAGE("latent rel err = " << e);
-  CHECK(latent.cpu().equal(fx.load("latent_raw")));
+  CHECK(latent.cpu().equal(A(fx.load("latent_raw"))));
 }
 
 TEST_CASE("base preprocess_txt reproduces the reference's per-cond text states bitwise") {
@@ -148,13 +154,15 @@ TEST_CASE("base preprocess_txt reproduces the reference's per-cond text states b
   REQUIRE(meta["forwards_captured"].get<int>() == meta["steps"].get<int>());
   REQUIRE_FALSE(base_dit().flow_map());
   REQUIRE(base_te_fixture().has("context_pos"));
-  at::Tensor ts_pos = base_dit().preprocess_txt(base_te_fixture().load("context_pos").to(at::kBFloat16).cuda());
-  at::Tensor ts_neg = base_dit().preprocess_txt(base_te_fixture().load("context_neg").to(at::kBFloat16).cuda());
+  at::Tensor ts_pos =
+      A(base_dit().preprocess_txt(D(A(base_te_fixture().load("context_pos")).to(at::kBFloat16).cuda())));
+  at::Tensor ts_neg =
+      A(base_dit().preprocess_txt(D(A(base_te_fixture().load("context_neg")).to(at::kBFloat16).cuda())));
   // cond_cat stacked the per-cond states into the batch-2 forward input.
   at::Tensor ts2 = at::cat({ts_neg, ts_pos});
   REQUIRE(ts2.sizes() == std::vector<int64_t>({2, 80, 3072}));
   REQUIRE(drawtest::dtype_str(ts2.scalar_type()) == "BFloat16");
-  at::Tensor want = base_fixture().load("txt_states0");
+  at::Tensor want = A(base_fixture().load("txt_states0"));
   MESSAGE("txt_states pos rel err = "
           << drawtest::rel_err(ts_pos.cpu().to(at::kFloat), want.slice(0, 1, 2)));
   MESSAGE("txt_states neg rel err = "
@@ -170,18 +178,18 @@ TEST_CASE("one base DiT forward matches the batched capture bitwise") {
   const int steps = meta["steps"].get<int>();
   REQUIRE(sigmas.size() == static_cast<size_t>(steps) + 1);
   draw::SafeFile &fx = base_fixture();
-  at::Tensor ts = fx.load("txt_states0").cuda();
+  at::Tensor ts = A(fx.load("txt_states0")).cuda();
   REQUIRE(ts.sizes() == std::vector<int64_t>({2, 80, 3072}));
 
   for (const std::string step : std::vector<std::string>{"0", "1", std::to_string(steps - 1)}) {
-    at::Tensor x = fx.load("x" + step).to(at::kBFloat16).cuda();
-    at::Tensor t = fx.load("t" + step).cuda();
+    at::Tensor x = A(fx.load("x" + step)).to(at::kBFloat16).cuda();
+    at::Tensor t = A(fx.load("t" + step)).cuda();
     REQUIRE(x.sizes() == std::vector<int64_t>({2, 128, 64, 64}));
-    at::Tensor out = base_dit().forward(x, t, at::Tensor(), sigmas, {}, ts);
-    REQUIRE(out.sizes() == std::vector<int64_t>({2, 128, 64, 64}));
-    const double e = drawtest::rel_err(out.cpu().to(at::kFloat), fx.load("out" + step));
+    at::Tensor out = A(base_dit().forward(D(x), D(t), draw::Tensor(), sigmas, {}, D(ts)));
+    REQUIRE(sizes(out) == std::vector<int64_t>({2, 128, 64, 64}));
+    const double e = drawtest::rel_err(out.cpu().to(at::kFloat), A(fx.load("out" + step)));
     MESSAGE("base step " << step << " rel err = " << e);
-    CHECK(out.cpu().to(at::kFloat).equal(fx.load("out" + step)));
+    CHECK(out.cpu().to(at::kFloat).equal(A(fx.load("out" + step))));
   }
 }
 
@@ -190,21 +198,21 @@ TEST_CASE("50 batched euler steps at cfg 4 reproduce the base anchor latent bitw
   const std::vector<double> sigmas = json_sigmas(meta);
   const int steps = meta["steps"].get<int>();
   draw::SafeFile &fx = base_fixture();
-  at::Tensor noise = fx.load("noise").cuda();
+  at::Tensor noise = A(fx.load("noise")).cuda();
   at::Tensor ts_pos =
-      base_dit().preprocess_txt(base_te_fixture().load("context_pos").to(at::kBFloat16).cuda());
+      A(base_dit().preprocess_txt(D(A(base_te_fixture().load("context_pos")).to(at::kBFloat16).cuda())));
   at::Tensor ts_neg =
-      base_dit().preprocess_txt(base_te_fixture().load("context_neg").to(at::kBFloat16).cuda());
+      A(base_dit().preprocess_txt(D(A(base_te_fixture().load("context_neg")).to(at::kBFloat16).cuda())));
 
   int calls = 0;
   std::vector<at::Tensor> step_inputs;
-  const draw::PairDenoiseFn denoise = [&](const at::Tensor &x, double sigma) {
+  const std::function<std::pair<at::Tensor, at::Tensor>(const at::Tensor &, double)> denoise = [&](const at::Tensor &x, double sigma) {
     calls++;
     step_inputs.push_back(x.to(at::kBFloat16).cpu());
     at::Tensor x2 = at::cat({x, x});
     at::Tensor t2 = at::tensor({sigma, sigma}, x.options());
-  at::Tensor out = base_dit().forward(x2.to(at::kBFloat16), t2, at::Tensor(), sigmas, {},
-                                      at::cat({ts_neg, ts_pos}));
+  at::Tensor out = A(base_dit().forward(D(x2.to(at::kBFloat16)), D(t2), draw::Tensor(),
+                                        sigmas, {}, D(at::cat({ts_neg, ts_pos}))));
   at::Tensor den2 = x2 - out.to(at::kFloat) * sigma;
   // The reference batch rows are uncond first (samplers.py:270); the pair is
   // (cond, uncond).
@@ -221,7 +229,7 @@ TEST_CASE("50 batched euler steps at cfg 4 reproduce the base anchor latent bitw
     // gate pins every step in between - a diverged loop state cannot re-converge bitwise.
     if (!fx.has("x" + std::to_string(i))) continue;
     // The captures hold the batch-2 forward input; both rows are the same loop state.
-    at::Tensor want = fx.load("x" + std::to_string(i)).slice(0, 0, 1);
+    at::Tensor want = A(fx.load("x" + std::to_string(i))).slice(0, 0, 1);
     at::Tensor got = step_inputs[static_cast<size_t>(i)];
     if (got.sizes() != want.sizes() || !got.equal(want)) {
       if (first_bad < 0) {
@@ -234,9 +242,9 @@ TEST_CASE("50 batched euler steps at cfg 4 reproduce the base anchor latent bitw
     MESSAGE("base loop state first diverges at step " << first_bad << ", rel err " << first_err);
   }
   CHECK(first_bad == -1);
-  const double e = drawtest::rel_err(latent.cpu(), fx.load("latent_raw"));
+  const double e = drawtest::rel_err(latent.cpu(), A(fx.load("latent_raw")));
   MESSAGE("base latent rel err = " << e);
-  CHECK(latent.cpu().equal(fx.load("latent_raw")));
+  CHECK(latent.cpu().equal(A(fx.load("latent_raw"))));
 }
 
 TEST_CASE("base preprocess_ref reproduces the reference's ref states bitwise") {
@@ -249,12 +257,12 @@ TEST_CASE("base preprocess_ref reproduces the reference's ref states bitwise") {
   REQUIRE(meta["ref_rows_identical"].get<bool>());
   REQUIRE_FALSE(base_dit().flow_map());
   at::Tensor ref_latent =
-      i2i_ref_fixture().load("ref_latent_raw").to(at::kBFloat16).cuda();
+      A(i2i_ref_fixture().load("ref_latent_raw")).to(at::kBFloat16).cuda();
   REQUIRE(ref_latent.sizes() == std::vector<int64_t>({1, 128, 64, 64}));
-  at::Tensor rs = base_dit().preprocess_ref({ref_latent});
+  at::Tensor rs = A(base_dit().preprocess_ref({D(ref_latent)}));
   REQUIRE(rs.sizes() == std::vector<int64_t>({1, 4096, 3072}));
   REQUIRE(drawtest::dtype_str(rs.scalar_type()) == "BFloat16");
-  at::Tensor want = i2i_fixture().load("ref_states0");
+  at::Tensor want = A(i2i_fixture().load("ref_states0"));
   REQUIRE(want.sizes() == std::vector<int64_t>({2, 4096, 3072}));
   // Both rows of the capture carry the same ref states (cond_cat of two identical conds).
   const double er = drawtest::rel_err(want.slice(0, 0, 1), want.slice(0, 1, 2));
@@ -271,20 +279,20 @@ TEST_CASE("one base i2i DiT forward matches the batched capture bitwise") {
   const int steps = meta["steps"].get<int>();
   REQUIRE(sigmas.size() == static_cast<size_t>(steps) + 1);
   draw::SafeFile &fx = i2i_fixture();
-  at::Tensor ts = fx.load("txt_states0").cuda();
-  at::Tensor rs = fx.load("ref_states0").cuda();
+  at::Tensor ts = A(fx.load("txt_states0")).cuda();
+  at::Tensor rs = A(fx.load("ref_states0")).cuda();
   REQUIRE(ts.sizes() == std::vector<int64_t>({2, 80, 3072}));
   REQUIRE(rs.sizes() == std::vector<int64_t>({2, 4096, 3072}));
 
   for (const std::string step : std::vector<std::string>{"0", std::to_string(steps - 1)}) {
-    at::Tensor x = fx.load("x" + step).to(at::kBFloat16).cuda();
-    at::Tensor t = fx.load("t" + step).cuda();
+    at::Tensor x = A(fx.load("x" + step)).to(at::kBFloat16).cuda();
+    at::Tensor t = A(fx.load("t" + step)).cuda();
     REQUIRE(x.sizes() == std::vector<int64_t>({2, 128, 64, 64}));
-    at::Tensor out = base_dit().forward(x, t, at::Tensor(), sigmas, {}, ts, rs, {{64, 64}});
-    REQUIRE(out.sizes() == std::vector<int64_t>({2, 128, 64, 64}));
-    const double e = drawtest::rel_err(out.cpu().to(at::kFloat), fx.load("out" + step));
+    at::Tensor out = A(base_dit().forward(D(x), D(t), draw::Tensor(), sigmas, {}, D(ts), D(rs), {{64, 64}}));
+    REQUIRE(sizes(out) == std::vector<int64_t>({2, 128, 64, 64}));
+    const double e = drawtest::rel_err(out.cpu().to(at::kFloat), A(fx.load("out" + step)));
     MESSAGE("base i2i step " << step << " rel err = " << e);
-    CHECK(out.cpu().to(at::kFloat).equal(fx.load("out" + step)));
+    CHECK(out.cpu().to(at::kFloat).equal(A(fx.load("out" + step))));
   }
 }
 
@@ -293,24 +301,25 @@ TEST_CASE("50 batched euler i2i steps at cfg 4 reproduce the base i2i anchor lat
   const std::vector<double> sigmas = json_sigmas(meta);
   const int steps = meta["steps"].get<int>();
   draw::SafeFile &fx = i2i_fixture();
-  at::Tensor noise = fx.load("noise").cuda();
+  at::Tensor noise = A(fx.load("noise")).cuda();
   at::Tensor ts_pos =
-      base_dit().preprocess_txt(base_i2i_te_fixture().load("context_pos").to(at::kBFloat16).cuda());
+      A(base_dit().preprocess_txt(D(A(base_i2i_te_fixture().load("context_pos")).to(at::kBFloat16).cuda())));
   at::Tensor ts_neg =
-      base_dit().preprocess_txt(base_i2i_te_fixture().load("context_neg").to(at::kBFloat16).cuda());
+      A(base_dit().preprocess_txt(D(A(base_i2i_te_fixture().load("context_neg")).to(at::kBFloat16).cuda())));
   at::Tensor rs =
-      base_dit().preprocess_ref({i2i_ref_fixture().load("ref_latent_raw").to(at::kBFloat16).cuda()});
+      A(base_dit().preprocess_ref({D(A(i2i_ref_fixture().load("ref_latent_raw")).to(at::kBFloat16).cuda())}));
 
   int calls = 0;
   std::vector<at::Tensor> step_inputs;
-  const draw::PairDenoiseFn denoise = [&](const at::Tensor &x, double sigma) {
+  const std::function<std::pair<at::Tensor, at::Tensor>(const at::Tensor &, double)> denoise = [&](const at::Tensor &x, double sigma) {
     calls++;
     step_inputs.push_back(x.to(at::kBFloat16).cpu());
     at::Tensor x2 = at::cat({x, x});
     at::Tensor t2 = at::tensor({sigma, sigma}, x.options());
-    at::Tensor out = base_dit().forward(x2.to(at::kBFloat16), t2, at::Tensor(), sigmas, {},
-                                        at::cat({ts_neg, ts_pos}), at::cat({rs, rs}),
-                                        {{64, 64}});
+    at::Tensor out = A(base_dit().forward(D(x2.to(at::kBFloat16)), D(t2), draw::Tensor(),
+                                        sigmas, {},
+                                        D(at::cat({ts_neg, ts_pos})), D(at::cat({rs, rs})),
+                                        {{64, 64}}));
     at::Tensor den2 = x2 - out.to(at::kFloat) * sigma;
     return std::make_pair(den2.slice(0, 1, 2), den2.slice(0, 0, 1));
   };
@@ -320,7 +329,7 @@ TEST_CASE("50 batched euler i2i steps at cfg 4 reproduce the base i2i anchor lat
   double first_err = 0.0;
   for (int i = 0; i < steps; i++) {
     if (!fx.has("x" + std::to_string(i))) continue;
-    at::Tensor want = fx.load("x" + std::to_string(i)).slice(0, 0, 1);
+    at::Tensor want = A(fx.load("x" + std::to_string(i))).slice(0, 0, 1);
     at::Tensor got = step_inputs[static_cast<size_t>(i)];
     if (got.sizes() != want.sizes() || !got.equal(want)) {
       if (first_bad < 0) {
@@ -333,20 +342,20 @@ TEST_CASE("50 batched euler i2i steps at cfg 4 reproduce the base i2i anchor lat
     MESSAGE("base i2i loop state first diverges at step " << first_bad << ", rel err " << first_err);
   }
   CHECK(first_bad == -1);
-  const double e = drawtest::rel_err(latent.cpu(), fx.load("latent_raw"));
+  const double e = drawtest::rel_err(latent.cpu(), A(fx.load("latent_raw")));
   MESSAGE("base i2i latent rel err = " << e);
-  CHECK(latent.cpu().equal(fx.load("latent_raw")));
+  CHECK(latent.cpu().equal(A(fx.load("latent_raw"))));
 }
 
 TEST_CASE("sample_batched rejects the cfg~1 misuse its router forbids") {
   // comfy's cfg1 optimization (samplers.py:621) routes cfg~1 to the batch-1 path;
   // sample_batched is the batch-2 leg and must refuse that band (guard added after
   // the reviewer flagged the router/guard tolerance mismatch).
-  const draw::PairDenoiseFn flat = [](const at::Tensor &x, double) {
+  const std::function<std::pair<at::Tensor, at::Tensor>(const at::Tensor &, double)> flat = [](const at::Tensor &x, double) {
     return std::make_pair(at::zeros_like(x), at::zeros_like(x));
   };
   REQUIRE_THROWS_AS(draw::sample_batched(flat, at::zeros({1, 1, 2, 2}),
                                           {1.0, 0.5, 0.0}, 1.0),
-                    c10::Error);
+                    std::runtime_error);
   draw::sample_batched(flat, at::zeros({1, 1, 2, 2}), {1.0, 0.5, 0.0}, 1.000005);
 }

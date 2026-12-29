@@ -11,6 +11,8 @@
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <doctest/doctest.h>
 
+using namespace drawtest;
+
 #include "flux2_vae.h"
 #include "pipeline.h"
 #include "safetensors.h"
@@ -37,25 +39,25 @@ TEST_CASE("the flux2 decode chain matches ComfyUI bitwise at every stage") {
   std::ifstream probe(fixture);
   REQUIRE_MESSAGE(probe, "missing fixture: " << fixture << " (run tools/align/dump_flux2_vae.py)");
   draw::SafeFile anchor(anchor_latent());
-  at::Tensor latent = anchor.load("latent_tensor").to(at::kFloat);
+  at::Tensor latent = A(anchor.load("latent_tensor")).to(at::kFloat);
   REQUIRE(latent.sizes() == std::vector<int64_t>({1, 128, 64, 64}));
 
   draw::SafeFile fx(drawtest::fixture_path(FIXTURE));
   draw::SafeFile wf(VAE_PATH);
-  draw::Flux2VAE vae(at::Device(at::kCUDA), wf);
+  draw::Flux2VAE vae(drawtest::Dev(at::Device(at::kCUDA)), wf);
 
   std::map<std::string, at::Tensor> stages;
-  const draw::Flux2StageSink sink = [&](const std::string &name, const at::Tensor &t) {
-    stages[name] = t.detach().to(at::kCPU).contiguous().clone();
+  const draw::Flux2StageSink sink = [&](const std::string &name, const draw::Tensor &t) {
+    stages[name] = A(t).detach().to(at::kCPU).contiguous().clone();
   };
-  at::Tensor img = vae.decode(latent, sink);
+  at::Tensor img = A(vae.decode(D(latent), sink));
 
   for (const char *name : {"z16", "postq_in", "postq", "conv_in", "mid0", "attn", "mid1",
                            "up0_in", "up0_out", "up1_in", "up1_out", "up2_in", "up2_out",
                            "up3_in", "up3_out", "dec"}) {
     auto it = stages.find(name);
     REQUIRE_MESSAGE(it != stages.end(), "stage not captured: " << name);
-    at::Tensor want = fx.load(name);
+    at::Tensor want = A(fx.load(name));
     INFO(name << " got " << drawtest::dtype_str(it->second.scalar_type()) << " "
               << it->second.sizes() << " want " << drawtest::dtype_str(want.scalar_type())
               << " " << want.sizes());
@@ -70,7 +72,7 @@ TEST_CASE("the flux2 decode chain matches ComfyUI bitwise at every stage") {
   REQUIRE(img.sizes() == std::vector<int64_t>({1, 3, 1024, 1024}));
   REQUIRE(drawtest::dtype_str(img.scalar_type()) == "Float");
   at::Tensor pixels = img.add_(1.0).div_(2.0).clamp_(0.0, 1.0).permute({0, 2, 3, 1}).contiguous();
-  CHECK(pixels.equal(fx.load("pixels")));
+  CHECK(pixels.equal(A(fx.load("pixels"))));
 }
 
 TEST_CASE("the flux2 encode chain matches ComfyUI's vae.encode bitwise") {
@@ -79,16 +81,16 @@ TEST_CASE("the flux2 encode chain matches ComfyUI's vae.encode bitwise") {
                          "tools/align/dump_flux3_i2i.py)");
   draw::SafeFile fx(drawtest::fixture_path("flux3/i2i.safetensors"));
   draw::SafeFile wf(VAE_PATH);
-  draw::Flux2VAE vae(at::Device(at::kCUDA), wf);
-  at::Tensor ref = fx.load("ref_lanczos");  // [1, 836, 1254, 3] fp32 CPU 0-1
+  draw::Flux2VAE vae(drawtest::Dev(at::Device(at::kCUDA)), wf);
+  at::Tensor ref = A(fx.load("ref_lanczos"));  // [1, 836, 1254, 3] fp32 CPU 0-1
   REQUIRE(ref.sizes() == std::vector<int64_t>({1, 836, 1254, 3}));
-  at::Tensor latent = vae.encode(ref);
+  at::Tensor latent = A(vae.encode(D(ref)));
   REQUIRE(latent.sizes() == std::vector<int64_t>({1, 128, 52, 78}));
   // The ReferenceMultiLatent entry is deterministic (the gaussian takes the mean), so the
   // gate is bitwise like the decode's.
-  const double e = drawtest::rel_err(latent.cpu(), fx.load("ref_latent_raw"));
+  const double e = drawtest::rel_err(latent.cpu(), A(fx.load("ref_latent_raw")));
   MESSAGE("encode rel err = " << e);
-  CHECK(latent.cpu().equal(fx.load("ref_latent_raw")));
+  CHECK(latent.cpu().equal(A(fx.load("ref_latent_raw"))));
 }
 
 TEST_CASE("the tiled decode reproduces the klein i2i anchor's tile math bitwise") {
@@ -102,17 +104,17 @@ TEST_CASE("the tiled decode reproduces the klein i2i anchor's tile math bitwise"
                          "tools/align/dump_flux3_i2i.py)");
   draw::SafeFile fx(drawtest::fixture_path("flux3/i2i.safetensors"));
   draw::SafeFile wf(VAE_PATH);
-  draw::Flux2VAE vae(at::Device(at::kCUDA), wf);
-  at::Tensor latent = fx.load("latent_raw");
+  draw::Flux2VAE vae(drawtest::Dev(at::Device(at::kCUDA)), wf);
+  at::Tensor latent = A(fx.load("latent_raw"));
   REQUIRE(latent.sizes() == std::vector<int64_t>({1, 128, 104, 156}));
 
-  at::Tensor tiled = vae.decode_tiled(latent).add_(1.0).div_(2.0).clamp_(0.0, 1.0);
+  at::Tensor tiled = A(vae.decode_tiled(D(latent))).add_(1.0).div_(2.0).clamp_(0.0, 1.0);
   at::Tensor u8_tiled = tiled.mul(255.0).clamp(0.0, 255.0).floor().to(at::kByte);
-  at::Tensor want = fx.load("png_u8");
+  at::Tensor want = A(fx.load("png_u8"));
   REQUIRE(want.sizes() == std::vector<int64_t>({1664, 2496, 3}));
   CHECK(u8_tiled.squeeze(0).permute({1, 2, 0}).contiguous().equal(want));
 
-  at::Tensor untiled = vae.decode(latent).add_(1.0).div_(2.0).clamp_(0.0, 1.0);
+  at::Tensor untiled = A(vae.decode(D(latent))).add_(1.0).div_(2.0).clamp_(0.0, 1.0);
   at::Tensor u8_untiled = untiled.mul(255.0).clamp(0.0, 255.0).floor().to(at::kByte);
   CHECK_FALSE(u8_untiled.equal(u8_tiled));
 }
@@ -124,14 +126,14 @@ TEST_CASE("the flux2 decode reproduces the anchor PNG bytes") {
   draw::SafeFile fx(drawtest::fixture_path(FIXTURE));
   draw::SafeFile anchor(anchor_latent());
   draw::SafeFile wf(VAE_PATH);
-  draw::Flux2VAE vae(at::Device(at::kCUDA), wf);
-  at::Tensor img = vae.decode(anchor.load("latent_tensor").to(at::kFloat));
+  draw::Flux2VAE vae(drawtest::Dev(at::Device(at::kCUDA)), wf);
+  at::Tensor img = A(vae.decode(D(A(anchor.load("latent_tensor")).to(at::kFloat))));
 
   // process_output (sd.py:540 default): (v + 1) / 2 clamped to [0, 1], in place.
   img = img.add_(1.0).div_(2.0).clamp_(0.0, 1.0);
   // SaveImage (nodes.py:1710-1712): 255. * image, clip, truncate toward zero.
   at::Tensor u8 = img.mul(255.0).clamp(0.0, 255.0).floor().to(at::kByte);
-  CHECK(u8.squeeze(0).permute({1, 2, 0}).contiguous().equal(fx.load("png_u8")));
+  CHECK(u8.squeeze(0).permute({1, 2, 0}).contiguous().equal(A(fx.load("png_u8"))));
 
   const nlohmann::json meta = drawtest::load_json(PNG_META);
   const std::vector<uint8_t> png =

@@ -33,6 +33,8 @@ void require_weights() {
 }
 
 std::vector<int64_t> sizes(const at::Tensor &t) { return t.sizes().vec(); }
+// The SafeFile loads are draw:: views; borrow into the ATen helpers above.
+using drawtest::A;
 
 std::vector<double> doubles(const at::Tensor &t) {
   at::Tensor c = t.to(at::kDouble).flatten().contiguous();
@@ -128,14 +130,17 @@ TEST_CASE("sampled shapes and dtypes match the fixture") {
     INFO(e.key);
     const draw::SafeTensor *t = e.file->find(bare);
     REQUIRE(t != nullptr);
-    CHECK(sizes(e.file->load(bare)) == std::vector<int64_t>(want["shape"].get<std::vector<int64_t>>()));
+    CHECK(sizes(A(e.file->load(bare))) ==
+          std::vector<int64_t>(want["shape"].get<std::vector<int64_t>>()));
     const std::string dt = want["dtype"].get<std::string>();
     at::ScalarType expect = dt == "I8"   ? at::kChar
                             : dt == "U8" ? at::kByte
                             : dt == "BF16" ? at::kBFloat16
                                            : at::kFloat;
-    CHECK_EQ(drawtest::dtype_str(t->dtype), drawtest::dtype_str(expect));
-    CHECK_EQ(drawtest::dtype_str(e.file->load(bare).scalar_type()), drawtest::dtype_str(expect));
+    CHECK_EQ(drawtest::dtype_str(draw::compat::to_aten_dtype(t->dtype)),
+             drawtest::dtype_str(expect));
+    CHECK_EQ(drawtest::dtype_str(draw::compat::to_aten_dtype(e.file->load(bare).scalar_type())),
+             drawtest::dtype_str(expect));
   }
 }
 
@@ -147,33 +152,33 @@ TEST_CASE("tensor values match the fixture (raw byte reads, not torch)") {
   draw::SafeFile te(model_path("text_encoders/qwen3vl_8b_int8_convrot.safetensors"));
   draw::SafeFile vae(model_path("vae/qwen_image_2.1_vae_bf16.safetensors"));
 
-  at::Tensor to_k = dit.load("transformer_blocks.0.attn.to_k.weight").flatten().slice(0, 0, 8);
+  at::Tensor to_k = A(dit.load("transformer_blocks.0.attn.to_k.weight")).flatten().slice(0, 0, 8);
   std::vector<int64_t> got_i8;
   for (int i = 0; i < 8; i++) got_i8.push_back(to_k[i].item<int8_t>());
   CHECK(got_i8 == int64s(v["dit.transformer_blocks.0.attn.to_k.weight_head8"]));
 
-  at::Tensor to_k_s = dit.load("transformer_blocks.0.attn.to_k.weight_scale").flatten().slice(0, 0, 4);
+  at::Tensor to_k_s = A(dit.load("transformer_blocks.0.attn.to_k.weight_scale")).flatten().slice(0, 0, 4);
   CHECK(doubles(to_k_s) == v["dit.transformer_blocks.0.attn.to_k.weight_scale_head4"]
                                .get<std::vector<double>>());
 
-  at::Tensor img_in = dit.load("img_in.weight").flatten().slice(0, 0, 4);
+  at::Tensor img_in = A(dit.load("img_in.weight")).flatten().slice(0, 0, 4);
   CHECK(doubles(img_in) == v["dit.img_in.weight_head4"].get<std::vector<double>>());
 
-  at::Tensor conv2 = vae.load("conv2.weight").flatten().slice(0, 0, 4);
+  at::Tensor conv2 = A(vae.load("conv2.weight")).flatten().slice(0, 0, 4);
   CHECK(doubles(conv2) == v["vae.conv2.weight_head4"].get<std::vector<double>>());
 
-  at::Tensor dconv1 = vae.load("decoder.conv1.weight").flatten().slice(0, 0, 4);
+  at::Tensor dconv1 = A(vae.load("decoder.conv1.weight")).flatten().slice(0, 0, 4);
   CHECK(doubles(dconv1) == v["vae.decoder.conv1.weight_head4"].get<std::vector<double>>());
 
-  at::Tensor emb = te.load("model.embed_tokens.weight").flatten().slice(0, 0, 8);
+  at::Tensor emb = A(te.load("model.embed_tokens.weight")).flatten().slice(0, 0, 8);
   std::vector<int64_t> got_emb;
   for (int i = 0; i < 8; i++) got_emb.push_back(emb[i].item<int8_t>());
   CHECK(got_emb == int64s(v["te.model.embed_tokens.weight_head8"]));
 
-  at::Tensor emb_s = te.load("model.embed_tokens.weight_scale").flatten().slice(0, 0, 4);
+  at::Tensor emb_s = A(te.load("model.embed_tokens.weight_scale")).flatten().slice(0, 0, 4);
   CHECK(doubles(emb_s) == v["te.model.embed_tokens.weight_scale_head4"].get<std::vector<double>>());
 
-  at::Tensor qn = te.load("model.layers.0.self_attn.q_norm.weight").flatten().slice(0, 0, 4);
+  at::Tensor qn = A(te.load("model.layers.0.self_attn.q_norm.weight")).flatten().slice(0, 0, 4);
   CHECK(doubles(qn) == v["te.model.layers.0.self_attn.q_norm.weight_head4"].get<std::vector<double>>());
 }
 
@@ -203,13 +208,15 @@ TEST_CASE("quant layer census matches the fixture") {
 
   int dit_quant = 0;
   for (const auto &t : dit.tensors()) {
-    if (t.dtype == at::kChar && t.key.size() > 6 && t.key.compare(t.key.size() - 6, 6, "weight") == 0) dit_quant++;
+    if (t.dtype == draw::DType::Char && t.key.size() > 6 &&
+        t.key.compare(t.key.size() - 6, 6, "weight") == 0) dit_quant++;
   }
   CHECK_EQ(dit_quant, fixture["dit_quant_layers"].get<int>());
 
   int te_quant = 0;
   for (const auto &t : te.tensors()) {
-    if (t.dtype == at::kChar && t.key.size() > 6 && t.key.compare(t.key.size() - 6, 6, "weight") == 0) te_quant++;
+    if (t.dtype == draw::DType::Char && t.key.size() > 6 &&
+        t.key.compare(t.key.size() - 6, 6, "weight") == 0) te_quant++;
   }
   CHECK_EQ(te_quant, fixture["te_quant_layers"].get<int>());
 }
@@ -261,7 +268,7 @@ TEST_CASE("malformed files are rejected, not misread") {
     draw::SafeFile sf(p);
     CHECK_EQ(sf.tensors().size(), 1u);
     CHECK_THROWS_AS(sf.load("nope"), std::runtime_error);
-    at::Tensor w = sf.load("w");
+    at::Tensor w = A(sf.load("w"));
     CHECK(sizes(w) == std::vector<int64_t>({2}));
     CHECK_EQ(drawtest::dtype_str(w.scalar_type()), drawtest::dtype_str(at::kFloat));
   }
@@ -274,7 +281,7 @@ TEST_CASE("views stay valid after the SafeFile is destroyed") {
   at::Tensor held;
   {
     draw::SafeFile vae(model_path("vae/qwen_image_2.1_vae_bf16.safetensors"));
-    held = vae.load("conv2.weight");
+    held = A(vae.load("conv2.weight"));
   }
   CHECK(sizes(held) == std::vector<int64_t>({64, 64, 1, 1, 1}));
   auto fixture = drawtest::load_json("weights.json");

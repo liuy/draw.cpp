@@ -8,6 +8,8 @@
 #include "test_util.h"
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <doctest/doctest.h>
+
+using namespace drawtest;
 #include "te.h"
 #include "text_encode.h"
 #include "tokenizer.h"
@@ -35,11 +37,14 @@ std::pair<int64_t, int64_t> image_span(const std::vector<int32_t> &tokens) {
 }
 
 draw::TEImageInput image_input(int64_t start, const at::Tensor &grid, const draw::SafeFile &fx) {
+  (void)0;
   draw::TEImageInput in;
   in.start = start;
-  in.merged = fx.load("merged").to(at::kCUDA);
-  for (int i = 0; i < 3; i++) in.deepstack.push_back(fx.load("deepstack_" + std::to_string(i)).to(at::kCUDA));
-  in.grid = grid;
+  in.merged = drawtest::D(fx.load("merged").to(drawtest::Dev(at::kCUDA)));
+  for (int i = 0; i < 3; i++)
+    in.deepstack.push_back(drawtest::D(
+        fx.load("deepstack_" + std::to_string(i)).to(drawtest::Dev(at::kCUDA))));
+  in.grid = drawtest::D(grid);
   return in;
 }
 }  // namespace
@@ -91,11 +96,12 @@ TEST_CASE("build_image_inputs reproduces the captured (3, 1070) run and the slot
                                at::TensorOptions().dtype(at::kLong))
                         .unsqueeze(0);
   auto [position_ids, mask] = draw::te_image_inputs(
-      meta["seq"].get<int64_t>(), start, meta["merged_tokens"].get<int64_t>(), grid, at::kCPU);
-  REQUIRE(sizes(position_ids) == std::vector<int64_t>({3, meta["seq"].get<int64_t>()}));
-  at::Tensor want = fx.load("position_ids");
-  MESSAGE("position_ids max abs diff = " << drawtest::max_abs(position_ids, want));
-  CHECK(drawtest::max_abs(position_ids, want) == 0.0);
+      meta["seq"].get<int64_t>(), start, meta["merged_tokens"].get<int64_t>(),
+      drawtest::D(grid), drawtest::Dev(at::kCPU));
+  REQUIRE(sizes(A(position_ids)) == std::vector<int64_t>({3, meta["seq"].get<int64_t>()}));
+  at::Tensor want = drawtest::A(fx.load("position_ids"));
+  MESSAGE("position_ids max abs diff = " << drawtest::max_abs(A(position_ids), want));
+  CHECK(drawtest::max_abs(A(position_ids), want) == 0.0);
   // The mask covers exactly the merged span.
   CHECK(mask.sum().item<int64_t>() == meta["merged_tokens"].get<int64_t>());
   CHECK(mask[start].item<bool>());
@@ -113,7 +119,7 @@ TEST_CASE("the image conditioning matches ComfyUI's TE") {
 
   draw::SafeFile wf(TE_PATH);
   draw::TEConfig cfg;
-  draw::Qwen3VL8B te(cfg, at::Device(at::kCUDA), wf);
+  draw::Qwen3VL8B te(cfg, drawtest::Dev(at::Device(at::kCUDA)), wf);
   const std::string models = "/home/yliu/apps/ComfyUI";
   draw::Qwen2Tokenizer tok(models + "/comfy/text_encoders/qwen25_tokenizer");
   const auto pos_ids = draw::tokenize_prompt_with_image(tok, gt["prompt"]);
@@ -131,12 +137,12 @@ TEST_CASE("the image conditioning matches ComfyUI's TE") {
       pos.hidden, pos_ids, {{image_span(pos_ids).first, merged}});
   auto [ctx_neg, slots_neg] = draw::te_slice_context_with_images(
       neg.hidden, neg_ids, {{image_span(neg_ids).first, merged}});
-  REQUIRE(sizes(ctx_pos) == std::vector<int64_t>(meta["context_pos_shape"].begin(),
-                                                 meta["context_pos_shape"].end()));
-  REQUIRE(sizes(ctx_neg) == std::vector<int64_t>(meta["context_neg_shape"].begin(),
-                                                 meta["context_neg_shape"].end()));
-  const double e_pos = drawtest::rel_err(ctx_pos.cpu(), fx.load("context_pos"), 1e-6);
-  const double e_neg = drawtest::rel_err(ctx_neg.cpu(), fx.load("context_neg"), 1e-6);
+  REQUIRE(sizes(A(ctx_pos)) == std::vector<int64_t>(meta["context_pos_shape"].begin(),
+                                                    meta["context_pos_shape"].end()));
+  REQUIRE(sizes(A(ctx_neg)) == std::vector<int64_t>(meta["context_neg_shape"].begin(),
+                                                    meta["context_neg_shape"].end()));
+  const double e_pos = drawtest::rel_err(A(ctx_pos.cpu()), A(fx.load("context_pos")), 1e-6);
+  const double e_neg = drawtest::rel_err(A(ctx_neg.cpu()), A(fx.load("context_neg")), 1e-6);
   MESSAGE("context_pos rel err = " << e_pos);
   MESSAGE("context_neg rel err = " << e_neg);
   // Round 9 (#1352): with the reference's bf16-grained embedding and bitwise deepstack

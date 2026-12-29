@@ -10,6 +10,8 @@
 #include "test_util.h"
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <doctest/doctest.h>
+
+using namespace drawtest;
 #include "image.h"
 #include "pipeline.h"
 namespace {

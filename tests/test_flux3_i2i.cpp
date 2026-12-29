@@ -14,6 +14,12 @@
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <doctest/doctest.h>
 
+using namespace drawtest;
+
+namespace {
+std::vector<int64_t> sizes(const at::Tensor &t) { return t.sizes().vec(); }
+}  // namespace
+
 #include "pipeline.h"
 
 namespace {
@@ -48,8 +54,8 @@ TEST_CASE("flux3-klein i2i end to end reproduces the anchor PNG bytes") {
   p.vae_decode = draw::VaeDecodeMode::Tiled;
   // LoadImage's output (PIL RGB, EXIF-transposed, /255) is frozen in the fixture so the
   // gate never depends on a JPEG decoder.
-  p.ref_image = fx.load("loadimage");
-  REQUIRE(p.ref_image.sizes() == std::vector<int64_t>({1, 1184, 1776, 3}));
+  p.ref_image = fx.load("loadimage");  // draw:: view; SampleParams carries the fat Tensor
+  REQUIRE(sizes(A(p.ref_image)) == std::vector<int64_t>({1, 1184, 1776, 3}));
 
   draw::Pipeline pipeline(MODELS_DIR, TOK_DIR, at::kCUDA, "flux3-klein");
   const auto t0 = std::chrono::steady_clock::now();
@@ -61,10 +67,10 @@ TEST_CASE("flux3-klein i2i end to end reproduces the anchor PNG bytes") {
               "wall %.0f ms\n",
               static_cast<long long>(r.seed), r.te_ms, r.sample_ms,
               r.sample_ms / 1000.0 / std::max(1, p.steps), r.vae_ms, wall_ms);
-  REQUIRE(r.latent_raw.sizes() == std::vector<int64_t>({1, 128, 104, 156}));
-  const double le = drawtest::rel_err(r.latent_raw.cpu(), fx.load("latent_raw"));
+  REQUIRE(sizes(A(r.latent_raw)) == std::vector<int64_t>({1, 128, 104, 156}));
+  const double le = drawtest::rel_err(A(r.latent_raw.cpu()), A(fx.load("latent_raw")));
   MESSAGE("latent rel err = " << le);
-  CHECK(r.latent_raw.cpu().equal(fx.load("latent_raw")));
+  CHECK(A(r.latent_raw.cpu()).equal(A(fx.load("latent_raw"))));
 
   REQUIRE(r.png.size() == want.size());
   size_t first_bad = want.size();
@@ -112,7 +118,7 @@ TEST_CASE("flux3-klein-base i2i end to end reproduces the anchor PNG bytes") {
   // depends on a PNG decoder.
   draw::SafeFile ref_fx(drawtest::fixture_path("flux3_base_i2i/ref_chain.safetensors"));
   p.ref_image = ref_fx.load("loadimage");
-  REQUIRE(p.ref_image.sizes() == std::vector<int64_t>({1, 1024, 1024, 3}));
+  REQUIRE(sizes(A(p.ref_image)) == std::vector<int64_t>({1, 1024, 1024, 3}));
 
   draw::Pipeline pipeline(MODELS_DIR, TOK_DIR, at::kCUDA, "flux3-klein-base");
   const auto t0 = std::chrono::steady_clock::now();
@@ -124,10 +130,10 @@ TEST_CASE("flux3-klein-base i2i end to end reproduces the anchor PNG bytes") {
               "vae %.0f ms wall %.0f ms\n",
               static_cast<long long>(r.seed), r.te_ms, r.sample_ms,
               r.sample_ms / 1000.0 / std::max(1, p.steps), r.vae_ms, wall_ms);
-  REQUIRE(r.latent_raw.sizes() == std::vector<int64_t>({1, 128, 64, 64}));
-  const double le = drawtest::rel_err(r.latent_raw.cpu(), fx.load("latent_raw"));
+  REQUIRE(sizes(A(r.latent_raw)) == std::vector<int64_t>({1, 128, 64, 64}));
+  const double le = drawtest::rel_err(A(r.latent_raw.cpu()), A(fx.load("latent_raw")));
   MESSAGE("latent rel err = " << le);
-  CHECK(r.latent_raw.cpu().equal(fx.load("latent_raw")));
+  CHECK(A(r.latent_raw.cpu()).equal(A(fx.load("latent_raw"))));
 
   REQUIRE(r.png.size() == want.size());
   size_t first_bad = want.size();

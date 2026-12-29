@@ -8,6 +8,8 @@
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <doctest/doctest.h>
 
+using namespace drawtest;
+
 #include "te.h"
 #include "safetensors.h"
 
@@ -54,7 +56,7 @@ TEST_CASE("contexts and pre-layer tensors match ComfyUI's TE") {
   draw::SafeFile wf(TE_PATH);
 
   draw::TEConfig cfg;
-  draw::Qwen3VL8B te(cfg, at::Device(at::kCUDA), wf);
+  draw::Qwen3VL8B te(cfg, drawtest::Dev(at::Device(at::kCUDA)), wf);
 
   const std::vector<int32_t> pos_ids = ids_from(gt["positive"]);
   const std::vector<int32_t> neg_ids = ids_from(gt["negative"]);
@@ -64,15 +66,15 @@ TEST_CASE("contexts and pre-layer tensors match ComfyUI's TE") {
   // encode_pair (the production path: one weight materialization for both
   // prompts, side-stream upload) must stay bitwise against the same fixtures.
   auto [pos, neg] = te.encode_pair(pos_ids, neg_ids, {0, 18, 35}, {});
-  REQUIRE(sizes(pos.hidden) == std::vector<int64_t>({1, 66, 4096}));
+  REQUIRE(sizes(A(pos.hidden)) == std::vector<int64_t>({1, 66, 4096}));
 
-  at::Tensor ctx_pos = draw::te_slice_context(pos.hidden, pos_ids);
-  at::Tensor ctx_neg = draw::te_slice_context(neg.hidden, neg_ids);
+  at::Tensor ctx_pos = A(draw::te_slice_context(pos.hidden, pos_ids));
+  at::Tensor ctx_neg = A(draw::te_slice_context(neg.hidden, neg_ids));
   REQUIRE(sizes(ctx_pos) == std::vector<int64_t>({1, 52, 4096}));
   REQUIRE(sizes(ctx_neg) == std::vector<int64_t>({1, 26, 4096}));
 
-  const double e_pos = drawtest::rel_err(ctx_pos.cpu(), fx.load("context_pos"), 1e-6);
-  const double e_neg = drawtest::rel_err(ctx_neg.cpu(), fx.load("context_neg"), 1e-6);
+  const double e_pos = drawtest::rel_err(ctx_pos.cpu(), A(fx.load("context_pos")), 1e-6);
+  const double e_neg = drawtest::rel_err(ctx_neg.cpu(), A(fx.load("context_neg")), 1e-6);
   MESSAGE("context_pos rel err = " << e_pos);
   MESSAGE("context_neg rel err = " << e_neg);
   // Round 9 (#1352): every op in the TE chain is bitwise-exact against ComfyUI once the
@@ -82,8 +84,8 @@ TEST_CASE("contexts and pre-layer tensors match ComfyUI's TE") {
   CHECK(e_neg == 0.0);
 
   // The pre-layer inputs (llama.py appends at the top of the layer loop): (1, 3, 66, 4096).
-  REQUIRE(sizes(pos.prelayers) == std::vector<int64_t>({1, 3, 66, 4096}));
-  const double e_pre = drawtest::rel_err(pos.prelayers.cpu(), fx.load("prelayer_pos"), 1e-6);
+  REQUIRE(sizes(A(pos.prelayers)) == std::vector<int64_t>({1, 3, 66, 4096}));
+  const double e_pre = drawtest::rel_err(A(pos.prelayers.cpu()), A(fx.load("prelayer_pos")), 1e-6);
   MESSAGE("prelayer rel err = " << e_pre);
   CHECK(e_pre == 0.0);
 }
