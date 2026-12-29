@@ -16,6 +16,8 @@
 #include <cmath>
 #include <cstdint>
 
+#include "kernels.h"
+
 namespace {
 
 constexpr int kThreads = 256;
@@ -1796,5 +1798,198 @@ extern "C" void draw_rng_normal_f32(void *out, int64_t numel, uint64_t seed, uin
   rng_normal_f32_kernel<<<grid_x, block_x, 0, stream>>>(static_cast<float *>(out), numel, seed,
                                                         offset,
                                                         static_cast<int64_t>(grid_x) * block_x);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+// ---------------------------------------------------------------------------
+// Creation/layout family (de-libtorch round 10). All four kernels are byte
+// moves - bit-equality rides on the host-side layout walk (create.cpp), and
+// the arithmetic kernels replicate the ATen RangeFactories.cu source text
+// verbatim (named intermediates keep nvcc's contraction decisions identical
+// to the libtorch build, the round-7 verbatim-transcription rule).
+
+/** Generic N-d strided elementwise copy (strides in BYTES): dst[s] = src[s]
+ *  for every logical position s over `sizes`. Deterministic bytes for any
+ *  stride pattern - the cat/pad gather engine. Dimensions are capped at 8
+ *  (the claimed regimes are <= 6-D); arrays ride by value in kernel params. */
+__global__ void create_copy_nd_kernel(const char *__restrict__ src,
+                                      CreateArr8 src_strides, char *__restrict__ dst,
+                                      CreateArr8 dst_strides, CreateArr8 sizes, int ndim,
+                                      int elem_size, int64_t total) {
+  const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+  for (int64_t lin = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+       lin < total; lin += stride) {
+    int64_t rest = lin;
+    int64_t src_off = 0, dst_off = 0;
+    for (int d = ndim - 1; d >= 0; d--) {
+      const int64_t idx = rest % sizes.v[d];
+      rest /= sizes.v[d];
+      src_off += src_strides.v[d] * idx;
+      dst_off += dst_strides.v[d] * idx;
+    }
+    switch (elem_size) {
+      case 8:
+        *reinterpret_cast<uint64_t *>(dst + dst_off) =
+            *reinterpret_cast<const uint64_t *>(src + src_off);
+        break;
+      case 4:
+        *reinterpret_cast<uint32_t *>(dst + dst_off) =
+            *reinterpret_cast<const uint32_t *>(src + src_off);
+        break;
+      case 2:
+        *reinterpret_cast<uint16_t *>(dst + dst_off) =
+            *reinterpret_cast<const uint16_t *>(src + src_off);
+        break;
+      default:
+        dst[dst_off] = src[src_off];
+    }
+  }
+}
+
+/** fill_ of one element bit pattern (fill(0) rides cudaMemsetAsync on the host
+ *  side; this kernel only backs non-zero fills). */
+__global__ void create_fill_kernel(char *__restrict__ dst, uint64_t pattern,
+                                   int elem_size, int64_t total) {
+  const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+  for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+       i < total; i += stride) {
+    char *p = dst + i * elem_size;
+    switch (elem_size) {
+      case 8: *reinterpret_cast<uint64_t *>(p) = pattern; break;
+      case 4: *reinterpret_cast<uint32_t *>(p) = static_cast<uint32_t>(pattern); break;
+      case 2: *reinterpret_cast<uint16_t *>(p) = static_cast<uint16_t>(pattern); break;
+      default: *p = static_cast<char>(pattern);
+    }
+  }
+}
+
+/** arange CUDA fp32 branch (RangeFactories.cu arange_cuda_out): accscalar_t is
+ *  float on CUDA, two named intermediates = two roundings, exactly the ATen
+ *  lambda. */
+__global__ void create_arange_f32_kernel(float *__restrict__ out, float xstart,
+                                         float xstep, int64_t n) {
+  const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx < n) {
+    const float inc = xstep * static_cast<float>(idx);
+    const float val = xstart + inc;
+    out[idx] = static_cast<float>(val);
+  }
+}
+
+/** arange CUDA int64 branch: integer arithmetic, exact. */
+__global__ void create_arange_i64_kernel(int64_t *__restrict__ out, int64_t xstart,
+                                         int64_t xstep, int64_t n) {
+  const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx < n) out[idx] = xstart + xstep * idx;
+}
+
+/** linspace CUDA fp32 branch (RangeFactories.cu linspace_cuda_out): scalar_t
+ *  arithmetic with the halfway mirror. */
+__global__ void create_linspace_f32_kernel(float *__restrict__ out, float scalar_start,
+                                           float scalar_end, int64_t steps) {
+  const int64_t ind = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (ind >= steps) return;
+  const float step = (scalar_end - scalar_start) / static_cast<float>(steps - 1);
+  const int64_t halfway = steps / 2;
+  out[ind] = ind < halfway ? scalar_start + (step * ind)
+                           : scalar_end - step * (steps - ind - 1);
+}
+
+/** index_select row gather (self/index/out dense): out[i*slice + r] =
+ *  src[index[i]*slice + r]; one load per element, deterministic bytes. */
+__global__ void create_index_select_kernel(char *__restrict__ out,
+                                           const char *__restrict__ src,
+                                           const int64_t *__restrict__ index,
+                                           int64_t index_num, int64_t slice_elems,
+                                           int elem_size) {
+  const int64_t total = index_num * slice_elems;
+  const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+  for (int64_t lin = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+       lin < total; lin += stride) {
+    const int64_t i = lin / slice_elems;
+    const int64_t r = lin - i * slice_elems;
+    const int64_t src_lin = index[i] * slice_elems + r;
+    switch (elem_size) {
+      case 8:
+        *reinterpret_cast<uint64_t *>(out + lin * 8) =
+            *reinterpret_cast<const uint64_t *>(src + src_lin * 8);
+        break;
+      case 4:
+        *reinterpret_cast<uint32_t *>(out + lin * 4) =
+            *reinterpret_cast<const uint32_t *>(src + src_lin * 4);
+        break;
+      case 2:
+        *reinterpret_cast<uint16_t *>(out + lin * 2) =
+            *reinterpret_cast<const uint16_t *>(src + src_lin * 2);
+        break;
+      default:
+        out[lin] = src[src_lin];
+    }
+  }
+}
+
+extern "C" void draw_create_copy_nd(const void *src, CreateArr8 src_strides, void *dst,
+                                    CreateArr8 dst_strides, CreateArr8 sizes, int ndim,
+                                    int elem_size, int64_t total, cudaStream_t stream) {
+  const int64_t threads = 256;
+  const int64_t blocks = std::min<int64_t>((total + threads - 1) / threads, 32768);
+  create_copy_nd_kernel<<<static_cast<unsigned int>(blocks),
+                          static_cast<unsigned int>(threads), 0, stream>>>(
+      static_cast<const char *>(src), src_strides, static_cast<char *>(dst), dst_strides,
+      sizes, ndim, elem_size, total);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+extern "C" void draw_create_fill(void *dst, uint64_t pattern, int elem_size,
+                                 int64_t total, cudaStream_t stream) {
+  const int64_t threads = 256;
+  const int64_t blocks = std::min<int64_t>((total + threads - 1) / threads, 32768);
+  create_fill_kernel<<<static_cast<unsigned int>(blocks),
+                       static_cast<unsigned int>(threads), 0, stream>>>(
+      static_cast<char *>(dst), pattern, elem_size, total);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+extern "C" void draw_create_arange_f32(void *out, float xstart, float xstep,
+                                       int64_t n, cudaStream_t stream) {
+  const int64_t threads = 64;
+  const int64_t blocks = (n + threads - 1) / threads;
+  create_arange_f32_kernel<<<static_cast<unsigned int>(blocks),
+                             static_cast<unsigned int>(threads), 0, stream>>>(
+      static_cast<float *>(out), xstart, xstep, n);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+extern "C" void draw_create_arange_i64(void *out, int64_t xstart, int64_t xstep,
+                                       int64_t n, cudaStream_t stream) {
+  const int64_t threads = 64;
+  const int64_t blocks = (n + threads - 1) / threads;
+  create_arange_i64_kernel<<<static_cast<unsigned int>(blocks),
+                             static_cast<unsigned int>(threads), 0, stream>>>(
+      static_cast<int64_t *>(out), xstart, xstep, n);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+extern "C" void draw_create_linspace_f32(void *out, float scalar_start, float scalar_end,
+                                         int64_t steps, cudaStream_t stream) {
+  const int64_t threads = 64;
+  const int64_t blocks = (steps + threads - 1) / threads;
+  create_linspace_f32_kernel<<<static_cast<unsigned int>(blocks),
+                               static_cast<unsigned int>(threads), 0, stream>>>(
+      static_cast<float *>(out), scalar_start, scalar_end, steps);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+extern "C" void draw_create_index_select(void *out, const void *src,
+                                         const void *index, int64_t index_num,
+                                         int64_t slice_elems, int elem_size,
+                                         cudaStream_t stream) {
+  const int64_t threads = 256;
+  const int64_t total = index_num * slice_elems;
+  const int64_t blocks = std::min<int64_t>((total + threads - 1) / threads, 32768);
+  create_index_select_kernel<<<static_cast<unsigned int>(blocks),
+                               static_cast<unsigned int>(threads), 0, stream>>>(
+      static_cast<char *>(out), static_cast<const char *>(src),
+      static_cast<const int64_t *>(index), index_num, slice_elems, elem_size);
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }

@@ -7,6 +7,12 @@
 
 #include <cstdint>
 
+/** Byte-array kernel parameter for the creation family: per-dim sizes / byte
+ *  strides (max 8 dims), passed by value through the launch signature. */
+struct CreateArr8 {
+  int64_t v[8];
+};
+
 extern "C" {
 
 /** Per-row int8 quantization of a bf16 [rows, k] matrix, exactly replicating ATen's
@@ -200,6 +206,41 @@ int draw_scaled_mm_num_base_configs(void);
  *  indexes the compiled tile set. Returns a nonzero CUTLASS status on failure. */
 int draw_scaled_mm(void *out, const void *a, const void *w, const void *xs, const void *ws,
                    int64_t m, int64_t k, int64_t n, int config, cudaStream_t stream);
+// ---------------------------------------------------------------------------
+// Creation/layout family (de-libtorch round 10). Pure byte moves + the arange/
+// linspace generation kernels; receipts in create.cpp, counters in
+// create_route_stats().
+
+/** dst[s] = src[s] over every logical position of `sizes` (<= 8 dims); both
+ *  stride sets are in BYTES. Pure element copy - the cat/pad gather engine. */
+void draw_create_copy_nd(const void *src, CreateArr8 src_strides, void *dst,
+                         CreateArr8 dst_strides, CreateArr8 sizes, int ndim,
+                         int elem_size, int64_t total, cudaStream_t stream);
+
+/** dst[i] = the `elem_size`-byte pattern, per element (fill(0) goes through
+ *  cudaMemsetAsync on the host side instead). */
+void draw_create_fill(void *dst, uint64_t pattern, int elem_size, int64_t total,
+                      cudaStream_t stream);
+
+/** arange CUDA fp32: out[i] = xstart + xstep*(float)i with two named
+ *  intermediates (two roundings), verbatim the RangeFactories.cu lambda. */
+void draw_create_arange_f32(void *out, float xstart, float xstep, int64_t n,
+                            cudaStream_t stream);
+/** arange CUDA int64 (integer arithmetic). */
+void draw_create_arange_i64(void *out, int64_t xstart, int64_t xstep, int64_t n,
+                            cudaStream_t stream);
+
+/** linspace CUDA fp32: step = (end-start)/(float)(steps-1) with the halfway
+ *  mirror, verbatim the RangeFactories.cu lambda. */
+void draw_create_linspace_f32(void *out, float scalar_start, float scalar_end,
+                              int64_t steps, cudaStream_t stream);
+
+/** index_select row gather over dense self/index/out: out[i*slice + r] =
+ *  src[index[i]*slice + r]. */
+void draw_create_index_select(void *out, const void *src, const void *index,
+                              int64_t index_num, int64_t slice_elems, int elem_size,
+                              cudaStream_t stream);
+
 /** Pinned tile config for a production shape, or -2 to let the one-shot autotune race.
  *  Pins come from probe measurements (docs/bench.md per-shape table), not from the
  *  first-call race: benchmark shapes and production shapes favor different tiles. */

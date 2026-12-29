@@ -315,6 +315,8 @@ add_library(draw_ops STATIC
   src/upsample.cpp
   src/pool.cpp
   src/rng.cpp
+  src/tensor.cpp
+  src/create.cpp
   src/kitchen_attn.cpp
   src/kitchen_gn.cpp
   src/lt.cpp
