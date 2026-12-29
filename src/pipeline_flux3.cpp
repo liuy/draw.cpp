@@ -5,6 +5,8 @@
 
 #include "text_encode.h"
 
+#include "pool.h"
+
 #include <array>
 #include <chrono>
 #include <algorithm>
@@ -77,7 +79,7 @@ GenResult Pipeline::generate_flux3(const SampleParams &params) {
     const int64_t tw = py_round(static_cast<double>(w0) * scale_by);
     const int64_t th = py_round(static_cast<double>(h0) * scale_by);
     // F.interpolate(mode="area") dispatches to _adaptive_avg_pool2d for explicit sizes.
-    at::Tensor area = at::_adaptive_avg_pool2d(img.permute({0, 3, 1, 2}), {th, tw})
+    at::Tensor area = draw::pool_adaptive_avg2d(img.permute({0, 3, 1, 2}), {th, tw})
                           .permute({0, 2, 3, 1});
     const double r_scale =
       std::sqrt(1.0 * 1024.0 * 1024.0 / (static_cast<double>(tw) * static_cast<double>(th)));

@@ -10,6 +10,7 @@
 
 #include "kitchen_gn.h"
 #include "conv.h"
+#include "upsample.h"
 #include "norm.h"
 #include "ops.h"
 #include "sdpa_memeff.h"
@@ -167,7 +168,7 @@ class Flux2VAE::Impl {
                       const at::Tensor &rows, int64_t top, int64_t bottom) const {
     at::Tensor r = rows;
     if (scale > 1) {
-      r = at::upsample_nearest2d(r, at::IntArrayRef{r.size(2) * 2, r.size(3) * 2}, std::nullopt);
+      r = draw::up_nearest2d(r, at::IntArrayRef{r.size(2) * 2, r.size(3) * 2});
     }
     at::Tensor padded = kitchen_group_norm_silu_pad3d(
         r.unsqueeze(2), norm_w, norm_b, groups, eps, {1, 1, top, bottom, 0}, norm_w.defined(),

@@ -21,6 +21,7 @@
 #include "cli.h"
 #include "image.h"
 #include "pipeline.h"
+#include "rng.h"
 #include "safetensors.h"
 #include "serve.h"
 #include "te.h"
@@ -202,7 +203,7 @@ void cmd_dump_dit(const GenArgs &a, const nlohmann::json &prompts, const std::st
   draw::DiTConfig cfg;
   draw::DiT dit(cfg, at::kCUDA, dw);
   at::manual_seed(99);
-  at::Tensor x = at::randn({1, 64, side, side}, at::TensorOptions().dtype(at::kFloat))
+  at::Tensor x = draw::rng_randn_cpu({1, 64, side, side})
                      .to(at::kBFloat16)
                      .to(at::kCUDA);
   at::Tensor t = at::full({1}, 1.0, at::TensorOptions().dtype(at::kFloat).device(at::kCUDA));
@@ -225,7 +226,7 @@ void cmd_dump_vae(const GenArgs &a, const std::string &models) {
   draw::VAEConfig cfg;
   draw::VAE vae(cfg, at::kCUDA, f);
   at::manual_seed(42);
-  at::Tensor latent = at::randn({1, 64, a.side, a.side}, at::TensorOptions().dtype(at::kFloat));
+  at::Tensor latent = draw::rng_randn_cpu({1, 64, a.side, a.side});
   at::Tensor image = vae.decode(latent).to(at::kFloat).cpu();
   draw::save_safetensors(a.out_dir + "/vae.safetensors",
                          {{"latent", latent}, {"image", image}});

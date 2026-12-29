@@ -6,6 +6,7 @@
 
 #include "elt.h"
 #include "conv.h"
+#include "upsample.h"
 #include "ops.h"
 #include "sdpa_memeff.h"
 
@@ -263,8 +264,7 @@ at::Tensor VAE::dec_resample_chain(const UpGroup &g, const at::Tensor &r4, const
   // p is the resample Sequential's name (e.g. …upsamples.3.resample); children are .0/.1:
   // nearest-exact 2x by OUTPUT SIZE, then 3x3 pad 1.
   emit(sink, "in:" + p + ".0", r4);
-  at::Tensor u = at::_upsample_nearest_exact2d(r4, at::IntArrayRef{r4.size(2) * 2, r4.size(3) * 2},
-                                               std::nullopt);
+  at::Tensor u = draw::up_nearest_exact2d(r4, at::IntArrayRef{r4.size(2) * 2, r4.size(3) * 2});
   emit(sink, p + ".0", u);
   emit(sink, "in:" + p + ".1", u);
   at::Tensor y = conv(g.resample, u, 1);

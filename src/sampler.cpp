@@ -5,6 +5,7 @@
 #include <ATen/cuda/CUDAGeneratorImpl.h>
 
 #include "elt.h"
+#include "rng.h"
 
 #include <cmath>
 #include <stdexcept>
@@ -39,7 +40,7 @@ at::Tensor make_noise(int64_t seed, at::IntArrayRef shape) {
   // sample.py:22-27: torch.manual_seed(seed) then randn on the CPU. ATen's global CPU
   // generator is the same MT19937, so this reproduces ComfyUI's noise bit for bit.
   at::manual_seed(static_cast<uint64_t>(seed));
-  return at::randn(shape, at::TensorOptions().dtype(at::kFloat));
+  return draw::rng_randn_cpu(shape);
 }
 
 bool isclose_one(double cfg) {
@@ -172,8 +173,8 @@ at::Tensor sample_lcm(
   for (int64_t i = 0; i < n_steps; i++) {
     x = denoise(x, sigmas[static_cast<size_t>(i)]);
     if (static_cast<double>(sigmas[static_cast<size_t>(i) + 1]) > 0.0) {
-      at::Tensor step_noise = at::randn(x.sizes(), c10::optional<at::Generator>(generator),
-                                        at::kFloat, std::nullopt, device, std::nullopt);
+      at::Tensor step_noise =
+          draw::rng_randn_cuda(x.sizes(), generator, device);
       if (clip_std > 0.0) {
         const at::Tensor clip_val = at::scalar_tensor(clip_std, x.options()) * step_noise.std();
         step_noise = draw::elt_clamp_f32(step_noise, -clip_val, clip_val);

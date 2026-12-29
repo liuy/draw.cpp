@@ -5,6 +5,9 @@
 
 #include "text_encode.h"
 
+#include "upsample.h"
+#include "pool.h"
+
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -41,7 +44,7 @@ int64_t py_round(double v) { return static_cast<int64_t>(std::nearbyint(v)); }
 at::Tensor o1_resize_tensor(const at::Tensor &img_t, int64_t image_size, int64_t m) {
   at::Tensor t = img_t;
   while (std::min(t.size(-2), t.size(-1)) >= 2 * image_size) {
-    t = at::avg_pool2d(t, 2, 2);
+    t = draw::pool_avg2d(t, {2, 2}, {2, 2});
   }
   const int64_t height = t.size(-2), width = t.size(-1);
   const double s_max = static_cast<double>(image_size) * static_cast<double>(image_size);
@@ -78,7 +81,7 @@ at::Tensor o1_resize_tensor(const at::Tensor &img_t, int64_t image_size, int64_t
     resize_w = py_round(static_cast<double>(width) / s2);
     resize_h = new_h;
   }
-  t = at::upsample_bicubic2d(t, {resize_h, resize_w}, false, std::nullopt, std::nullopt);
+  t = draw::up_bicubic2d_identity(t, {resize_h, resize_w});
   const int64_t top = (resize_h - new_h) / 2, left = (resize_w - new_w) / 2;
   return t.slice(-2, top, top + new_h).slice(-1, left, left + new_w);
 }
