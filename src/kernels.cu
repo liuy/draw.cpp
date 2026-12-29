@@ -1846,6 +1846,55 @@ __global__ void create_copy_nd_kernel(const char *__restrict__ src,
   }
 }
 
+/** Rowwise vectorized copy over a merged (rows x contiguous-run) layout: one
+ *  warp per row moving uint4 vectors down the run, narrowing to 4/2/1-byte
+ *  moves when a row base or the run length breaks the alignment. Byte moves
+ *  only - every logical element lands at its logical destination, so the
+ *  bytes are the scalar gather's regardless of visit order; this exists
+ *  because the scalar kernel's per-element int64 div/mod and 2-byte accesses
+ *  leave HBM bandwidth on the floor for the bandwidth-critical cat inputs. */
+__global__ void create_copy_rows_kernel(const char *__restrict__ src,
+                                        char *__restrict__ dst, CreateArr8 s_strides,
+                                        CreateArr8 d_strides, CreateArr8 sizes, int n_outer,
+                                        int64_t run_elems, int elem_size, int64_t rows) {
+  const int lane = static_cast<int>(threadIdx.x) & 31;
+  const int warps_per_block = static_cast<int>(blockDim.x) >> 5;
+  const int64_t warp =
+      static_cast<int64_t>(blockIdx.x) * warps_per_block + (static_cast<int>(threadIdx.x) >> 5);
+  const int64_t nwarps = static_cast<int64_t>(gridDim.x) * warps_per_block;
+  const int64_t run_bytes = run_elems * elem_size;
+  for (int64_t row = warp; row < rows; row += nwarps) {
+    int64_t rest = row, s_off = 0, d_off = 0;
+    for (int d = n_outer - 1; d >= 0; d--) {
+      const int64_t idx = rest % sizes.v[d];
+      rest /= sizes.v[d];
+      s_off += s_strides.v[d] * idx;
+      d_off += d_strides.v[d] * idx;
+    }
+    const char *s = src + s_off;
+    char *d = dst + d_off;
+    const uintptr_t bases = reinterpret_cast<uintptr_t>(s) | reinterpret_cast<uintptr_t>(d);
+    if (((bases | run_bytes) & 15) == 0) {
+      const uint4 *sv = reinterpret_cast<const uint4 *>(s);
+      uint4 *dv = reinterpret_cast<uint4 *>(d);
+      const int64_t chunks = run_bytes >> 4;
+      for (int64_t c = lane; c < chunks; c += 32) dv[c] = sv[c];
+    } else if (((bases | run_bytes) & 3) == 0) {
+      const uint32_t *sv = reinterpret_cast<const uint32_t *>(s);
+      uint32_t *dv = reinterpret_cast<uint32_t *>(d);
+      const int64_t chunks = run_bytes >> 2;
+      for (int64_t c = lane; c < chunks; c += 32) dv[c] = sv[c];
+    } else if (((bases | run_bytes) & 1) == 0) {
+      const uint16_t *sv = reinterpret_cast<const uint16_t *>(s);
+      uint16_t *dv = reinterpret_cast<uint16_t *>(d);
+      const int64_t chunks = run_bytes >> 1;
+      for (int64_t c = lane; c < chunks; c += 32) dv[c] = sv[c];
+    } else {
+      for (int64_t b = lane; b < run_bytes; b += 32) d[b] = s[b];
+    }
+  }
+}
+
 /** fill_ of one element bit pattern (fill(0) rides cudaMemsetAsync on the host
  *  side; this kernel only backs non-zero fills). */
 __global__ void create_fill_kernel(char *__restrict__ dst, uint64_t pattern,
@@ -1895,35 +1944,40 @@ __global__ void create_linspace_f32_kernel(float *__restrict__ out, float scalar
                            : scalar_end - step * (steps - ind - 1);
 }
 
-/** index_select row gather (self/index/out dense): out[i*slice + r] =
- *  src[index[i]*slice + r]; one load per element, deterministic bytes. */
+/** index_select row gather over dense self/index/out: row i's contiguous run
+ *  (slice_elems * elem bytes) moves from src[index[i]] to out[i]. Same warp per
+ *  row vectorization as create_copy_rows_kernel - the gather is a pure byte
+ *  move per row, so width does not change the bytes. */
 __global__ void create_index_select_kernel(char *__restrict__ out,
                                            const char *__restrict__ src,
                                            const int64_t *__restrict__ index,
-                                           int64_t index_num, int64_t slice_elems,
-                                           int elem_size) {
-  const int64_t total = index_num * slice_elems;
-  const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
-  for (int64_t lin = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-       lin < total; lin += stride) {
-    const int64_t i = lin / slice_elems;
-    const int64_t r = lin - i * slice_elems;
-    const int64_t src_lin = index[i] * slice_elems + r;
-    switch (elem_size) {
-      case 8:
-        *reinterpret_cast<uint64_t *>(out + lin * 8) =
-            *reinterpret_cast<const uint64_t *>(src + src_lin * 8);
-        break;
-      case 4:
-        *reinterpret_cast<uint32_t *>(out + lin * 4) =
-            *reinterpret_cast<const uint32_t *>(src + src_lin * 4);
-        break;
-      case 2:
-        *reinterpret_cast<uint16_t *>(out + lin * 2) =
-            *reinterpret_cast<const uint16_t *>(src + src_lin * 2);
-        break;
-      default:
-        out[lin] = src[src_lin];
+                                           int64_t index_num, int64_t run_bytes) {
+  const int lane = static_cast<int>(threadIdx.x) & 31;
+  const int warps_per_block = static_cast<int>(blockDim.x) >> 5;
+  const int64_t warp =
+      static_cast<int64_t>(blockIdx.x) * warps_per_block + (static_cast<int>(threadIdx.x) >> 5);
+  const int64_t nwarps = static_cast<int64_t>(gridDim.x) * warps_per_block;
+  for (int64_t row = warp; row < index_num; row += nwarps) {
+    const char *s = src + index[row] * run_bytes;
+    char *d = out + row * run_bytes;
+    const uintptr_t bases = reinterpret_cast<uintptr_t>(s) | reinterpret_cast<uintptr_t>(d);
+    if (((bases | run_bytes) & 15) == 0) {
+      const uint4 *sv = reinterpret_cast<const uint4 *>(s);
+      uint4 *dv = reinterpret_cast<uint4 *>(d);
+      const int64_t chunks = run_bytes >> 4;
+      for (int64_t c = lane; c < chunks; c += 32) dv[c] = sv[c];
+    } else if (((bases | run_bytes) & 3) == 0) {
+      const uint32_t *sv = reinterpret_cast<const uint32_t *>(s);
+      uint32_t *dv = reinterpret_cast<uint32_t *>(d);
+      const int64_t chunks = run_bytes >> 2;
+      for (int64_t c = lane; c < chunks; c += 32) dv[c] = sv[c];
+    } else if (((bases | run_bytes) & 1) == 0) {
+      const uint16_t *sv = reinterpret_cast<const uint16_t *>(s);
+      uint16_t *dv = reinterpret_cast<uint16_t *>(d);
+      const int64_t chunks = run_bytes >> 1;
+      for (int64_t c = lane; c < chunks; c += 32) dv[c] = sv[c];
+    } else {
+      for (int64_t b = lane; b < run_bytes; b += 32) d[b] = s[b];
     }
   }
 }
@@ -1932,6 +1986,43 @@ extern "C" void draw_create_copy_nd(const void *src, CreateArr8 src_strides, voi
                                     CreateArr8 dst_strides, CreateArr8 sizes, int ndim,
                                     int elem_size, int64_t total, cudaStream_t stream) {
   const int64_t threads = 256;
+  // Rowwise vectorized arm: merge the dims whose strides chain contiguously on
+  // both sides into one (rows x run) inner block and move uint4 vectors down
+  // the run (ATen's batched-cat arms do the same for strided inputs). Falls
+  // through to the scalar gather when the innermost dim is not byte-contiguous.
+  const int inner = ndim - 1;
+  if (src_strides.v[inner] == elem_size && dst_strides.v[inner] == elem_size) {
+    int64_t run = sizes.v[inner];  // elements in the contiguous run
+    int top = inner;               // innermost dim merged into the run so far
+    for (int d = inner - 1; d >= 0; d--) {
+      if (sizes.v[d] == 1) continue;  // no positions, stride irrelevant
+      if (src_strides.v[d] != src_strides.v[top] * run ||
+          dst_strides.v[d] != dst_strides.v[top] * run) {
+        break;
+      }
+      run *= sizes.v[d];
+      top = d;
+    }
+    CreateArr8 s_arr{}, d_arr{}, sz{};
+    for (int d = 0; d < top; d++) {
+      s_arr.v[d] = src_strides.v[d];
+      d_arr.v[d] = dst_strides.v[d];
+      sz.v[d] = sizes.v[d];
+    }
+    int64_t rows = 1;
+    for (int d = 0; d < top; d++) rows *= sizes.v[d];
+    if (rows > 0) {
+      const int64_t warps_per_block = threads / 32;
+      const int64_t blocks = std::min<int64_t>((rows + warps_per_block - 1) / warps_per_block,
+                                               32768);
+      create_copy_rows_kernel<<<static_cast<unsigned int>(blocks),
+                                static_cast<unsigned int>(threads), 0, stream>>>(
+          static_cast<const char *>(src), static_cast<char *>(dst), s_arr, d_arr, sz, top,
+          run, elem_size, rows);
+      C10_CUDA_KERNEL_LAUNCH_CHECK();
+    }
+    return;
+  }
   const int64_t blocks = std::min<int64_t>((total + threads - 1) / threads, 32768);
   create_copy_nd_kernel<<<static_cast<unsigned int>(blocks),
                           static_cast<unsigned int>(threads), 0, stream>>>(
@@ -1985,11 +2076,13 @@ extern "C" void draw_create_index_select(void *out, const void *src,
                                          int64_t slice_elems, int elem_size,
                                          cudaStream_t stream) {
   const int64_t threads = 256;
-  const int64_t total = index_num * slice_elems;
-  const int64_t blocks = std::min<int64_t>((total + threads - 1) / threads, 32768);
+  const int64_t run_bytes = slice_elems * elem_size;
+  const int64_t warps_per_block = threads / 32;
+  const int64_t blocks = std::min<int64_t>((index_num + warps_per_block - 1) / warps_per_block,
+                                           32768);
   create_index_select_kernel<<<static_cast<unsigned int>(blocks),
                                static_cast<unsigned int>(threads), 0, stream>>>(
       static_cast<char *>(out), static_cast<const char *>(src),
-      static_cast<const int64_t *>(index), index_num, slice_elems, elem_size);
+      static_cast<const int64_t *>(index), index_num, run_bytes);
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
