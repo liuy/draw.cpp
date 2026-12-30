@@ -18,8 +18,11 @@
 // does not apply).
 #include "lt.h"
 #include "create.h"
+#include "copy.h"
 
-#include <ATen/cuda/CUDAContext.h>
+#include <cuda_runtime_api.h>
+
+#include <c10/cuda/CUDAStream.h>
 
 #include <cublasLt.h>
 #include <cublas_v2.h>
@@ -32,6 +35,14 @@
 
 namespace draw {
 namespace {
+
+#define CHECK_CUBLAS(expr)                                                       \
+  do {                                                                           \
+    const cublasStatus_t s_ = (expr);                                            \
+    if (s_ != CUBLAS_STATUS_SUCCESS) {                                           \
+      throw std::runtime_error("cuBLAS call failed: " + std::to_string(s_));     \
+    }                                                                            \
+  } while (0)
 
 // ATen's default cuBLAS workspace on this device class (CublasHandlePool.cpp:
 // parseChosenWorkspaceSize). The size, not the pointer, is what feeds cublas's
@@ -72,17 +83,6 @@ LtRouteStats &route_stats() {
   return stats;
 }
 
-bool lt_enabled() {
-  const char *flag = std::getenv("DRAW_LT_LINEAR");
-  return !(flag && *flag == '0');
-}
-
-// Escape hatch for this round's forms (lt_matmul and the transpose-view linear).
-bool lt_gemm_enabled() {
-  const char *flag = std::getenv("DRAW_LT_GEMM");
-  return !(flag && *flag == '0');
-}
-
 cublasOperation_t cublas_op(char trans) { return trans == 't' ? CUBLAS_OP_T : CUBLAS_OP_N; }
 
 // CublasLtUtils.h getAlignment: the largest power of two up to 256 that divides the
@@ -119,9 +119,9 @@ void adjust_ld(char transa, char transb, int64_t m, int64_t n, int64_t k, int64_
 /** The per-call handle state ATen's getCurrentCUDABlasHandle applies: stream, workspace
  *  of the default size, and CUBLAS_DEFAULT_MATH (allowTF32CuBLAS is off). */
 void set_handle_state(BlasState &state, cudaStream_t stream) {
-  TORCH_CUDABLAS_CHECK(cublasSetStream(state.handle, stream));
-  TORCH_CUDABLAS_CHECK(cublasSetWorkspace(state.handle, state.classic_ws, kClassicWorkspace));
-  TORCH_CUDABLAS_CHECK(cublasSetMathMode(state.handle, CUBLAS_DEFAULT_MATH));
+  CHECK_CUBLAS(cublasSetStream(state.handle, stream));
+  CHECK_CUBLAS(cublasSetWorkspace(state.handle, state.classic_ws, kClassicWorkspace));
+  CHECK_CUBLAS(cublasSetMathMode(state.handle, CUBLAS_DEFAULT_MATH));
 }
 
 /** CUDABlas.cpp gemm_internal_cublas for fp32/bf16, alpha=1 beta=0: the ATen argument
@@ -129,13 +129,13 @@ void set_handle_state(BlasState &state, cudaStream_t stream) {
  *  clamps included) with the bf16 math-mode bracket the un-batched helper applies. */
 void gemm_classic(BlasState &state, char transa, char transb, int64_t m, int64_t n,
                   int64_t k, const void *a, int64_t lda, const void *b, int64_t ldb, void *c,
-                  int64_t ldc, at::ScalarType dt) {
+                  int64_t ldc, DType dt) {
   std::scoped_lock lock(state.mu);
-  set_handle_state(state, at::cuda::getCurrentCUDAStream());
+  set_handle_state(state, c10::cuda::getCurrentCUDAStream());
   adjust_ld(transa, transb, m, n, k, &lda, &ldb, &ldc);
   const float one = 1.0f, zero = 0.0f;
-  if (dt == at::kFloat) {
-    TORCH_CUDABLAS_CHECK(cublasSgemm(state.handle, cublas_op(transa), cublas_op(transb), m, n,
+  if (dt == DType::Float) {
+    CHECK_CUBLAS(cublasSgemm(state.handle, cublas_op(transa), cublas_op(transb), m, n,
                                      k, &one, static_cast<const float *>(a), lda,
                                      static_cast<const float *>(b), ldb, &zero,
                                      static_cast<float *>(c), ldc));
@@ -143,12 +143,12 @@ void gemm_classic(BlasState &state, char transa, char transb, int64_t m, int64_t
     // gemm_internal_cublas_bfloat16_helper: GemmEx with CUBLAS_DEFAULT_MATH held
     // across the call (bf16 reduced-precision reduction stays allowed, so no
     // DISALLOW mask) and the DEFAULT_TENSOR_OP algo picker.
-    TORCH_CUDABLAS_CHECK(cublasSetMathMode(state.handle, CUBLAS_DEFAULT_MATH));
-    TORCH_CUDABLAS_CHECK(cublasGemmEx(state.handle, cublas_op(transa), cublas_op(transb), m, n,
+    CHECK_CUBLAS(cublasSetMathMode(state.handle, CUBLAS_DEFAULT_MATH));
+    CHECK_CUBLAS(cublasGemmEx(state.handle, cublas_op(transa), cublas_op(transb), m, n,
                                       k, &one, a, CUDA_R_16BF, lda, b, CUDA_R_16BF, ldb, &zero,
                                       c, CUDA_R_16BF, ldc, CUBLAS_COMPUTE_32F,
                                       CUBLAS_GEMM_DEFAULT_TENSOR_OP));
-    TORCH_CUDABLAS_CHECK(cublasSetMathMode(state.handle, CUBLAS_DEFAULT_MATH));
+    CHECK_CUBLAS(cublasSetMathMode(state.handle, CUBLAS_DEFAULT_MATH));
   }
 }
 
@@ -157,20 +157,20 @@ void gemm_classic(BlasState &state, char transa, char transb, int64_t m, int64_t
 void gemm_strided_batched(BlasState &state, char transa, char transb, int64_t m, int64_t n,
                           int64_t k, const void *a, int64_t lda, int64_t stridea,
                           const void *b, int64_t ldb, int64_t strideb, void *c, int64_t ldc,
-                          int64_t stridec, int64_t num_batches, at::ScalarType dt) {
+                          int64_t stridec, int64_t num_batches, DType dt) {
   std::scoped_lock lock(state.mu);
-  set_handle_state(state, at::cuda::getCurrentCUDAStream());
+  set_handle_state(state, c10::cuda::getCurrentCUDAStream());
   adjust_ld(transa, transb, m, n, k, &lda, &ldb, &ldc);
   const float one = 1.0f, zero = 0.0f;
-  if (dt == at::kFloat) {
-    TORCH_CUDABLAS_CHECK(cublasSgemmStridedBatched(
+  if (dt == DType::Float) {
+    CHECK_CUBLAS(cublasSgemmStridedBatched(
         state.handle, cublas_op(transa), cublas_op(transb), static_cast<int>(m),
         static_cast<int>(n), static_cast<int>(k), &one, static_cast<const float *>(a),
         static_cast<int>(lda), stridea, static_cast<const float *>(b),
         static_cast<int>(ldb), strideb, &zero, static_cast<float *>(c),
         static_cast<int>(ldc), stridec, static_cast<int>(num_batches)));
   } else {
-    TORCH_CUDABLAS_CHECK(cublasGemmStridedBatchedEx(
+    CHECK_CUBLAS(cublasGemmStridedBatchedEx(
         state.handle, cublas_op(transa), cublas_op(transb), static_cast<int>(m),
         static_cast<int>(n), static_cast<int>(k), &one, a, CUDA_R_16BF,
         static_cast<int>(lda), stridea, b, CUDA_R_16BF, static_cast<int>(ldb), strideb, &zero,
@@ -181,11 +181,11 @@ void gemm_strided_batched(BlasState &state, char transa, char transb, int64_t m,
 
 /** ATen's at::linear for the bias-less path: row-major out[M,N] via the
  *  column-major identity, w passed in its stored [N,K] layout with TRANSA=T. */
-void classic_gemm(const at::Tensor &x, const at::Tensor &w, at::Tensor &out) {
+void classic_gemm(const Tensor &x, const Tensor &w, Tensor &out) {
   BlasState &state = blas_state();
   const int64_t m_rows = out.size(0), n_cols = out.size(1), k = w.size(1);
   gemm_classic(state, 't', 'n', n_cols, m_rows, k, w.const_data_ptr(), k,
-               x.const_data_ptr(), k, out.mutable_data_ptr(), n_cols, x.scalar_type());
+               x.const_data_ptr(), k, out.data_ptr(), n_cols, x.scalar_type());
 }
 
 struct LtDesc {
@@ -205,13 +205,13 @@ struct LtDesc {
 /** ATen's gemm_and_bias: one heuristic query (result[0], no autotune) then one
  *  cublasLtMatmul with the epilogue bias. Returns false exactly where ATen's does,
  *  so the caller can fall back to the same recovery ATen runs. */
-bool lt_gemm_and_bias(const at::Tensor &x, const at::Tensor &w, const at::Tensor &bias,
-                      at::Tensor &out) {
+bool lt_gemm_and_bias(const Tensor &x, const Tensor &w, const Tensor &bias,
+                      Tensor &out) {
   BlasState &state = blas_state();
   std::scoped_lock lock(state.mu);
   const int64_t m_rows = out.size(0), n_cols = out.size(1), k = w.size(1);
 
-  const bool fp32 = x.scalar_type() == at::kFloat;
+  const bool fp32 = x.scalar_type() == DType::Float;
   const cudaDataType_t ab = fp32 ? CUDA_R_32F : CUDA_R_16BF;
   const cudaDataType_t cdt = fp32 ? CUDA_R_32F : CUDA_R_16BF;
   // TF32 is off, so fp32 and bf16 both compute in plain CUBLAS_COMPUTE_32F with
@@ -219,42 +219,42 @@ bool lt_gemm_and_bias(const at::Tensor &x, const at::Tensor &w, const at::Tensor
   const cublasComputeType_t compute = CUBLAS_COMPUTE_32F;
 
   LtDesc d;
-  TORCH_CUDABLAS_CHECK(cublasLtMatmulDescCreate(&d.op, compute, CUDA_R_32F));
+  CHECK_CUBLAS(cublasLtMatmulDescCreate(&d.op, compute, CUDA_R_32F));
   const cublasOperation_t ta = CUBLAS_OP_T, tb = CUBLAS_OP_N;
-  TORCH_CUDABLAS_CHECK(
+  CHECK_CUBLAS(
       cublasLtMatmulDescSetAttribute(d.op, CUBLASLT_MATMUL_DESC_TRANSA, &ta, sizeof(ta)));
-  TORCH_CUDABLAS_CHECK(
+  CHECK_CUBLAS(
       cublasLtMatmulDescSetAttribute(d.op, CUBLASLT_MATMUL_DESC_TRANSB, &tb, sizeof(tb)));
   const cublasLtEpilogue_t epilogue = CUBLASLT_EPILOGUE_BIAS;
-  TORCH_CUDABLAS_CHECK(
+  CHECK_CUBLAS(
       cublasLtMatmulDescSetAttribute(d.op, CUBLASLT_MATMUL_DESC_EPILOGUE, &epilogue, sizeof(epilogue)));
   // The attribute payload is the address of a pointer variable (cublasLt's own idiom);
   // the reinterpret is only to satisfy the const void* parameter type.
   const void *bias_ptr = bias.const_data_ptr();
   const void *bias_attr = reinterpret_cast<const void *>(&bias_ptr);
-  TORCH_CUDABLAS_CHECK(cublasLtMatmulDescSetAttribute(d.op, CUBLASLT_MATMUL_DESC_BIAS_POINTER,
+  CHECK_CUBLAS(cublasLtMatmulDescSetAttribute(d.op, CUBLASLT_MATMUL_DESC_BIAS_POINTER,
                                                       bias_attr, sizeof(bias_ptr)));
 
   // CuBlasLtMatrixLayout's t-flag swaps rows/cols at creation: A ends up (K, N), B
   // (K, M), C/D (N, M) - the column-major mirror of the row-major out[M, N].
-  TORCH_CUDABLAS_CHECK(cublasLtMatrixLayoutCreate(&d.a, ab, k, n_cols, k));
-  TORCH_CUDABLAS_CHECK(cublasLtMatrixLayoutCreate(&d.b, ab, k, m_rows, k));
-  TORCH_CUDABLAS_CHECK(cublasLtMatrixLayoutCreate(&d.c, cdt, n_cols, m_rows, n_cols));
+  CHECK_CUBLAS(cublasLtMatrixLayoutCreate(&d.a, ab, k, n_cols, k));
+  CHECK_CUBLAS(cublasLtMatrixLayoutCreate(&d.b, ab, k, m_rows, k));
+  CHECK_CUBLAS(cublasLtMatrixLayoutCreate(&d.c, cdt, n_cols, m_rows, n_cols));
 
-  TORCH_CUDABLAS_CHECK(cublasLtMatmulPreferenceCreate(&d.pref));
+  CHECK_CUBLAS(cublasLtMatmulPreferenceCreate(&d.pref));
   size_t ws = kLtWorkspace;
-  TORCH_CUDABLAS_CHECK(cublasLtMatmulPreferenceSetAttribute(
+  CHECK_CUBLAS(cublasLtMatmulPreferenceSetAttribute(
       d.pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws, sizeof(ws)));
   const uint32_t align_a = alignment_of(reinterpret_cast<uintptr_t>(w.const_data_ptr()));
   const uint32_t align_b = alignment_of(reinterpret_cast<uintptr_t>(x.const_data_ptr()));
-  const uint32_t align_c = alignment_of(reinterpret_cast<uintptr_t>(out.mutable_data_ptr()));
-  TORCH_CUDABLAS_CHECK(cublasLtMatmulPreferenceSetAttribute(
+  const uint32_t align_c = alignment_of(reinterpret_cast<uintptr_t>(out.data_ptr()));
+  CHECK_CUBLAS(cublasLtMatmulPreferenceSetAttribute(
       d.pref, CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_A_BYTES, &align_a, sizeof(align_a)));
-  TORCH_CUDABLAS_CHECK(cublasLtMatmulPreferenceSetAttribute(
+  CHECK_CUBLAS(cublasLtMatmulPreferenceSetAttribute(
       d.pref, CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_B_BYTES, &align_b, sizeof(align_b)));
-  TORCH_CUDABLAS_CHECK(cublasLtMatmulPreferenceSetAttribute(
+  CHECK_CUBLAS(cublasLtMatmulPreferenceSetAttribute(
       d.pref, CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_C_BYTES, &align_c, sizeof(align_c)));
-  TORCH_CUDABLAS_CHECK(cublasLtMatmulPreferenceSetAttribute(
+  CHECK_CUBLAS(cublasLtMatmulPreferenceSetAttribute(
       d.pref, CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_D_BYTES, &align_c, sizeof(align_c)));
 
   // The cast is ATen's own move on CUDA: a cublas handle encapsulates an Lt handle.
@@ -268,18 +268,17 @@ bool lt_gemm_and_bias(const at::Tensor &x, const at::Tensor &w, const at::Tensor
   // alpha/beta by value on the stack, opmath fp32; the bias epilogue accumulates
   // with beta == 0.
   const float alpha = 1.0f, beta = 0.0f;
-  void *out_ptr = out.mutable_data_ptr();
+  void *out_ptr = out.data_ptr();
   status = cublasLtMatmul(lt, d.op, &alpha, w.const_data_ptr(), d.a, x.const_data_ptr(), d.b,
                           &beta, out_ptr, d.c, out_ptr, d.c, &heuristic.algo, state.lt_ws,
-                          kLtWorkspace, at::cuda::getCurrentCUDAStream());
+                          kLtWorkspace, c10::cuda::getCurrentCUDAStream());
   return status == CUBLAS_STATUS_SUCCESS;
 }
 
-bool claimable(const at::Tensor &x, const at::Tensor &w, const at::Tensor &bias) {
-  if (!lt_enabled()) return false;
+bool claimable(const Tensor &x, const Tensor &w, const Tensor &bias) {
   if (!x.is_cuda() || !w.is_cuda()) return false;
-  const at::ScalarType dt = x.scalar_type();
-  if (dt != at::kFloat && dt != at::kBFloat16) return false;
+  const DType dt = x.scalar_type();
+  if (dt != DType::Float && dt != DType::BFloat16) return false;
   if (w.scalar_type() != dt) return false;
   if (bias.defined() && (bias.scalar_type() != dt || bias.dim() != 1 || !bias.is_contiguous()))
     return false;
@@ -301,9 +300,9 @@ bool claimable(const at::Tensor &x, const at::Tensor &w, const at::Tensor &bias)
  *  flag and ld, and a single batch collapses into the un-batched gemm. Returns false
  *  when an operand would land in ATen's clone branch - deferring to at::matmul then
  *  runs the reference chain verbatim. */
-bool bmm_impl(BlasState &state, const at::Tensor &batch1, const at::Tensor &batch2,
-              at::Tensor &out) {
-  at::IntArrayRef rs = out.strides(), rz = out.sizes();
+bool bmm_impl(BlasState &state, const Tensor &batch1, const Tensor &batch2,
+              Tensor &out) {
+  const IntArrayRef rs = out.strides(), rz = out.sizes();
   bool transpose_result = false;
   if ((rs[1] == 1) && ((rz[2] == 1) || (rs[2] >= std::max<int64_t>(1, rz[1])))) {
     // row-major result, borrowed as-is
@@ -318,9 +317,9 @@ bool bmm_impl(BlasState &state, const at::Tensor &batch1, const at::Tensor &batc
   const int64_t k = (transpose_result ? batch2 : batch1).sizes()[leading_dim];
   // prepare_batch_matrix_for_cublas, parameter names as declared there; the two call
   // sites pass (m, k) and (k, n) respectively.
-  const auto prepare = [&](const at::Tensor &t, int64_t m_, int64_t n_, bool &transpose_tensor,
+  const auto prepare = [&](const Tensor &t, int64_t m_, int64_t n_, bool &transpose_tensor,
                            int64_t &ld) {
-    at::IntArrayRef ts = t.strides();
+    const IntArrayRef ts = t.strides();
     const int fast_dim = transpose_result ? 2 : 1;
     const int lead = transpose_result ? 1 : 2;
     if (ts[fast_dim] == 1 && ts[lead] >= std::max<int64_t>(1, m_)) {
@@ -337,8 +336,8 @@ bool bmm_impl(BlasState &state, const at::Tensor &batch1, const at::Tensor &batc
   };
   bool transpose_batch1 = false, transpose_batch2 = false;
   int64_t lda = 0, ldb = 0;
-  const at::Tensor &a_mat = transpose_result ? batch2 : batch1;
-  const at::Tensor &b_mat = transpose_result ? batch1 : batch2;
+  const Tensor &a_mat = transpose_result ? batch2 : batch1;
+  const Tensor &b_mat = transpose_result ? batch1 : batch2;
   if (!prepare(a_mat, m, k, transpose_batch1, lda) ||
       !prepare(b_mat, k, n, transpose_batch2, ldb)) {
     return false;
@@ -347,12 +346,12 @@ bool bmm_impl(BlasState &state, const at::Tensor &batch1, const at::Tensor &batc
   if (rz[0] == 1) {
     gemm_classic(state, transpose_batch1 ? 't' : 'n', transpose_batch2 ? 't' : 'n', m, n, k,
                  a_mat.const_data_ptr(), lda, b_mat.const_data_ptr(), ldb,
-                 out.mutable_data_ptr(), ldc, batch1.scalar_type());
+                 out.data_ptr(), ldc, batch1.scalar_type());
   } else {
     gemm_strided_batched(state, transpose_batch1 ? 't' : 'n', transpose_batch2 ? 't' : 'n', m,
                          n, k, a_mat.const_data_ptr(), lda, a_mat.strides()[0],
                          b_mat.const_data_ptr(), ldb, b_mat.strides()[0],
-                         out.mutable_data_ptr(), ldc, rs[0], rz[0], batch1.scalar_type());
+                         out.data_ptr(), ldc, rs[0], rz[0], batch1.scalar_type());
   }
   return true;
 }
@@ -361,10 +360,10 @@ bool bmm_impl(BlasState &state, const at::Tensor &batch1, const at::Tensor &batc
  *  it through at::matmul, where should_fold fails for B >= 2 (merging the batch and
  *  token dims needs a copy) and the bmm branch takes over, but succeeds for B == 1
  *  (computeStride drops the size-1 batch dim, leaving a column-major 2D view). */
-bool transposed_view_claimable(const at::Tensor &x, const at::Tensor &w) {
-  if (!lt_gemm_enabled() || !x.is_cuda() || !w.is_cuda()) return false;
-  const at::ScalarType dt = x.scalar_type();
-  if (dt != at::kFloat && dt != at::kBFloat16) return false;
+bool transposed_view_claimable(const Tensor &x, const Tensor &w) {
+  if (!x.is_cuda() || !w.is_cuda()) return false;
+  const DType dt = x.scalar_type();
+  if (dt != DType::Float && dt != DType::BFloat16) return false;
   if (w.scalar_type() != dt || w.dim() != 2 || !w.is_contiguous()) return false;
   if (x.dim() != 3 || x.size(2) != w.size(1) || x.numel() == 0) return false;
   if (x.stride(1) != 1 || x.stride(2) != x.size(1)) return false;
@@ -374,16 +373,16 @@ bool transposed_view_claimable(const at::Tensor &x, const at::Tensor &w) {
 
 }  // namespace
 
-at::Tensor lt_linear(const at::Tensor &x, const at::Tensor &w, const at::Tensor &bias) {
+Tensor lt_linear(const Tensor &x, const Tensor &w, const Tensor &bias) {
   if (!bias.defined() && transposed_view_claimable(x, w)) {
     const int64_t b = x.size(0), rows = x.size(1), c = w.size(1), n = w.size(0);
-    at::Tensor out = draw::create_empty({b, rows, n}, x.options());
+    Tensor out = draw::create_empty({b, rows, n}, x.scalar_type(), x.device());
     if (b == 1) {
       // should_fold's B == 1 outcome: (rows, C) with strides (1, C) mm the weight
       // transpose, i.e. cublasCommonArgs on a column-major mat1 and a column-major
       // mat2 - both flags flip to T with lda = C, ldb = rows.
       gemm_classic(blas_state(), 't', 't', n, rows, c, w.const_data_ptr(), c,
-                   x.const_data_ptr(), rows, out.mutable_data_ptr(), n, x.scalar_type());
+                   x.const_data_ptr(), rows, out.data_ptr(), n, x.scalar_type());
       ++route_stats().bmm;
       return out;
     }
@@ -391,29 +390,35 @@ at::Tensor lt_linear(const at::Tensor &x, const at::Tensor &w, const at::Tensor 
     // stride 0. bmm_impl applies baddbmm's derivation; the flags and ld's come out the
     // same as the B == 1 fold (w.t() keeps strides (1, C)), only the cublas entry
     // differs - strided-batched instead of the single gemm.
-    at::Tensor wT_batch = w.t().expand({b, c, n});
+    Tensor wT_batch = w.t().expand({b, c, n});
     if (bmm_impl(blas_state(), x, wT_batch, out)) {
       ++route_stats().bmm;
       return out;
     }
-    ++route_stats().fallback;
-    return at::linear(x, w);
+    throw std::runtime_error(
+        "lt_linear: bmm orientation claim failed for the transposed-view form (x " +
+        std::to_string(x.size(0)) + "x" + std::to_string(x.size(1)) + "x" +
+        std::to_string(x.size(2)) + ", w " + std::to_string(w.size(0)) + "x" +
+        std::to_string(w.size(1)) + ")");
   }
   if (!claimable(x, w, bias)) {
-    ++route_stats().fallback;
-    return at::linear(x, w, bias.defined() ? bias : at::Tensor());
+    throw std::runtime_error(
+        "lt_linear: unsupported form (x dim " + std::to_string(x.dim()) +
+        " dtype " + std::to_string(static_cast<int>(x.scalar_type())) +
+        ", w " + std::to_string(w.size(0)) + "x" + std::to_string(w.size(1)) +
+        ", bias " + (bias.defined() ? "present" : "none") + ")");
   }
   const int64_t n = w.size(0), k = w.size(1);
   const int64_t m = x.numel() / k;
-  at::Tensor out = draw::create_empty({m, n}, x.options());
+  Tensor out = draw::create_empty({m, n}, x.scalar_type(), x.device());
   if (bias.defined()) {
     if (lt_gemm_and_bias(x, w, bias, out)) {
       ++route_stats().lt;
     } else {
       // ATen's own recovery from a failed heuristic/matmul is the unfused cublas
-      // path; delegating to at::linear runs that exact chain.
-      ++route_stats().fallback;
-      return at::linear(x, w, bias);
+      // path; production never reaches it (the route counters pin it), so the
+      // arm throws instead of routing there.
+      throw std::runtime_error("lt_linear: cuBLASLt heuristic/matmul failed");
     }
   } else {
     classic_gemm(x, w, out);
@@ -424,10 +429,40 @@ at::Tensor lt_linear(const at::Tensor &x, const at::Tensor &w, const at::Tensor 
   return out.reshape(shape);
 }
 
-at::Tensor lt_matmul(const at::Tensor &a, const at::Tensor &b) {
+// The CPU bf16 GEMM (the quant probes run rotate_act host-side): fp32
+// accumulation over k ascending, one bf16 round on the store.
+Tensor lt_matmul_cpu(const Tensor &a, const Tensor &b) {
+  const int64_t m = a.numel() / a.size(-1), k = a.size(-1), n = b.size(-1);
+  Tensor out = draw::create_empty({m, n}, a.scalar_type(), kCPU);
+  const uint16_t *ap = reinterpret_cast<const uint16_t *>(a.contiguous().const_data_ptr());
+  const uint16_t *bp = reinterpret_cast<const uint16_t *>(b.contiguous().const_data_ptr());
+  uint16_t *op = reinterpret_cast<uint16_t *>(out.data_ptr());
+  for (int64_t i = 0; i < m; i++) {
+    for (int64_t j = 0; j < n; j++) {
+      float acc = 0.0f;
+      for (int64_t kk = 0; kk < k; kk++) {
+        acc += draw::host_bf16_to_f32(ap[i * k + kk]) * draw::host_bf16_to_f32(bp[kk * n + j]);
+      }
+      op[i * n + j] = draw::host_f32_to_bf16(acc);
+    }
+  }
+  if (a.dim() == 3) {
+    std::vector<int64_t> shape = a.sizes().vec();
+    shape.back() = n;
+    return out.reshape(IntArrayRef(shape));
+  }
+  return out;
+}
+Tensor lt_matmul(const Tensor &a, const Tensor &b) {
+  // The CPU bf16 form (the quant probes run rotate_act host-side).
+  if (a.is_cpu() && b.is_cpu() && a.scalar_type() == DType::BFloat16 &&
+      b.scalar_type() == DType::BFloat16 && a.is_contiguous() && b.is_contiguous() &&
+      a.size(-1) == b.size(0) && a.numel() > 0 && b.numel() > 0) {
+    return lt_matmul_cpu(a, b);
+  }
   const bool dtype_ok = a.is_cuda() && b.is_cuda() && a.scalar_type() == b.scalar_type() &&
-                        (a.scalar_type() == at::kFloat || a.scalar_type() == at::kBFloat16);
-  if (dtype_ok && lt_gemm_enabled() && b.dim() == 2 && a.dim() <= 3 && a.is_contiguous() &&
+                        (a.scalar_type() == DType::Float || a.scalar_type() == DType::BFloat16);
+  if (dtype_ok && b.dim() == 2 && a.dim() <= 3 && a.is_contiguous() &&
       a.numel() > 0 && b.numel() > 0 && b.size(0) == a.size(-1) &&
       (b.is_contiguous() || (b.stride(0) == 1 && b.stride(1) == b.size(0)))) {
     // _matmul_impl's should_fold branch: a's leading dims merge into the row count
@@ -438,28 +473,33 @@ at::Tensor lt_matmul(const at::Tensor &a, const at::Tensor &b) {
     const int64_t m = a.numel() / k;
     std::vector<int64_t> shape = a.sizes().vec();
     shape.back() = n;
-    at::Tensor out = draw::create_empty(shape, a.options());
+    Tensor out = draw::create_empty(shape, a.scalar_type(), a.device());
     const char transa = b.is_contiguous() ? 'n' : 't';
     const int64_t lda = b.is_contiguous() ? b.stride(0) : b.stride(1);
     gemm_classic(blas_state(), transa, 'n', n, m, k, b.const_data_ptr(), lda,
-                 a.const_data_ptr(), k, out.mutable_data_ptr(), n, a.scalar_type());
+                 a.const_data_ptr(), k, out.data_ptr(), n, a.scalar_type());
     ++route_stats().mm;
     return out;
   }
-  if (dtype_ok && lt_gemm_enabled() && a.dim() == 3 && b.dim() == 3 && a.numel() > 0 &&
+  if (dtype_ok && a.dim() == 3 && b.dim() == 3 && a.numel() > 0 &&
       b.numel() > 0 && a.size(0) == b.size(0) && b.size(1) == a.size(2)) {
     // _matmul_impl's bmm branch for matching batch dims (no broadcast; ATen's
     // expand/reshape pair is the identity view then).
-    at::Tensor out = draw::create_empty({a.size(0), a.size(1), b.size(2)}, a.options());
+    Tensor out = draw::create_empty({a.size(0), a.size(1), b.size(2)}, a.scalar_type(), a.device());
     if (bmm_impl(blas_state(), a, b, out)) {
       ++route_stats().bmm;
       return out;
     }
-    ++route_stats().fallback;
-    return at::matmul(a, b);
+    throw std::runtime_error(
+        "lt_matmul: bmm orientation claim failed (" + std::to_string(a.size(0)) +
+        "x" + std::to_string(a.size(1)) + "x" + std::to_string(a.size(2)) + " @ " +
+        std::to_string(b.size(0)) + "x" + std::to_string(b.size(1)) + "x" +
+        std::to_string(b.size(2)) + ")");
   }
-  ++route_stats().fallback;
-  return at::matmul(a, b);
+  throw std::runtime_error(
+      "lt_matmul: unsupported form (a dim " + std::to_string(a.dim()) +
+      " b dim " + std::to_string(b.dim()) + " dtype " +
+      std::to_string(static_cast<int>(a.scalar_type())) + ")");
 }
 
 const LtRouteStats &lt_route_stats() { return route_stats(); }

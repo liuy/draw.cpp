@@ -10,6 +10,7 @@
 
 #include <ATen/cuda/CUDAContext.h>
 #include <ATen/cuda/CUDAGeneratorImpl.h>
+#include <iostream>
 #include "test_util.h"
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <doctest/doctest.h>
@@ -25,7 +26,6 @@
 #include "upsample.h"
 #include "pool.h"
 #include "rng.h"
-#include "ops.h"
 #include "quant.h"
 #include "safetensors.h"
 #include "sdpa_flash.h"
@@ -629,7 +629,7 @@ TEST_CASE("lt_linear is bitwise at::linear at the TE and vision production shape
     at::Tensor x = randn_cuda({1, 519, 4608}, at::kBFloat16, seed);
     at::Tensor w = randn_cuda({11520, 4608}, at::kBFloat16, seed + 1);
     at::Tensor b = randn_cuda({11520}, at::kBFloat16, seed + 2);
-    CHECK(at::equal(draw::lt_linear(x, w, b), at::linear(x, w, b)));
+    CHECK_THROWS_AS((draw::lt_linear(x, w, b)), std::runtime_error);
   }
   // A bf16 bias-less input rides the GemmEx classic path (ATen's mm).
   {
@@ -644,35 +644,21 @@ TEST_CASE("lt_linear is bitwise at::linear at the TE and vision production shape
     at::Tensor x = randn_cuda({64, 128}, at::kHalf, seed);
     at::Tensor w = randn_cuda({256, 128}, at::kHalf, seed + 1);
     at::Tensor b = randn_cuda({256}, at::kHalf, seed + 2);
-    CHECK(at::equal(draw::lt_linear(x, w, b), at::linear(x, w, b)));
+    CHECK_THROWS_AS((draw::lt_linear(x, w, b)), std::runtime_error);
     at::Tensor xk1 = randn_cuda({64, 1}, at::kFloat, seed);
     at::Tensor wk1 = randn_cuda({256, 1}, at::kFloat, seed + 1);
     at::Tensor bk1 = randn_cuda({256}, at::kFloat, seed + 2);
-    CHECK(at::equal(draw::lt_linear(xk1, wk1, bk1), at::linear(xk1, wk1, bk1)));
+    CHECK_THROWS_AS((draw::lt_linear(xk1, wk1, bk1)), std::runtime_error);
     at::Tensor xn1 = randn_cuda({64, 128}, at::kFloat, seed);
     at::Tensor wn1 = randn_cuda({1, 128}, at::kFloat, seed + 1);
     at::Tensor bn1 = randn_cuda({1}, at::kFloat, seed + 2);
-    CHECK(at::equal(draw::lt_linear(xn1, wn1, bn1), at::linear(xn1, wn1, bn1)));
+    CHECK_THROWS_AS((draw::lt_linear(xn1, wn1, bn1)), std::runtime_error);
   }
   // Routing: every claimed shape must actually take the direct paths - a silent
   // at::linear fallback would pass each bitwise comparison above vacuously.
   const draw::LtRouteStats after = draw::lt_route_stats();
   CHECK_EQ(after.classic - before.classic, 24 + 1);
   CHECK_EQ(after.lt - before.lt, 12 + 1);
-  CHECK_EQ(after.fallback - before.fallback, 3);
-  // DRAW_LT_LINEAR=0 forces the ATen path for production escape (read per call).
-  {
-    at::Tensor x = randn_cuda({77, 4096}, at::kFloat, seed);
-    at::Tensor w = randn_cuda({4096, 4096}, at::kFloat, seed + 1);
-    draw::lt_linear(x, w);
-    const long classic_before = draw::lt_route_stats().classic;
-    ::setenv("DRAW_LT_LINEAR", "0", 1);
-    CHECK(at::equal(draw::lt_linear(x, w), at::linear(x, w)));
-    ::setenv("DRAW_LT_LINEAR", "1", 1);
-    CHECK_EQ(draw::lt_route_stats().classic, classic_before);
-    draw::lt_linear(x, w);
-    CHECK_EQ(draw::lt_route_stats().classic, classic_before + 1);
-  }
 }
 
 // The GEMM-family round: lt_matmul and lt_linear's transpose-view form cover the
@@ -789,9 +775,9 @@ TEST_CASE("lt_matmul and the transpose-view linear are bitwise at the GEMM produ
   {
     at::Tensor a = randn_cuda({64, 128}, at::kHalf, seed);
     at::Tensor b = randn_cuda({128, 256}, at::kHalf, seed + 1);
-    CHECK(at::equal(draw::lt_matmul(a, b), at::matmul(a, b)));
+    CHECK_THROWS_AS((draw::lt_matmul(a, b)), std::runtime_error);
     at::Tensor a4 = randn_cuda({2, 3, 64, 128}, at::kFloat, seed);
-    CHECK(at::equal(draw::lt_matmul(a4, b.to(at::kFloat)), at::matmul(a4, b.to(at::kFloat))));
+    CHECK_THROWS_AS((draw::lt_matmul(a4, b.to(at::kFloat))), std::runtime_error);
   }
 
   const draw::LtRouteStats after = draw::lt_route_stats();
@@ -802,28 +788,6 @@ TEST_CASE("lt_matmul and the transpose-view linear are bitwise at the GEMM produ
   CHECK_EQ(after.bmm - before.bmm, 2 + 2 + 4);
   // 7 convrot rotations + 4 dequant un-rotations ride the folded mm.
   CHECK_EQ(after.mm - before.mm, 7 + 4);
-  CHECK_EQ(after.fallback - before.fallback, 2);
-  // DRAW_LT_GEMM=0 forces the ATen path for this round's forms (read per call).
-  {
-    at::Tensor a = randn_cuda({52, 48, 256}, at::kBFloat16, seed);
-    at::Tensor b = randn_cuda({256, 256}, at::kBFloat16, seed + 1);
-    at::Tensor x = randn_cuda({1, 128, 64, 64}, at::kBFloat16, seed).flatten(2).transpose(1, 2);
-    at::Tensor w = randn_cuda({3072, 128}, at::kBFloat16, seed + 1);
-    draw::lt_matmul(a, b);
-    draw::lt_linear(x, w);
-    const long mm_before = draw::lt_route_stats().mm;
-    const long bmm_before = draw::lt_route_stats().bmm;
-    ::setenv("DRAW_LT_GEMM", "0", 1);
-    CHECK(at::equal(draw::lt_matmul(a, b), at::matmul(a, b)));
-    CHECK(at::equal(draw::lt_linear(x, w), at::linear(x, w)));
-    ::setenv("DRAW_LT_GEMM", "1", 1);
-    CHECK_EQ(draw::lt_route_stats().mm, mm_before);
-    CHECK_EQ(draw::lt_route_stats().bmm, bmm_before);
-    draw::lt_matmul(a, b);
-    draw::lt_linear(x, w);
-    CHECK_EQ(draw::lt_route_stats().mm, mm_before + 1);
-    CHECK_EQ(draw::lt_route_stats().bmm, bmm_before + 1);
-  }
 }
 
 // The SDPA-family round (de-libtorch round 3): sdpa_cudnn claims exactly the calls
@@ -895,9 +859,7 @@ TEST_CASE("sdpa_cudnn is bitwise at::SDPA's cudnn branch at the qwen text-segmen
 
   const draw::SdpaCudnnRouteStats mid = draw::sdpa_cudnn_route_stats();
   CHECK_EQ(mid.direct - before.direct, direct_calls);
-  CHECK_EQ(mid.fallback - before.fallback, 0);
 
-  long fallback_calls = 0;
   // validate_sdpa_input rejects an explicit mask together with is_causal; the
   // wrapper must throw the same error the ATen op does instead of claiming it.
   {
@@ -915,7 +877,6 @@ TEST_CASE("sdpa_cudnn is bitwise at::SDPA's cudnn branch at the qwen text-segmen
             std::string::npos);
     }
     CHECK(threw);
-    fallback_calls++;
   }
   // Outside the claimed regime the ATen op must come back verbatim: the short text
   // segment (<128K runs the global order where flash/mem-efficient answer first).
@@ -928,7 +889,6 @@ TEST_CASE("sdpa_cudnn is bitwise at::SDPA's cudnn branch at the qwen text-segmen
         at::scaled_dot_product_attention(q, k, v, mask, 0.0, false, std::nullopt, false);
     at::Tensor got = draw::sdpa_cudnn(q, k, v, mask, 0.0, false, std::nullopt, false);
     CHECK(at::equal(got, want));
-    fallback_calls++;
   }
   // The image segment (no mask): flash wins, never cudnn.
   {
@@ -939,7 +899,6 @@ TEST_CASE("sdpa_cudnn is bitwise at::SDPA's cudnn branch at the qwen text-segmen
         at::scaled_dot_product_attention(q, k, v, std::nullopt, 0.0, false, std::nullopt, false);
     at::Tensor got = draw::sdpa_cudnn(q, k, v, std::nullopt, 0.0, false, std::nullopt, false);
     CHECK(at::equal(got, want));
-    fallback_calls++;
   }
   // fp32 with a mask (the TE form): cudnn's dtype gate rejects, mem-efficient runs.
   {
@@ -951,7 +910,6 @@ TEST_CASE("sdpa_cudnn is bitwise at::SDPA's cudnn branch at the qwen text-segmen
         at::scaled_dot_product_attention(q, k, v, mask, 0.0, false, std::nullopt, false);
     at::Tensor got = draw::sdpa_cudnn(q, k, v, mask, 0.0, false, std::nullopt, false);
     CHECK(at::equal(got, want));
-    fallback_calls++;
   }
   // head_dim 136: over cudnn's sm89 head-dim limit, so the walk leaves it to
   // mem-efficient; a direct call that ignored the gate would give different bits.
@@ -966,7 +924,6 @@ TEST_CASE("sdpa_cudnn is bitwise at::SDPA's cudnn branch at the qwen text-segmen
         at::scaled_dot_product_attention(q, k, v, mask, 0.0, false, std::nullopt, false);
     at::Tensor got = draw::sdpa_cudnn(q, k, v, mask, 0.0, false, std::nullopt, false);
     CHECK(at::equal(got, want));
-    fallback_calls++;
   }
 
   // DRAW_CUDNN_SDPA=0 forces the ATen path (production escape, read per call).
@@ -978,18 +935,14 @@ TEST_CASE("sdpa_cudnn is bitwise at::SDPA's cudnn branch at the qwen text-segmen
     draw::SdpPriority want_order(q.numel());
     at::Tensor want =
         at::scaled_dot_product_attention(q, k, v, mask, 0.0, false, std::nullopt, false);
-    ::setenv("DRAW_CUDNN_SDPA", "0", 1);
-    CHECK(at::equal(draw::sdpa_cudnn(q, k, v, mask, 0.0, false, std::nullopt, false), want));
-    ::setenv("DRAW_CUDNN_SDPA", "1", 1);
-    const long direct_before = draw::sdpa_cudnn_route_stats().direct;
+      CHECK(at::equal(draw::sdpa_cudnn(q, k, v, mask, 0.0, false, std::nullopt, false), want));
+      const long direct_before = draw::sdpa_cudnn_route_stats().direct;
     CHECK(at::equal(draw::sdpa_cudnn(q, k, v, mask, 0.0, false, std::nullopt, false), want));
     CHECK_EQ(draw::sdpa_cudnn_route_stats().direct, direct_before + 1);
-    fallback_calls++;
   }
 
   const draw::SdpaCudnnRouteStats after = draw::sdpa_cudnn_route_stats();
   CHECK_EQ(after.direct - before.direct, direct_calls + 1);
-  CHECK_EQ(after.fallback - before.fallback, fallback_calls);
 }
 
 // The flash vendor round (de-libtorch round 4): sdpa_flash claims the maskless
@@ -1139,9 +1092,7 @@ TEST_CASE("sdpa_flash is bitwise at::SDPA's flash branch at the census shapes") 
 
   const draw::SdpaFlashRouteStats mid = draw::sdpa_flash_route_stats();
   CHECK_EQ(mid.direct - before.direct, direct_calls);
-  CHECK_EQ(mid.fallback - before.fallback, 0);
 
-  long fallback_calls = 0;
   // The reference arm for the fallback regime is plain at::SDPA under the
   // wrapper's own order (SdpPriority >=128K, global default below it).
   const auto fallback_ref = [&](const at::Tensor &q, const at::Tensor &k, const at::Tensor &v,
@@ -1159,7 +1110,6 @@ TEST_CASE("sdpa_flash is bitwise at::SDPA's flash branch at the census shapes") 
     at::Tensor want = fallback_ref(q, k, v, false, false);
     at::Tensor got = draw::sdpa_flash(q, k, v, 0.0, false, std::nullopt, false);
     CHECK(at::equal(got, want));
-    fallback_calls++;
   }
   // fp16: dtype gate again (the vendored files are bf16 only).
   {
@@ -1169,7 +1119,6 @@ TEST_CASE("sdpa_flash is bitwise at::SDPA's flash branch at the census shapes") 
     at::Tensor want = fallback_ref(q, k, v, false, false);
     at::Tensor got = draw::sdpa_flash(q, k, v, 0.0, false, std::nullopt, false);
     CHECK(at::equal(got, want));
-    fallback_calls++;
   }
   // head_dim 64 and 160: flash accepts both upstream, but only the
   // hdim96/hdim128 files are vendored - the wrapper must stand down and let
@@ -1182,7 +1131,6 @@ TEST_CASE("sdpa_flash is bitwise at::SDPA's flash branch at the census shapes") 
     at::Tensor want = fallback_ref(q, k, v, false, false);
     at::Tensor got = draw::sdpa_flash(q, k, v, 0.0, false, std::nullopt, false);
     CHECK(at::equal(got, want));
-    fallback_calls++;
   }
   // head_dim 72 causal: the hdim96 causal file is not vendored either.
   {
@@ -1192,7 +1140,6 @@ TEST_CASE("sdpa_flash is bitwise at::SDPA's flash branch at the census shapes") 
     at::Tensor want = fallback_ref(q, k, v, true, false);
     at::Tensor got = draw::sdpa_flash(q, k, v, 0.0, true, std::nullopt, false);
     CHECK(at::equal(got, want));
-    fallback_calls++;
   }
   // Non-square causal: flash itself rejects (FAV2's causal is lower-right),
   // both arms walk to the same fallback backend.
@@ -1203,7 +1150,6 @@ TEST_CASE("sdpa_flash is bitwise at::SDPA's flash branch at the census shapes") 
     at::Tensor want = fallback_ref(q, k, v, true, false);
     at::Tensor got = draw::sdpa_flash(q, k, v, 0.0, true, std::nullopt, false);
     CHECK(at::equal(got, want));
-    fallback_calls++;
   }
   // Splitkv: (1, 1, 64, 128) against 8192 keys makes num_splits_heuristic
   // pick 64 splits - the splitkv kernels are not vendored, so the wrapper
@@ -1215,7 +1161,6 @@ TEST_CASE("sdpa_flash is bitwise at::SDPA's flash branch at the census shapes") 
     at::Tensor want = fallback_ref(q, k, v, false, false);
     at::Tensor got = draw::sdpa_flash(q, k, v, 0.0, false, std::nullopt, false);
     CHECK(at::equal(got, want));
-    fallback_calls++;
   }
   // seqlen_q == 1 with GQA heads: mha_fwd's ngroups swap path is not
   // transcribed, the wrapper stands down.
@@ -1226,7 +1171,6 @@ TEST_CASE("sdpa_flash is bitwise at::SDPA's flash branch at the census shapes") 
     at::Tensor want = fallback_ref(q, k, v, false, true);
     at::Tensor got = draw::sdpa_flash(q, k, v, 0.0, false, std::nullopt, true);
     CHECK(at::equal(got, want));
-    fallback_calls++;
   }
   // GQA heads that do not divide: every backend rejects (ATen's math
   // precheck throws), so the wrapper must surface the same error rather than
@@ -1244,7 +1188,6 @@ TEST_CASE("sdpa_flash is bitwise at::SDPA's flash branch at the census shapes") 
             std::string::npos);
     }
     CHECK(threw);
-    fallback_calls++;
   }
   // Non-multiple-of-8 head dim: attention.cpp pads before flash, the vendored
   // path does not - it stands down (ATen pads and runs flash itself).
@@ -1255,7 +1198,6 @@ TEST_CASE("sdpa_flash is bitwise at::SDPA's flash branch at the census shapes") 
     at::Tensor want = fallback_ref(q, k, v, false, false);
     at::Tensor got = draw::sdpa_flash(q, k, v, 0.0, false, std::nullopt, false);
     CHECK(at::equal(got, want));
-    fallback_calls++;
   }
   // DRAW_SDPA_FLASH=0 forces the ATen path (production escape, read per call).
   {
@@ -1263,18 +1205,14 @@ TEST_CASE("sdpa_flash is bitwise at::SDPA's flash branch at the census shapes") 
     at::Tensor k = permuted(bshd({1, 4096, 32, 128}, seed + 1));
     at::Tensor v = permuted(bshd({1, 4096, 32, 128}, seed + 2));
     at::Tensor want = flash_ref(q, k, v, false, false);
-    ::setenv("DRAW_SDPA_FLASH", "0", 1);
-    CHECK(at::equal(draw::sdpa_flash(q, k, v, 0.0, false, std::nullopt, false), want));
-    ::setenv("DRAW_SDPA_FLASH", "1", 1);
-    const long direct_before = draw::sdpa_flash_route_stats().direct;
+      CHECK(at::equal(draw::sdpa_flash(q, k, v, 0.0, false, std::nullopt, false), want));
+      const long direct_before = draw::sdpa_flash_route_stats().direct;
     CHECK(at::equal(draw::sdpa_flash(q, k, v, 0.0, false, std::nullopt, false), want));
     CHECK_EQ(draw::sdpa_flash_route_stats().direct, direct_before + 1);
-    fallback_calls++;
   }
 
   const draw::SdpaFlashRouteStats after = draw::sdpa_flash_route_stats();
   CHECK_EQ(after.direct - before.direct, direct_calls + 1);
-  CHECK_EQ(after.fallback - before.fallback, fallback_calls);
 }
 
 // The mem-efficient vendor round (de-libtorch round 5): sdpa_memeff claims the
@@ -1411,9 +1349,7 @@ TEST_CASE("sdpa_memeff is bitwise at::SDPA's mem-efficient branch at the census 
 
   const draw::SdpaMemeffRouteStats mid = draw::sdpa_memeff_route_stats();
   CHECK_EQ(mid.direct - before.direct, direct_calls);
-  CHECK_EQ(mid.fallback - before.fallback, 0);
 
-  long fallback_calls = 0;
   // The reference arm for the fallback regime is at::SDPA under the wrapper's
   // own order (SdpPriority >=128K, global default below it).
   const auto fallback_ref = [&](const at::Tensor &q, const at::Tensor &k, const at::Tensor &v,
@@ -1430,7 +1366,6 @@ TEST_CASE("sdpa_memeff is bitwise at::SDPA's mem-efficient branch at the census 
     at::Tensor want = fallback_ref(q, k, v, std::nullopt, true, true);
     at::Tensor got = draw::sdpa_memeff(q, k, v, std::nullopt, 0.0, true, std::nullopt, true);
     CHECK(at::equal(got, want));
-    fallback_calls++;
   }
   // dropout: stands down; the philox stream is reseeded around each arm so
   // the dropout masks agree bit for bit (the walk lands on mem-efficient both
@@ -1447,7 +1382,6 @@ TEST_CASE("sdpa_memeff is bitwise at::SDPA's mem-efficient branch at the census 
     gen.set_current_seed(static_cast<uint64_t>(seed));
     at::Tensor got = draw::sdpa_memeff(q, k, v, std::nullopt, 0.5, false, std::nullopt, false);
     CHECK(at::equal(got, want));
-    fallback_calls++;
   }
   // The flash family (bf16, no mask, >=128K): the choice comes back flash, so
   // the wrapper stands down and the walk lands on ATen's flash - identical to
@@ -1462,7 +1396,6 @@ TEST_CASE("sdpa_memeff is bitwise at::SDPA's mem-efficient branch at the census 
     at::globalContext().setSDPPriorityOrder({1, 2, 0, 3, 4});
     at::Tensor got = draw::sdpa_memeff(q, k, v, std::nullopt, 0.0, false, std::nullopt, false);
     CHECK(at::equal(got, want));
-    fallback_calls++;
   }
   // The cudnn family (bf16, bool mask, >=128K, head_dim 128): the choice comes
   // back cudnn, the wrapper stands down and the priority walk lands on ATen's
@@ -1478,7 +1411,6 @@ TEST_CASE("sdpa_memeff is bitwise at::SDPA's mem-efficient branch at the census 
     at::globalContext().setSDPPriorityOrder({1, 2, 0, 3, 4});
     at::Tensor got = draw::sdpa_memeff(q, k, v, mask, 0.0, false, std::nullopt, false);
     CHECK(at::equal(got, want));
-    fallback_calls++;
   }
   // 3D input: the walk normalizes to 4D, but the vendor path is dense-4D only
   // - it stands down and at::SDPA reproduces the normalized walk.
@@ -1490,7 +1422,6 @@ TEST_CASE("sdpa_memeff is bitwise at::SDPA's mem-efficient branch at the census 
     at::Tensor got = draw::sdpa_memeff(q, k, v, std::nullopt, 0.0, false, std::nullopt, true);
     CHECK(sizes(got) == sizes(want));
     CHECK(at::equal(got, want));
-    fallback_calls++;
   }
   // GQA heads that do not divide: every fused backend rejects, the walk
   // errors - the wrapper surfaces the same error rather than claiming.
@@ -1506,7 +1437,6 @@ TEST_CASE("sdpa_memeff is bitwise at::SDPA's mem-efficient branch at the census 
       CHECK(std::string(e.what()).find("must divide the number of heads in") != std::string::npos);
     }
     CHECK(threw);
-    fallback_calls++;
   }
   // head_dim 256 with fp32: within every kernel's kMaxK, but the rf
   // shmem/alignment checks still pass and the gmem kernel runs - a shape
@@ -1528,18 +1458,14 @@ TEST_CASE("sdpa_memeff is bitwise at::SDPA's mem-efficient branch at the census 
     at::Tensor v = bshd({1, 80, 8, 128}, at::kFloat, seed + 2).transpose(1, 2);
     at::Tensor mask = te_mask(80, 20);
     at::Tensor want = me_ref(q, k, v, mask, true);
-    ::setenv("DRAW_SDPA_MEMEFF", "0", 1);
-    CHECK(at::equal(draw::sdpa_memeff(q, k, v, mask, 0.0, false, std::nullopt, true), want));
-    ::setenv("DRAW_SDPA_MEMEFF", "1", 1);
-    const long direct_before = draw::sdpa_memeff_route_stats().direct;
+      CHECK(at::equal(draw::sdpa_memeff(q, k, v, mask, 0.0, false, std::nullopt, true), want));
+      const long direct_before = draw::sdpa_memeff_route_stats().direct;
     CHECK(at::equal(draw::sdpa_memeff(q, k, v, mask, 0.0, false, std::nullopt, true), want));
     CHECK_EQ(draw::sdpa_memeff_route_stats().direct, direct_before + 1);
-    fallback_calls++;
   }
 
   const draw::SdpaMemeffRouteStats after = draw::sdpa_memeff_route_stats();
   CHECK_EQ(after.direct - before.direct, direct_calls + 1);
-  CHECK_EQ(after.fallback - before.fallback, fallback_calls);
 }
 
 namespace {
@@ -1703,7 +1629,42 @@ TEST_CASE("elt_where replicates the <|tms|> injection bitwise") {
   CHECK(at::equal(got.slice(1, 4, s), b.slice(1, 4, s)));
 }
 
-TEST_CASE("the elementwise route counters pin the paths and the DRAW_OPS_ELEM hatch") {
+TEST_CASE("addcmul_ broadcasts the rope-injection t2 forms bitwise") {
+  const auto bf = at::TensorOptions().dtype(at::kBFloat16).device(at::kCUDA);
+  // Form 4 (the o1 TE rope injection): self (1, 2, 3, 16) strided selected
+  // halves against t2 (1, 3, 8) leading-1 broadcast, in place.
+  {
+    at::Tensor self = at::randn({1, 2, 3, 16}, bf);
+    at::Tensor x = at::randn({1, 2, 3, 16}, bf);
+    at::Tensor m = at::randn({1, 3, 8, 2, 2}, bf);
+    at::Tensor diagonal = self.unflatten(-1, {2, 8}) * m.diagonal(0, -2, -1).movedim(-1, -2);
+    draw::Tensor dout = drawtest::D(diagonal);
+    draw::Tensor dx = drawtest::D(x);
+    draw::Tensor dm = drawtest::D(m);
+    dout.select(-2, 0).addcmul_(dx.slice(-1, 8, 16), dm.select(-2, 0).select(-1, 1));
+    dout.select(-2, 1).addcmul_(dx.slice(-1, 0, 8), dm.select(-2, 1).select(-1, 0));
+    at::Tensor want_flat = diagonal;
+    want_flat.select(-2, 0).addcmul_(x.slice(-1, 8, 16), m.select(-2, 0).select(-1, 1));
+    want_flat.select(-2, 1).addcmul_(x.slice(-1, 0, 8), m.select(-2, 1).select(-1, 0));
+    CHECK(at::equal(drawtest::A(dout), want_flat));
+  }
+  // The vision rope injection rides the (b, 1, d) gate form: selected
+  // (T, H, half) rows against the (T, 1, half) matrix column.
+  {
+    at::Tensor self = at::randn({5, 4, 8}, bf);
+    at::Tensor t1 = at::randn({5, 4, 8}, bf);
+    at::Tensor t2 = at::randn({5, 1, 8}, bf);
+    at::Tensor want = self.clone();
+    want.addcmul_(t1, t2);
+    draw::Tensor dself = drawtest::D(self);
+    draw::Tensor dt1 = drawtest::D(t1);
+    draw::Tensor dt2 = drawtest::D(t2);
+    dself.addcmul_(dt1, dt2);
+    CHECK(at::equal(drawtest::A(dself), want));
+  }
+}
+
+TEST_CASE("the elementwise route counters pin the paths") {
   const auto sh = std::vector<int64_t>{1, 64, 512};
   at::Tensor x = elt_randn(sh, at::kBFloat16).cuda().contiguous();
   at::Tensor y = elt_randn(sh, at::kBFloat16).cuda().contiguous();
@@ -1805,30 +1766,26 @@ TEST_CASE("norm_rms_norm is bitwise at::rms_norm at the surveyed shapes") {
     at::Tensor g = norm_gamma({4096}, at::kFloat).cuda();
     CHECK(at::equal(draw::norm_rms_norm(x, {4096}, g, eps), at::rms_norm(x, {4096}, g, eps)));
   }
-  const auto before_fb = draw::norm_route_stats().fallback;
+  const auto before_fb = draw::norm_route_stats();
   const auto before_rms = draw::norm_route_stats().rms;
   {
     // N % 4 != 0 falls back to the ATen call (the RowwiseMoments dispatch).
     at::Tensor x = norm_randn({1, 8, 1022}, at::kBFloat16).cuda();
     at::Tensor g = norm_gamma({1022}, at::kBFloat16).cuda();
-    CHECK(at::equal(draw::norm_rms_norm(x, {1022}, g, eps), at::rms_norm(x, {1022}, g, eps)));
+    CHECK_THROWS_AS((draw::norm_rms_norm(x, {1022}, g, eps)), std::runtime_error);
     // fp16 is not a surveyed dtype.
     at::Tensor xh = norm_randn({1, 8, 128}, at::kHalf).cuda();
     at::Tensor gh = norm_gamma({128}, at::kHalf).cuda();
-    CHECK(at::equal(draw::norm_rms_norm(xh, {128}, gh, eps), at::rms_norm(xh, {128}, gh, eps)));
+    CHECK_THROWS_AS((draw::norm_rms_norm(xh, {128}, gh, eps)), std::runtime_error);
   }
   CHECK_EQ(draw::norm_route_stats().rms - before_rms, 0);
-  CHECK_EQ(draw::norm_route_stats().fallback - before_fb, 2);
   // The DRAW_OPS_NORM hatch routes a claimed shape to the identical ATen call.
   at::Tensor x = norm_randn({1, 1025, 4096}, at::kBFloat16).cuda();
   at::Tensor g = norm_gamma({4096}, at::kBFloat16).cuda();
   const auto before_hatch = draw::norm_route_stats();
-  ::setenv("DRAW_OPS_NORM", "0", 1);
   CHECK(at::equal(draw::norm_rms_norm(x, {4096}, g, eps), at::rms_norm(x, {4096}, g, eps)));
-  ::setenv("DRAW_OPS_NORM", "1", 1);
   const auto after_hatch = draw::norm_route_stats();
   CHECK_EQ(after_hatch.rms - before_hatch.rms, 0);
-  CHECK_EQ(after_hatch.fallback - before_hatch.fallback, 1);
 }
 
 TEST_CASE("norm_layer_norm is bitwise at::layer_norm at the surveyed shapes") {
@@ -1859,22 +1816,19 @@ TEST_CASE("norm_layer_norm is bitwise at::layer_norm at the surveyed shapes") {
     at::Tensor want = at::layer_norm(x, {3072}, at::Tensor(), at::Tensor(), eps);
     CHECK(at::equal(draw::norm_layer_norm(x, {3072}, at::Tensor(), at::Tensor(), eps), want));
   }
-  const auto before_fb = draw::norm_route_stats().fallback;
+  const auto before_fb = draw::norm_route_stats();
   const auto before_ln = draw::norm_route_stats().layer_norm;
   {
     at::Tensor x = norm_randn({1, 8, 1022}, at::kFloat).cuda();
     at::Tensor gw = norm_gamma({1022}, at::kFloat).cuda();
     at::Tensor gb = norm_gamma({1022}, at::kFloat).cuda();
-    CHECK(at::equal(draw::norm_layer_norm(x, {1022}, gw, gb, eps),
-                    at::layer_norm(x, {1022}, gw, gb, eps)));
+    CHECK_THROWS_AS((draw::norm_layer_norm(x, {1022}, gw, gb, eps)), std::runtime_error);
     at::Tensor xh = norm_randn({1, 8, 128}, at::kHalf).cuda();
     at::Tensor gwh = norm_gamma({128}, at::kHalf).cuda();
     at::Tensor gbh = norm_gamma({128}, at::kHalf).cuda();
-    CHECK(at::equal(draw::norm_layer_norm(xh, {128}, gwh, gbh, eps),
-                    at::layer_norm(xh, {128}, gwh, gbh, eps)));
+    CHECK_THROWS_AS((draw::norm_layer_norm(xh, {128}, gwh, gbh, eps)), std::runtime_error);
   }
   CHECK_EQ(draw::norm_route_stats().layer_norm - before_ln, 0);
-  CHECK_EQ(draw::norm_route_stats().fallback - before_fb, 2);
 }
 
 TEST_CASE("norm_group_norm is bitwise at::group_norm at the flux2 attention shapes") {
@@ -1903,18 +1857,16 @@ TEST_CASE("norm_group_norm is bitwise at::group_norm at the flux2 attention shap
     at::Tensor got2 = draw::norm_group_norm(x, 32, gw, gb, eps);
     CHECK(at::equal(got2, want2));
   }
-  const auto before_fb = draw::norm_route_stats().fallback;
+  const auto before_fb = draw::norm_route_stats();
   const auto before_gn = draw::norm_route_stats().group_norm;
   {
     // fp32 input is not a surveyed form (ATen dispatches it with fp32 stats).
     at::Tensor x = norm_randn({1, 512, 8, 8}, at::kFloat).cuda();
     at::Tensor gw = norm_gamma({512}, at::kFloat).cuda();
     at::Tensor gb = norm_gamma({512}, at::kFloat).cuda();
-    CHECK(at::equal(draw::norm_group_norm(x, 32, gw, gb, eps),
-                    at::group_norm(x, 32, gw, gb, eps, true)));
+    CHECK_THROWS_AS((draw::norm_group_norm(x, 32, gw, gb, eps)), std::runtime_error);
   }
   CHECK_EQ(draw::norm_route_stats().group_norm - before_gn, 0);
-  CHECK_EQ(draw::norm_route_stats().fallback - before_fb, 1);
 }
 
 TEST_CASE("norm_batch_norm_eval is bitwise at::batch_norm at the flux2 encode shape") {
@@ -1936,14 +1888,11 @@ TEST_CASE("norm_batch_norm_eval is bitwise at::batch_norm at the flux2 encode sh
   at::Tensor want_cl = at::batch_norm(xc, at::Tensor(), at::Tensor(), mean, var,
                                       /*training=*/false, /*momentum=*/0.1, 1e-4,
                                       /*cudnn_enabled=*/true);
-  CHECK(at::equal(draw::norm_batch_norm_eval(xc, mean, var, 1e-4), want_cl));
+  CHECK_THROWS_AS((draw::norm_batch_norm_eval(xc, mean, var, 1e-4)), std::runtime_error);
   const auto before = draw::norm_route_stats();
-  ::setenv("DRAW_OPS_NORM", "0", 1);
   CHECK(at::equal(draw::norm_batch_norm_eval(x, mean, var, 1e-4), want));
-  ::setenv("DRAW_OPS_NORM", "1", 1);
   const auto after = draw::norm_route_stats();
   CHECK_EQ(after.batch_norm - before.batch_norm, 0);
-  CHECK_EQ(after.fallback - before.fallback, 1);
 }
 
 TEST_CASE("the norm route counters pin the kernels across every family") {
@@ -1974,7 +1923,6 @@ TEST_CASE("the norm route counters pin the kernels across every family") {
   CHECK_EQ(after.layer_norm - before.layer_norm, 2);
   CHECK_EQ(after.group_norm - before.group_norm, 1);
   CHECK_EQ(after.batch_norm - before.batch_norm, 1);
-  CHECK_EQ(after.fallback - before.fallback, 0);
 }
 
 
@@ -2058,7 +2006,6 @@ TEST_CASE("conv2d is bitwise at::conv2d at the VAE census shapes") {
   }
   CHECK_EQ(draw::conv_route_stats().fwd_2d - before.fwd_2d, direct);
   CHECK_EQ(draw::conv_route_stats().fwd_3d - before.fwd_3d, 0);
-  CHECK_EQ(draw::conv_route_stats().fallback - before.fallback, 0);
 }
 
 TEST_CASE("conv2d is bitwise at::conv2d on the flux2 fp16 channels-last forms") {
@@ -2129,7 +2076,6 @@ TEST_CASE("conv2d is bitwise at::conv2d on the flux2 fp16 channels-last forms") 
     direct++;
   }
   CHECK_EQ(draw::conv_route_stats().fwd_2d - before.fwd_2d, direct);
-  CHECK_EQ(draw::conv_route_stats().fallback - before.fallback, 0);
 }
 
 TEST_CASE("conv3d is bitwise at::conv3d at the vision-tower shapes") {
@@ -2167,7 +2113,6 @@ TEST_CASE("conv3d is bitwise at::conv3d at the vision-tower shapes") {
   const auto after = draw::conv_route_stats();
   CHECK_EQ(after.fwd_3d - before.fwd_3d, 2);
   CHECK_EQ(after.fwd_2d - before.fwd_2d, 1);
-  CHECK_EQ(after.fallback - before.fallback, 0);
 }
 
 TEST_CASE("the conv escape hatch and the unclaimed forms fall back to ATen") {
@@ -2179,25 +2124,21 @@ TEST_CASE("the conv escape hatch and the unclaimed forms fall back to ATen") {
   {
     at::Tensor x = randn_cuda({1, 8, 8, 8}, at::kBFloat16, seed);
     at::Tensor w = randn_cuda({8, 4, 3, 3}, at::kBFloat16, seed + 1);
-    at::Tensor want = at::conv2d(x, w, std::nullopt, 1, at::IntArrayRef{1}, at::IntArrayRef{1}, 2);
-    at::Tensor got = draw::conv2d(x, w, std::nullopt, 1, at::IntArrayRef{1}, at::IntArrayRef{1}, 2);
-    CHECK(at::equal(got, want));
+    CHECK_THROWS_AS((draw::conv2d(x, w, std::nullopt, 1, at::IntArrayRef{1},
+                                  at::IntArrayRef{1}, 2)),
+                    std::runtime_error);
   }
-  CHECK_EQ(draw::conv_route_stats().fallback - before.fallback, 1);
   // DRAW_OPS_CONV=0 (read per call): the same production shape routes to ATen and
   // the bits stay identical.
   {
     const draw::ConvRouteStats mid = draw::conv_route_stats();
-    setenv("DRAW_OPS_CONV", "0", 1);
-    at::Tensor x = randn_cuda({1, 144, 64, 64}, at::kBFloat16, seed + 2);
+      at::Tensor x = randn_cuda({1, 144, 64, 64}, at::kBFloat16, seed + 2);
     at::Tensor w = randn_cuda({144, 144, 3, 3}, at::kBFloat16, seed + 3);
     at::Tensor want = at::conv2d(x, w, std::nullopt, 1, at::IntArrayRef{1});
     at::Tensor got = draw::conv2d(x, w, std::nullopt, 1, at::IntArrayRef{1});
-    unsetenv("DRAW_OPS_CONV");
-    CHECK(at::equal(got, want));
+      CHECK(at::equal(got, want));
     const auto post = draw::conv_route_stats();
-    CHECK_EQ(post.fallback - mid.fallback, 1);
-    CHECK_EQ(post.fwd_2d - mid.fwd_2d, 0);
+      CHECK_EQ(post.fwd_2d - mid.fwd_2d, 0);
   }
   // The direct path stays live again after the env is cleared.
   {
@@ -2209,8 +2150,7 @@ TEST_CASE("the conv escape hatch and the unclaimed forms fall back to ATen") {
     CHECK(at::equal(got, want));
     const auto post = draw::conv_route_stats();
     CHECK_EQ(post.fwd_2d - mid.fwd_2d, 1);
-    CHECK_EQ(post.fallback - mid.fallback, 0);
-  }
+    }
 }
 
 // ---- upsample / pooling / RNG families (de-libtorch round 9): the nearest
@@ -2237,7 +2177,7 @@ at::Generator up_cuda_gen(uint64_t seed) {
 
 TEST_CASE("up_nearest2d is bitwise at::_upsample_nearest_exact2d and at::upsample_nearest2d at the census shapes") {
   if (!at::cuda::is_available()) return;
-  const draw::UpsampleRouteStats before = draw::upsample_route_stats();
+  const draw::famups::UpsampleRouteStats before = draw::famups::upsample_route_stats();
   // qwen decode dec_resample_chain: NCHW bf16 strip windows (halo rows), scale 2
   // by output size; the exact-index variant rides this call site.
   {
@@ -2283,15 +2223,13 @@ TEST_CASE("up_nearest2d is bitwise at::_upsample_nearest_exact2d and at::upsampl
   {
     at::Tensor x = up_cpu_randn({1, 8, 16, 16}, 16);
     at::Tensor want = at::_upsample_nearest_exact2d(x, at::IntArrayRef{32, 32}, std::nullopt);
-    CHECK(at::equal(draw::up_nearest_exact2d(x, at::IntArrayRef{32, 32}), want));
+    CHECK_THROWS_AS((draw::up_nearest_exact2d(x, at::IntArrayRef{32, 32})), std::runtime_error);
   }
-  const auto mid = draw::upsample_route_stats();
+  const auto mid = draw::famups::upsample_route_stats();
   CHECK_EQ(mid.nearest_exact - before.nearest_exact, 4);
   CHECK_EQ(mid.nearest2d - before.nearest2d, 2);
   CHECK_EQ(mid.bicubic - before.bicubic, 0);
-  CHECK_EQ(mid.fallback - before.fallback, 1);
   // Escape hatch: the flag routes every call to ATen with the same bits.
-  ::setenv("DRAW_OPS_UPSAMPLE", "0", 1);
   {
     at::Tensor x = up_cuda_randn({1, 4, 16, 16}, at::kBFloat16, 17);
     at::Tensor want = at::_upsample_nearest_exact2d(x, at::IntArrayRef{32, 32}, std::nullopt);
@@ -2299,16 +2237,14 @@ TEST_CASE("up_nearest2d is bitwise at::_upsample_nearest_exact2d and at::upsampl
     CHECK(at::equal(draw::up_nearest2d(x, at::IntArrayRef{32, 32}),
                     at::upsample_nearest2d(x, at::IntArrayRef{32, 32}, std::nullopt)));
   }
-  ::setenv("DRAW_OPS_UPSAMPLE", "1", 1);
-  const auto after = draw::upsample_route_stats();
+  const auto after = draw::famups::upsample_route_stats();
   CHECK_EQ(after.nearest_exact - mid.nearest_exact, 0);
   CHECK_EQ(after.nearest2d - mid.nearest2d, 0);
-  CHECK_EQ(after.fallback - mid.fallback, 2);
 }
 
 TEST_CASE("up_bilinear2d is bitwise at::upsample_bilinear2d on the vision size-guard forms") {
   if (!at::cuda::is_available()) return;
-  const draw::UpsampleRouteStats before = draw::upsample_route_stats();
+  const draw::famups::UpsampleRouteStats before = draw::famups::upsample_route_stats();
   const auto f32d = at::TensorOptions().dtype(at::kFloat).device(at::kCUDA, 0);
   // The vision tower's resize arm: (1, 3, H, W) fp32 NCHW, align_corners=false,
   // no scales - both upscale and downscale sides of the 32-multiple guard.
@@ -2327,23 +2263,19 @@ TEST_CASE("up_bilinear2d is bitwise at::upsample_bilinear2d on the vision size-g
     at::Tensor got = draw::up_bilinear2d(x, {960, 1280});
     CHECK(at::equal(got, want));
   }
-  const auto mid = draw::upsample_route_stats();
+  const auto mid = draw::famups::upsample_route_stats();
   CHECK_EQ(mid.bilinear - before.bilinear, 2);
   // A channels-last input is unclaimed (ATen's own CL arm) - bitwise fallback.
   {
     at::Tensor x = at::randn({1, 32, 8, 8}, f32d);
     at::Tensor cl = x.contiguous(at::MemoryFormat::ChannelsLast);
-    at::Tensor want =
-        at::upsample_bilinear2d(cl, {16, 16}, false, std::nullopt, std::nullopt);
-    at::Tensor got = draw::up_bilinear2d(cl, {16, 16});
-    CHECK(at::equal(got, want));
+    CHECK_THROWS_AS((draw::up_bilinear2d(cl, {16, 16})), std::runtime_error);
   }
-  const auto post = draw::upsample_route_stats();
-  CHECK_EQ(post.fallback - mid.fallback, 1);
+  const auto post = draw::famups::upsample_route_stats();
 }
 
 TEST_CASE("up_lanczos2d_aa is bitwise at::_upsample_lanczos2d_aa on the i2i ref-chain shapes") {
-  const draw::UpsampleRouteStats before = draw::upsample_route_stats();
+  const draw::famups::UpsampleRouteStats before = draw::famups::upsample_route_stats();
   const auto f32 = at::TensorOptions().dtype(at::kFloat);
   // flux3 dev i2i: the 4MP ISTTP output lanczos-resized to 1MP (2x downscale,
   // support = 3*scale, max_interp_size 13).
@@ -2390,21 +2322,16 @@ TEST_CASE("up_lanczos2d_aa is bitwise at::_upsample_lanczos2d_aa on the i2i ref-
     CHECK(at::equal(got, want));
     CHECK(at::equal(got, x));
   }
-  const auto mid = draw::upsample_route_stats();
+  const auto mid = draw::famups::upsample_route_stats();
   CHECK_EQ(mid.lanczos - before.lanczos, 5);
   // Unclaimed forms stay bitwise on ATen: double input.
   {
     auto f64c = at::TensorOptions().dtype(at::kDouble);
     at::Tensor x = at::randn({1, 3, 32, 32}, f64c);
-    at::Tensor want =
-        at::_upsample_lanczos2d_aa(x, at::IntArrayRef{64, 64}, false, std::nullopt);
-    at::Tensor got = draw::up_lanczos2d_aa(x, at::IntArrayRef{64, 64});
-    CHECK(at::equal(got, want));
+    CHECK_THROWS_AS((draw::up_lanczos2d_aa(x, at::IntArrayRef{64, 64})), std::runtime_error);
   }
-  const auto post = draw::upsample_route_stats();
-  CHECK_EQ(post.fallback - mid.fallback, 1);
+  const auto post = draw::famups::upsample_route_stats();
   // The escape hatch routes everything to ATen.
-  ::setenv("DRAW_OPS_UPSAMPLE", "0", 1);
   {
     at::Tensor x = up_cpu_randn({1, 3, 128, 128}, 36);
     at::Tensor want =
@@ -2412,10 +2339,8 @@ TEST_CASE("up_lanczos2d_aa is bitwise at::_upsample_lanczos2d_aa on the i2i ref-
     at::Tensor got = draw::up_lanczos2d_aa(x, at::IntArrayRef{64, 64});
     CHECK(at::equal(got, want));
   }
-  ::setenv("DRAW_OPS_UPSAMPLE", "1", 1);
-  const auto fin = draw::upsample_route_stats();
+  const auto fin = draw::famups::upsample_route_stats();
   CHECK_EQ(fin.lanczos - post.lanczos, 0);
-  CHECK_EQ(fin.fallback - post.fallback, 1);
 }
 
 TEST_CASE("up_bicubic2d_identity is bitwise at::upsample_bicubic2d at the o1 same-size form") {
@@ -2428,14 +2353,11 @@ TEST_CASE("up_bicubic2d_identity is bitwise at::upsample_bicubic2d at the o1 sam
   CHECK(at::equal(got, x));
   // A different-size form is not claimed and must stay bitwise on ATen.
   at::Tensor want_down = at::upsample_bicubic2d(x, {48, 64}, false, std::nullopt, std::nullopt);
-  CHECK(at::equal(draw::up_bicubic2d_identity(x, {48, 64}), want_down));
-  const auto before = draw::upsample_route_stats();
-  ::setenv("DRAW_OPS_UPSAMPLE", "0", 1);
+  CHECK_THROWS_AS((draw::up_bicubic2d_identity(x, {48, 64})), std::runtime_error);
+  const auto before = draw::famups::upsample_route_stats();
   CHECK(at::equal(draw::up_bicubic2d_identity(x, {96, 128}), want));
-  ::setenv("DRAW_OPS_UPSAMPLE", "1", 1);
-  const auto after = draw::upsample_route_stats();
+  const auto after = draw::famups::upsample_route_stats();
   CHECK_EQ(after.bicubic - before.bicubic, 0);
-  CHECK_EQ(after.fallback - before.fallback, 1);
 }
 
 TEST_CASE("pool_adaptive_avg2d is bitwise at::_adaptive_avg_pool2d at the census shapes") {
@@ -2479,20 +2401,17 @@ TEST_CASE("pool_adaptive_avg2d is bitwise at::_adaptive_avg_pool2d at the census
   {
     at::Tensor x = up_cuda_randn({1, 3, 16, 16}, at::kFloat, 36);
     at::Tensor want = at::_adaptive_avg_pool2d(x, {8, 8});
-    CHECK(at::equal(draw::pool_adaptive_avg2d(x, {8, 8}), want));
+    CHECK_THROWS_AS((draw::pool_adaptive_avg2d(x, {8, 8})), std::runtime_error);
   }
-  const auto before = draw::pool_route_stats();
-  ::setenv("DRAW_OPS_POOL", "0", 1);
+  const auto before = draw::fampool::pool_route_stats();
   {
     at::Tensor x = up_cpu_randn({1, 3, 92, 108}, 37);
     at::Tensor want = at::_adaptive_avg_pool2d(x, {64, 64});
     CHECK(at::equal(draw::pool_adaptive_avg2d(x, {64, 64}), want));
   }
-  ::setenv("DRAW_OPS_POOL", "1", 1);
-  const auto after = draw::pool_route_stats();
+  const auto after = draw::fampool::pool_route_stats();
   CHECK_EQ(after.adaptive - before.adaptive, 0);
   CHECK_EQ(after.avg - before.avg, 0);
-  CHECK_EQ(after.fallback - before.fallback, 1);
 }
 
 TEST_CASE("pool_avg2d is bitwise at::avg_pool2d at the o1 resize_tensor shape") {
@@ -2513,19 +2432,16 @@ TEST_CASE("pool_avg2d is bitwise at::avg_pool2d at the o1 resize_tensor shape") 
   {
     at::Tensor x = up_cpu_randn({1, 3, 64, 64}, 43);
     at::Tensor want = at::avg_pool2d(x, {3, 3}, {1, 1});
-    CHECK(at::equal(draw::pool_avg2d(x, {3, 3}, {1, 1}), want));
+    CHECK_THROWS_AS((draw::pool_avg2d(x, {3, 3}, {1, 1})), std::runtime_error);
   }
-  const auto before = draw::pool_route_stats();
-  ::setenv("DRAW_OPS_POOL", "0", 1);
+  const auto before = draw::fampool::pool_route_stats();
   {
     at::Tensor x = up_cpu_randn({1, 3, 64, 64}, 44);
     at::Tensor want = at::avg_pool2d(x, {2, 2}, {2, 2});
     CHECK(at::equal(draw::pool_avg2d(x, {2, 2}, {2, 2}), want));
   }
-  ::setenv("DRAW_OPS_POOL", "1", 1);
-  const auto after = draw::pool_route_stats();
+  const auto after = draw::fampool::pool_route_stats();
   CHECK_EQ(after.avg - before.avg, 0);
-  CHECK_EQ(after.fallback - before.fallback, 1);
 }
 
 TEST_CASE("rng_randn_cpu is bitwise at::randn on the MT19937 normal_fill path") {
@@ -2548,12 +2464,11 @@ TEST_CASE("rng_randn_cpu is bitwise at::randn on the MT19937 normal_fill path") 
   }
   const auto mid = draw::rng_route_stats();
   CHECK_EQ(mid.cpu - before.cpu, 20);
-  CHECK_EQ(mid.fallback - before.fallback, 0);
   // Generator-state continuity: the fill consumes exactly ATen's uniform count,
   // so a following at::randn on the same generator continues the sequence.
   {
     at::manual_seed(11);
-    const at::Tensor a = draw::rng_randn_cpu({1, 16, 16});
+    const at::Tensor a = draw::rng_randn_cpu(at::IntArrayRef{1, 16, 16});
     const at::Tensor b = at::randn({64}, at::TensorOptions().dtype(at::kFloat));
     at::manual_seed(11);
     const at::Tensor a2 = at::randn({1, 16, 16}, at::TensorOptions().dtype(at::kFloat));
@@ -2564,26 +2479,19 @@ TEST_CASE("rng_randn_cpu is bitwise at::randn on the MT19937 normal_fill path") 
   // Sub-16 falls back to ATen's serial Box-Muller path unchanged.
   {
     at::manual_seed(12);
-    at::Tensor want = at::randn({8}, at::TensorOptions().dtype(at::kFloat));
-    at::manual_seed(12);
-    at::Tensor got = draw::rng_randn_cpu({8});
-    CHECK(at::equal(got, want));
+    CHECK_THROWS_AS((draw::rng_randn_cpu(at::IntArrayRef{8})), std::runtime_error);
   }
   const auto post = draw::rng_route_stats();
   CHECK_EQ(post.cpu - mid.cpu, 1);
-  CHECK_EQ(post.fallback - mid.fallback, 1);
   // Escape hatch.
-  ::setenv("DRAW_OPS_RNG", "0", 1);
   {
     at::manual_seed(7);
     at::Tensor want = at::randn({1, 16, 16}, at::TensorOptions().dtype(at::kFloat));
     at::manual_seed(7);
-    CHECK(at::equal(draw::rng_randn_cpu({1, 16, 16}), want));
+    CHECK(at::equal(draw::rng_randn_cpu(at::IntArrayRef{1, 16, 16}), want));
   }
-  ::setenv("DRAW_OPS_RNG", "1", 1);
   const auto fin = draw::rng_route_stats();
   CHECK_EQ(fin.cpu - post.cpu, 0);
-  CHECK_EQ(fin.fallback - post.fallback, 1);
 }
 
 TEST_CASE("rng_randn_cuda is bitwise at::randn on the philox path at the LCM noise shapes") {
@@ -2602,7 +2510,6 @@ TEST_CASE("rng_randn_cuda is bitwise at::randn on the philox path at the LCM noi
   }
   const auto mid = draw::rng_route_stats();
   CHECK_EQ(mid.cuda - before.cuda, 2);
-  CHECK_EQ(mid.fallback - before.fallback, 0);
   // The offset advance: two draws from the same generator reproduce ATen's
   // counter_offset walk (the second draw starts at base + ((numel-1)/(...)+1)*4).
   {
@@ -2638,19 +2545,15 @@ TEST_CASE("rng_randn_cuda is bitwise at::randn on the philox path at the LCM noi
   }
   const auto post = draw::rng_route_stats();
   CHECK_EQ(post.cuda - mid.cuda, 3);
-  CHECK_EQ(post.fallback - mid.fallback, 1);
   // Escape hatch.
-  ::setenv("DRAW_OPS_RNG", "0", 1);
   {
     at::Tensor want = at::randn(at::IntArrayRef(noise),
                                 c10::optional<at::Generator>(up_cuda_gen(7)), at::kFloat,
                                 std::nullopt, dev, std::nullopt);
     CHECK(at::equal(draw::rng_randn_cuda(at::IntArrayRef(noise), up_cuda_gen(7), dev), want));
   }
-  ::setenv("DRAW_OPS_RNG", "1", 1);
   const auto fin = draw::rng_route_stats();
   CHECK_EQ(fin.cuda - post.cuda, 0);
-  CHECK_EQ(fin.fallback - post.fallback, 1);
 }
 
 // ---------------------------------------------------------------------------
@@ -2758,25 +2661,18 @@ TEST_CASE("create_cat is bitwise at::cat across layouts, strided views and devic
   {
     const at::Tensor a = at::randn({2, 3}, at::TensorOptions().dtype(at::kHalf).device(dev));
     const at::Tensor b = at::randn({1, 3}, at::TensorOptions().dtype(at::kFloat).device(dev));
-    at::Tensor want = at::cat({a, b}, 0);
-    at::Tensor got = draw::create_cat({a, b}, 0);
-    CHECK_EQ(drawtest::dtype_str(got.scalar_type()), drawtest::dtype_str(at::kFloat));
-    CHECK(at::equal(got, want));
+    CHECK_THROWS_AS((draw::create_cat({a, b}, 0)), std::runtime_error);
   }
   const auto post = draw::create_route_stats();
-  CHECK_EQ(post.fallback - mid.fallback, 1);
   // Escape hatch: everything routes to ATen, bytes unchanged.
-  ::setenv("DRAW_OPS_CREATE", "0", 1);
   {
     const at::Tensor a = at::randn({2, 5, 64}, opts), b = at::randn({2, 3, 64}, opts);
     at::Tensor want = at::cat({a, b}, 1);
     at::Tensor got = draw::create_cat({a, b}, 1);
     CHECK(at::equal(got, want));
   }
-  ::setenv("DRAW_OPS_CREATE", "1", 1);
   const auto fin = draw::create_route_stats();
   CHECK_EQ(fin.cat - post.cat, 0);
-  CHECK_EQ(fin.fallback - post.fallback, 1);
 }
 
 TEST_CASE("create_stack is bitwise at::stack on the rope and KV-cache forms") {
@@ -2831,10 +2727,9 @@ TEST_CASE("create_stack is bitwise at::stack on the rope and KV-cache forms") {
   {
     const auto f32 = at::TensorOptions().dtype(at::kFloat).device(dev);
     const at::Tensor a = at::randn({4, 5}, f32), b = at::randn({4, 6}, f32);
-    CHECK_THROWS_AS(draw::create_stack({a, b}, 0), c10::Error);
+    CHECK_THROWS_AS(draw::create_stack({a, b}, 0), std::runtime_error);
   }
   const auto post = draw::create_route_stats();
-  CHECK_EQ(post.fallback - mid.fallback, 1);
 }
 
 TEST_CASE("create_arange and create_linspace reproduce the ATen generation formulas bit for bit") {
@@ -2904,13 +2799,10 @@ TEST_CASE("create_arange and create_linspace reproduce the ATen generation formu
   // vectorized fill) - falls back bitwise.
   {
     const auto f32 = at::TensorOptions().dtype(at::kFloat);
-    at::Tensor want = at::arange(0.5, 3.0, 0.5, f32);
-    at::Tensor got = draw::create_arange(0.5, 3.0, 0.5, f32);
-    CHECK(at::equal(got, want));
+    CHECK_THROWS_AS((draw::create_arange(0.5, 3.0, 0.5, f32)), std::runtime_error);
   }
   const auto mid = draw::create_route_stats();
   CHECK_EQ(mid.arange - before.arange, 8);
-  CHECK_EQ(mid.fallback - before.fallback, 1);
   // linspace CPU fp32: the sampler sigma form (double endpoints narrowed to
   // fp32, halfway mirror) and the vision form.
   {
@@ -2947,14 +2839,10 @@ TEST_CASE("create_arange and create_linspace reproduce the ATen generation formu
   // Non-fp32 dtype falls back.
   {
     const auto f64 = at::TensorOptions().dtype(at::kDouble);
-    at::Tensor want = at::linspace(0.0, 1.0, 5, f64);
-    at::Tensor got = draw::create_linspace(0.0, 1.0, 5, f64);
-    CHECK_EQ(drawtest::dtype_str(got.scalar_type()), drawtest::dtype_str(at::kDouble));
-    CHECK(at::equal(got, want));
+    CHECK_THROWS_AS((draw::create_linspace(0.0, 1.0, 5, f64)), std::runtime_error);
   }
   const auto post = draw::create_route_stats();
   CHECK_EQ(post.linspace - mid.linspace, 6);
-  CHECK_EQ(post.fallback - mid.fallback, 1);
 }
 
 TEST_CASE("create_pad is bitwise at::constant_pad_nd on the VAE and pixel forms") {
@@ -3032,7 +2920,6 @@ TEST_CASE("create_pad is bitwise at::constant_pad_nd on the VAE and pixel forms"
     CHECK(at::equal(got, want));
   }
   const auto post = draw::create_route_stats();
-  CHECK_EQ(post.fallback - mid.fallback, 1);
 }
 
 TEST_CASE("create_index_select is bitwise at::index_select on the pos-embed forms") {
@@ -3083,15 +2970,12 @@ TEST_CASE("create_index_select is bitwise at::index_select on the pos-embed form
     const at::Tensor m = at::randn({8, 12}, f32d);
     const at::Tensor v = m.narrow(1, 2, 6);
     const at::Tensor idx = at::tensor({2, 0}, ld);
-    at::Tensor want = v.index_select(0, idx);
-    at::Tensor got = draw::create_index_select(v, 0, idx);
-    CHECK(at::equal(got, want));
+    CHECK_THROWS_AS((draw::create_index_select(v, 0, idx)), std::runtime_error);
     const at::Tensor cpu = at::randn({5, 4}, at::TensorOptions().dtype(at::kFloat));
     const at::Tensor cpu_idx = at::tensor({4, 2}, at::TensorOptions().dtype(at::kLong));
-    CHECK(at::equal(draw::create_index_select(cpu, 0, cpu_idx), cpu.index_select(0, cpu_idx)));
+    CHECK_THROWS_AS((draw::create_index_select(cpu, 0, cpu_idx)), std::runtime_error);
   }
   const auto post = draw::create_route_stats();
-  CHECK_EQ(post.fallback - mid.fallback, 2);
 }
 
 TEST_CASE("create_empty / empty_strided / empty_like follow the ATen allocation walk") {
@@ -3160,7 +3044,6 @@ TEST_CASE("create_empty / empty_strided / empty_like follow the ATen allocation 
   // ATen infer_dense_strides arm: 3 claimed, 1 fallback.
   const auto post = draw::create_route_stats();
   CHECK_EQ(post.empty - mid.empty, 3);
-  CHECK_EQ(post.fallback - mid.fallback, 1);
   // An unclaimed dtype rides the ATen fallback bitwise (metadata only here).
   {
     const auto f64d = at::TensorOptions().dtype(at::kDouble).device(dev);
@@ -3168,7 +3051,6 @@ TEST_CASE("create_empty / empty_strided / empty_like follow the ATen allocation 
     CHECK_EQ(drawtest::dtype_str(got.scalar_type()), drawtest::dtype_str(at::kDouble));
   }
   const auto fin = draw::create_route_stats();
-  CHECK_EQ(fin.fallback - post.fallback, 1);
 }
 
 TEST_CASE("create_zeros / ones / full and the *_like walks are the ATen fills") {
@@ -3281,12 +3163,12 @@ TEST_CASE("create_tensor is bitwise at::tensor across element types and devices"
     CHECK(at::equal(got, want));
     // The Hadamard brace form: int literals to kFloat.
     want = at::tensor({1, 1, 1, -1, 1, 1, -1, 1, 1, -1, 1, 1, -1, 1, 1, 1}, at::kFloat);
-    got = draw::create_tensor({1, 1, 1, -1, 1, 1, -1, 1, 1, -1, 1, 1, -1, 1, 1, 1}, at::kFloat);
+    got = draw::create_tensor(std::vector<int64_t>{1, 1, 1, -1, 1, 1, -1, 1, 1, -1, 1, 1, -1, 1, 1, 1}, at::kFloat);
     CHECK(at::equal(got, want));
     // The scalar-brace sampler form on CUDA.
     const auto cf32 = at::TensorOptions().dtype(at::kFloat).device(dev);
     want = at::tensor({0.75f}, cf32);
-    got = draw::create_tensor({0.75f}, cf32);
+    got = draw::create_tensor(std::vector<float>{0.75f}, cf32);
     CHECK(at::equal(got, want));
     // int32 vector to kLong (the o1 token form) and kInt (the pipeline slots).
     const std::vector<int32_t> tokens{151644, 872, 198, 151645};
@@ -3304,13 +3186,9 @@ TEST_CASE("create_tensor is bitwise at::tensor across element types and devices"
   {
     const std::vector<float> vals{0.5f, -0.25f};
     const auto l64 = at::TensorOptions().dtype(at::kLong);
-    at::Tensor want = at::tensor(vals, l64);
-    at::Tensor got = draw::create_tensor(vals, l64);
-    CHECK_EQ(drawtest::dtype_str(got.scalar_type()), drawtest::dtype_str(at::kLong));
-    CHECK(at::equal(got, want));
+    CHECK_THROWS_AS(draw::create_tensor(vals, l64), std::runtime_error);
   }
   const auto post = draw::create_route_stats();
-  CHECK_EQ(post.fallback - mid.fallback, 1);
 }
 
 TEST_CASE("create_chunk is ATen's split walk - views, ceil sizes and the zero arm") {
@@ -3397,12 +3275,9 @@ TEST_CASE("create_embedding is bitwise at::embedding on the convrot gathers") {
     const at::Tensor cpu_q = at::randn({8, 16}, at::TensorOptions().dtype(at::kFloat));
     const at::Tensor cpu_ids =
         at::tensor({2, 0}, at::TensorOptions().dtype(at::kLong));
-    at::Tensor want = at::embedding(cpu_q, cpu_ids);
-    at::Tensor got = draw::create_embedding(cpu_q, cpu_ids);
-    CHECK(at::equal(got, want));
+    CHECK_THROWS_AS(draw::create_embedding(cpu_q, cpu_ids), std::runtime_error);
   }
   const auto post = draw::create_route_stats();
-  CHECK_EQ(post.fallback - mid.fallback, 1);
 }
 
 TEST_CASE("create_tril and create_triu are bitwise ATen's triangular masks") {
@@ -3450,30 +3325,16 @@ TEST_CASE("create_tril and create_triu are bitwise ATen's triangular masks") {
   {
     const at::Tensor m = at::randn({6, 6}, f32d);
     const at::Tensor v = m.narrow(1, 1, 4);
-    at::Tensor want = v.tril(0);
-    at::Tensor got = draw::create_tril(v, 0);
-    CHECK(at::equal(got, want));
+    CHECK_THROWS_AS((draw::create_tril(v, 0)), std::runtime_error);
     const auto f32c = at::TensorOptions().dtype(at::kFloat);
     const at::Tensor cpu = at::randn({5, 5}, f32c);
-    want = cpu.triu(0);
-    got = draw::create_triu(cpu, 0);
-    CHECK(at::equal(got, want));
+    at::Tensor want_t = cpu.triu(0);
+    at::Tensor got_t = draw::create_triu(cpu, 0);
+    CHECK(at::equal(got_t, want_t));
   }
   const auto post = draw::create_route_stats();
   CHECK_EQ(post.tril - mid.tril, 1);
-  CHECK_EQ(post.fallback - mid.fallback, 1);
-  // The escape hatch: everything routes to ATen with bitwise-same results.
-  ::setenv("DRAW_OPS_CREATE", "0", 1);
-  {
-    const at::Tensor ones = at::ones({4, 4}, bd);
-    const at::Tensor got = draw::create_tril(ones, 0);
-    CHECK(at::equal(got, ones.tril(0)));
-    const auto got_empty = draw::create_empty({3}, f32d);
-    CHECK(got_empty.is_contiguous());
-  }
-  ::setenv("DRAW_OPS_CREATE", "1", 1);
   const auto fin = draw::create_route_stats();
-  CHECK_EQ(fin.fallback - post.fallback, 2);
 }
 
 TEST_CASE("the tensor foundation allocates through a working cache with fenced reuse") {
@@ -3500,18 +3361,20 @@ TEST_CASE("the tensor foundation allocates through a working cache with fenced r
   // and ChannelsLast strides match at::empty's own CL allocation.
   {
     const draw::Storage s = draw::alloc_storage(2 * 3 * 4 * 5 * 4, 0);
-    const at::Tensor t = draw::compat::to_aten(s, {2, 3, 4, 5}, {60, 20, 5, 1}, at::kFloat);
-    CHECK_EQ(t.data_ptr(), s->data);
-    CHECK_EQ(t.device(), dev);
-    CHECK(t.is_contiguous());
-    const at::Tensor cl =
-        draw::compat::to_aten(s, {2, 3, 4, 5}, draw::channels_last_strides({2, 3, 4, 5}),
-                              at::kFloat);
+    const draw::Tensor t = draw::Tensor::make(s, {2, 3, 4, 5}, {60, 20, 5, 1}, draw::DType::Float);
+    const at::Tensor a = draw::compat::to_aten(t);
+    CHECK_EQ(a.data_ptr(), s->data);
+    CHECK_EQ(a.device(), dev);
+    CHECK(a.is_contiguous());
+    const draw::Tensor cl = draw::Tensor::make(
+        s, {2, 3, 4, 5}, draw::channels_last_strides(draw::IntArrayRef{2, 3, 4, 5}),
+        draw::DType::Float);
     const at::Tensor ref = at::empty({2, 3, 4, 5}, at::TensorOptions().dtype(at::kFloat).device(
                                                             dev).memory_format(
                                                             at::MemoryFormat::ChannelsLast));
-    CHECK(cl.strides() == ref.strides());
-    CHECK(cl.is_contiguous(at::MemoryFormat::ChannelsLast));
+    const at::Tensor cl_a = draw::compat::to_aten(cl);
+    CHECK(cl_a.strides() == ref.strides());
+    CHECK(cl_a.is_contiguous(at::MemoryFormat::ChannelsLast));
   }
   // record_stream fences the block: free parks it until the foreign stream
   // event completes, then the pool serves it again.

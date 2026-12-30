@@ -1,53 +1,40 @@
-// The RNG C family (de-libtorch round 9): the two production random-normal
-// draws - the per-step LCM noise on the CUDA Philox4_32_10 generator and the
-// initial prepare_noise fill on the CPU MT19937 generator - executed by a
-// self-hosted kernel (kernels.cu) and a self-hosted CPU fill instead of ATen's
-// distribution kernels. The generators themselves (CUDAGeneratorImpl /
-// CPUGeneratorImpl: seeding, philox offset bookkeeping, mutex) stay ATen - the
-// migration replaces the number-producing kernels, whose bit-level contracts
-// are receipts from ATen v2.14.0:
-// - CUDA: templates::cuda::normal_kernel -> normal_and_transform(float4) ->
-//   distribution_nullary_kernel: unroll 4, calc_execution_policy (block 256,
-//   grid = min(SMs * maxThreadsPerMultiProcessor/256, ceil(numel/256)), counter
-//   offset = ((numel-1)/(block*grid*4)+1)*4), then
-//   distribution_elementwise_grid_stride_kernel: curand_init(seed, idx, offset),
-//   grid-stride by block*grid*4, one curand_normal4 per iteration, component ii
-//   written at linear_index + block*grid*ii. Same curand headers (12.6 toolkit
-//   libtorch was built with) + same launch geometry + same offset consumption
-//   => same bits.
-// - CPU: templates::cpu::normal_kernel -> normal_fill<float> (size >= 16
-//   contiguous): pass 1 fills uniform_real<float>(random() & 0xFFFFFF) * 2^-24
-//   sequentially, pass 2 Box-Mullers each 16-block in place via the AVX2
-//   NormalFill16 - radius = sqrt(-2*log256_ps(u1)), theta = 2pi*u2, outputs
-//   fmadd(radius*sincos256_ps, std, mean) - and a size%16 tail recomputes the
-//   LAST 16 values from 16 fresh uniforms. The AVX2 path uses the polynomial
-//   approximations in avx_mathfun.h (zlib, vendored unmodified), NOT libm -
-//   the libm-style generic path here covers the non-AVX2 dispatches.
-// Outside the claimed regimes both entry points call the exact ATen op.
-// DRAW_OPS_RNG=0 routes everything to ATen (production escape hatch, read per
-// call like the other DRAW_* flags).
+// The RNG C family (de-libtorch round 9, closing-round face): the prepare_noise
+// CPU normal_fill and the o1 per-step CUDA philox randn, with the generator
+// state itself moved to draw-gen (third_party/draw-gen - the MT19937 CPU engine
+// and the Philox CUDA state, replicating ATen's CPUGeneratorImpl/
+// CUDAGeneratorImpl state semantics the bit-level receipts pin). The claims
+// cover exactly the production forms; anything else throws.
+//
+// Bit-level receipts (ATen v2.14.0):
+// - randn CUDA fp32: cuda/DistributionTemplates.h normal_kernel ->
+//   normal_and_transform(float4) -> distribution_nullary_kernel, unroll=4;
+//   calc_execution_policy: block=256, grid.x=min(SMs*(maxThreadsPerMultiProcessor/256),
+//   ceil(numel/256)), counter_offset = ((numel-1)/(block*grid*4)+1)*4 (the
+//   philox offset advances by exactly that before the next draw); kernel =
+//   curand_init(seed, idx, offset) per thread + grid-stride block*grid*4, one
+//   curand_normal4 per iteration, component ii writes linear_index +
+//   block*grid*ii; transformation::normal at mean=0/std=1 is the identity.
+// - randn CPU fp32: cpu/DistributionTemplates.h normal_kernel -> normal_fill<float>
+//   (numel >= 16 contiguous): a uniform pass over the whole buffer
+//   (uniform_real(random() & 0xFFFFFF) * 2^-24, MT19937), then in-place
+//   Box-Muller per 16-block, with the size%16 tail REDRAWING the last 16
+//   values from fresh uniforms (16 extra draws). The AVX2 build's
+//   Box-Muller uses the vendored avx_mathfun log256_ps/sincos256_ps
+//   polynomials, not libm.
 #pragma once
-#include <torch/torch.h>
+#include "tensor.h"
 namespace draw {
-/** at::randn(shape, at::TensorOptions().dtype(at::kFloat)) - the prepare_noise
- *  form on the default CPU generator (the caller seeds it with at::manual_seed,
- *  exactly like the ATen path). fp32 CPU contiguous numel >= 16 rides normal_fill;
- *  the generator's MT19937 state advances identically, so a subsequent at::randn
- *  on the same generator continues the sequence bit for bit. */
-at::Tensor rng_randn_cpu(at::IntArrayRef shape);
-/** at::randn(sizes, generator, kFloat, nullopt, device, nullopt) - the
- *  default_noise_sampler form: one CUDAGeneratorImpl seeded once, per-step draws
- *  whose philox offset advances by ATen's counter_offset formula. Capturing
- *  streams fall back to ATen (the graph-safe pointer form of the philox state is
- *  not claimed). */
-at::Tensor rng_randn_cuda(at::IntArrayRef shape, const at::Generator &generator,
-                          at::Device device);
-/** Routing counters so tests can pin that the self-hosted paths are actually
- *  taken (a silent ATen fallback would pass every bitwise comparison). */
+/** randn(shape, float) on the default CPU generator (the prepare_noise form;
+ *  the caller seeds it with manual_seed). */
+Tensor rng_randn_cpu(IntArrayRef shape);
+/** randn(sizes, generator, float, device) - the o1 default_noise_sampler's
+ *  per-step draw; `generator` is a draw-gen CUDAGenerator handle the backend
+ *  created (its philox offset advances by the calc_execution_policy stride). */
+Tensor rng_randn_cuda(IntArrayRef shape, void *generator, Device device);
+/** Routing counters so tests can pin that the own kernels are actually taken. */
 struct RngRouteStats {
   long cpu = 0;
   long cuda = 0;
-  long fallback = 0;  // any ATen route, including DRAW_OPS_RNG=0
 };
 const RngRouteStats &rng_route_stats();
 }  // namespace draw

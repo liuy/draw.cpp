@@ -13,12 +13,19 @@
 #include <torch/torch.h>
 
 #include "kernels.h"
-#include "ops.h"
 #include "quant.h"
-#include "compat.h"
+#include "aten_compat.h"
+#include "lt.h"
+#include "norm.h"
+#include "elt.h"
+#include "kernels.h"
 #include "aten_bridge.h"
 #include "quant.h"
-#include "compat.h"
+#include "aten_compat.h"
+#include "lt.h"
+#include "norm.h"
+#include "elt.h"
+#include "kernels.h"
 #include "aten_bridge.h"
 
 namespace {

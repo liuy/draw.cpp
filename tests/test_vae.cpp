@@ -18,7 +18,6 @@
 using namespace drawtest;
 
 #include "qwen_vae.h"
-#include "ops.h"
 #include "pipeline.h"
 #include "safetensors.h"
 

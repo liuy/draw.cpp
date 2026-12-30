@@ -10,6 +10,7 @@
 #include <curand_kernel.h>
 
 #include <c10/cuda/CUDAException.h>
+#include <cub/cub.cuh>
 
 #include <algorithm>
 #include <cfloat>
@@ -939,8 +940,11 @@ __global__ void addcmul_bf16_scalar_kernel(const __nv_bfloat16 *__restrict__ sel
        i += stride) {
     const int64_t b = i / (static_cast<int64_t>(mid) * d);
     // form 0: the (B,1,d) gate; form 1: the dense (B,mid,d); form 2: the
-    // (B,mid,1) ones_like tail (one t2 row element per (b, m) cell).
-    const int64_t gi = t2_form == 1 ? i : (t2_form == 2 ? i / d : b * d + i % d);
+    // (B,mid,1) ones_like tail (one t2 row element per (b, m) cell); form 4:
+    // the leading-1 broadcast (te rope injection: t2 (1,m,d) against
+    // (B,mid,m,d) - gi = i % d).
+    const int64_t gi = t2_form == 1 ? i : (t2_form == 2 ? i / d : (t2_form == 4 ? i % d
+                                                                               : b * d + i % d));
     out[i] = addcmul_val(self[i], t1[i], t2[gi]);
   }
 }
@@ -957,7 +961,8 @@ __global__ void addcmul_bf16_vec_kernel(const __nv_bfloat16 *__restrict__ self,
     const int64_t i = u * 8;
     const int64_t b = i / row;
     const int64_t c = i % d;  // d % 8 == 0 and i % 8 == 0, so all 8 share b and stay in row
-    const int64_t gi = t2_form == 1 ? i : (t2_form == 2 ? i / d : b * d + c);
+    const int64_t gi = t2_form == 1 ? i : (t2_form == 2 ? i / d : (t2_form == 4 ? i % d
+                                                                               : b * d + c));
     const uint4 sv = *reinterpret_cast<const uint4 *>(self + i);
     const uint4 tv = *reinterpret_cast<const uint4 *>(t1 + i);
     const __nv_bfloat16 *s8 = reinterpret_cast<const __nv_bfloat16 *>(&sv);
@@ -965,7 +970,9 @@ __global__ void addcmul_bf16_vec_kernel(const __nv_bfloat16 *__restrict__ self,
     uint4 ov;
     __nv_bfloat16 *o8 = reinterpret_cast<__nv_bfloat16 *>(&ov);
     if (t2_form == 2) {
-      // the (B,mid,1) tail: gi is not 16B-aligned - element loads
+      // the (B,mid,1) tail: gi is not 16B-aligned - element loads. Form 4's
+      // leading-1 broadcast keeps lane-consecutive gi (d % 8 == 0), so it
+      // rides the vectorized read below.
       for (int j = 0; j < 8; j++) o8[j] = addcmul_val(s8[j], t8[j], t2[gi]);
     } else {
       const uint4 gv = *reinterpret_cast<const uint4 *>(t2 + gi);
@@ -980,7 +987,8 @@ __global__ void addcmul_bf16_vec_kernel(const __nv_bfloat16 *__restrict__ self,
 
 extern "C" void draw_elt_addcmul_bf16(const void *self_bf16, const void *t1_bf16,
                                       const void *t2_bf16, void *out_bf16, int64_t b,
-                                      int64_t mid, int64_t d, int t2_form, cudaStream_t stream) {
+                                      int64_t mid, int64_t d, int t2_form,
+                                      cudaStream_t stream) {
   const int64_t total = b * mid * d;
   const auto p = [](const void *v) { return reinterpret_cast<uintptr_t>(v) & 0xF; };
   if ((p(self_bf16) | p(t1_bf16) | p(t2_bf16) | p(out_bf16)) == 0 && total % 8 == 0 && d % 8 == 0) {
@@ -1292,6 +1300,20 @@ extern "C" void draw_elt_mul_scalar_f32(const void *a_f32, double s, void *out_f
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
+__global__ void draw_elt_clamp_ew_f32_kernel(const float *x, const float *lo,
+                                             const float *hi, float *out, int64_t n) {
+  const int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i >= n) return;
+  out[i] = fminf(fmaxf(x[i], lo[i]), hi[i]);
+}
+extern "C" void draw_elt_clamp_ew_f32(const void *x_f32, const void *lo_f32,
+                                      const void *hi_f32, void *out_f32, int64_t total,
+                                      cudaStream_t stream) {
+  const int64_t blocks = (total + kEltThreads - 1) / kEltThreads;
+  draw_elt_clamp_ew_f32_kernel<<<static_cast<unsigned>(blocks), kEltThreads, 0, stream>>>(
+      static_cast<const float *>(x_f32), static_cast<const float *>(lo_f32),
+      static_cast<const float *>(hi_f32), static_cast<float *>(out_f32), total);
+}
 extern "C" void draw_elt_clamp_f32(const void *x_f32, const void *lo_f32, const void *hi_f32,
                                    void *out_f32, int64_t total, cudaStream_t stream) {
   const int64_t blocks = std::min<int64_t>((total + kEltThreads - 1) / kEltThreads, 32768);
@@ -2517,6 +2539,44 @@ __global__ void draw_ew_scalar_kernel(const void *in, void *out, int64_t n, doub
                                       int code) {
   const int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (i >= n) return;
+  if (code == 3 || code == 2) {
+    // int64/int32 walk (the mrope position ids' +4096 slot offset, the
+    // token-id eq, and the ViT pos-embed floor grid's +1/clamp_max): ATen
+    // casts the host scalar to the tensor's int width and computes in it,
+    // exact for the production magnitudes.
+    const int64_t sc = static_cast<int64_t>(s);
+    if (code == 3) {
+      const int64_t a = static_cast<const int64_t *>(in)[i];
+      if (op == kEltEq) {
+        static_cast<uint8_t *>(out)[i] = a == sc ? 1 : 0;
+        return;
+      }
+      int64_t r;
+      switch (op) {
+        case kEltAdd: r = a + sc; break;
+        case kEltSub: r = a - sc; break;
+        case kEltRsub: r = sc - a; break;
+        case kEltMul: r = a * sc; break;
+        default: r = a; break;  // host claim gate: Add/Eq reach this walk
+      }
+      static_cast<int64_t *>(out)[i] = r;
+      return;
+    }
+    const int32_t sc32 = static_cast<int32_t>(s);
+    const int32_t a32 = static_cast<const int32_t *>(in)[i];
+    int32_t r32;
+    switch (op) {
+      case kEltAdd: r32 = a32 + sc32; break;
+      case kEltSub: r32 = a32 - sc32; break;
+      case kEltRsub: r32 = sc32 - a32; break;
+      case kEltMul: r32 = a32 * sc32; break;
+      case kEltClampMax: r32 = a32 < sc32 ? a32 : sc32; break;
+      case kEltClampMin: r32 = a32 > sc32 ? a32 : sc32; break;
+      default: r32 = a32; break;  // host claim gate: Add/ClampMax/Min reach this
+    }
+    static_cast<int32_t *>(out)[i] = r32;
+    return;
+  }
   if (code == 6) {
     // fp64 walk (the rope theta^scale table: fp64 throughout, fp32 only out).
     double r;
@@ -2579,6 +2639,24 @@ __global__ void draw_ew_binary_kernel(const void *a, const void *b, void *out, i
   ew_store(out, i, r, code);
 }
 
+// The int walks (codes 2/3) for the same-shape and [1]-broadcast forms: exact
+// integer arithmetic in the tensor's own width (the mrope corner's outer add
+// rides materialized same-shape operands, so da is n or 1 here).
+template <typename IT>
+__device__ __forceinline__ void ew_binary_int_impl(const void *a, const void *b, void *out,
+                                                   int64_t i, int64_t da, int64_t db, int op) {
+  const IT va = static_cast<const IT *>(a)[da == 1 ? 0 : i];
+  const IT vb = static_cast<const IT *>(b)[db == 1 ? 0 : (i % db)];
+  IT r;
+  switch (op) {
+    case kEltAdd: r = va + vb; break;
+    case kEltSub: r = va - vb; break;
+    case kEltMul: r = va * vb; break;
+    default: r = va; break;  // host claim gate: only Add reaches the int walks
+  }
+  static_cast<IT *>(out)[i] = r;
+}
+
 // The gamma broadcast: out[i] = a[i] * b[i / spatial] for b (B,C,1...,1).
 __global__ void draw_ew_binary_gamma_kernel(const void *a, const void *b, void *out, int64_t n,
                                             int64_t b_numel, int64_t spatial, int op, int code) {
@@ -2615,10 +2693,30 @@ extern "C" void draw_ew_binary_gamma(const void *a, const void *b, void *out, in
       a, b, out, n, b_numel, spatial, op, code);
 }
 
+
+// The int variant of the binary walk (draw_ew_binary_int_impl instantiated per
+// width); same index contract as the float kernel.
+template <typename IT>
+__global__ void draw_ew_binary_int_kernel(const void *a, const void *b, void *out, int64_t n,
+                                          int64_t da, int64_t db, int op) {
+  const int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i >= n) return;
+  ew_binary_int_impl<IT>(a, b, out, i, da, db, op);
+}
 extern "C" void draw_ew_binary(const void *a, const void *b, void *out, int64_t n, int64_t da,
                                int64_t db, int op, int code, cudaStream_t stream) {
   const int threads = 256;
   const int64_t blocks = (n + threads - 1) / threads;
+  if (code == 3) {
+    draw_ew_binary_int_kernel<int64_t>
+        <<<static_cast<unsigned>(blocks), threads, 0, stream>>>(a, b, out, n, da, db, op);
+    return;
+  }
+  if (code == 2) {
+    draw_ew_binary_int_kernel<int32_t>
+        <<<static_cast<unsigned>(blocks), threads, 0, stream>>>(a, b, out, n, da, db, op);
+    return;
+  }
   draw_ew_binary_kernel<<<static_cast<unsigned>(blocks), threads, 0, stream>>>(a, b, out, n, da, db,
                                                                               op, code);
 }
@@ -2643,4 +2741,83 @@ __global__ void draw_ew_bcast_kernel(const void *a, const void *b, void *out, in
     default: r = va / vb; break;
   }
   ew_store(out, i, r, code);
+}
+
+// ---------------------------------------------------------------------------
+// Closing-round additions: the general dense `where` select and the CUDA
+// `nonzero` compaction (value-dependent output size, the documented ATen sync
+// point). where is a pure select - bitwise regardless of the traversal order.
+// nonzero's output VALUES are the row-major linear indices of the non-zeros,
+// so the compaction must be order-stable: cub's DeviceSelect rides a
+// deterministic scan, exactly the property thrust::copy_if (ATen's own
+// nonzero_cuda walk) relies on.
+namespace {
+__global__ void draw_where_dense_kernel(const unsigned char *mask, const void *a,
+                                        const void *b, void *out, int64_t n, int64_t da,
+                                        int64_t db, int code) {
+  const int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i >= n) return;
+  const float va = ew_load(a, da == 1 ? 0 : i, code);
+  const float vb = ew_load(b, db == 1 ? 0 : i, code);
+  ew_store(out, i, mask[i] ? va : vb, code);
+}
+// The non-zero predicate rides the flag bytes themselves (bool tensors): cub
+// treats a non-zero flag as selected.
+}  // namespace
+extern "C" void draw_where_dense(const void *mask, const void *a, const void *b, void *out,
+                                 int64_t n, int64_t da, int64_t db, int code,
+                                 cudaStream_t stream) {
+  const int threads = 256;
+  const int64_t blocks = (n + threads - 1) / threads;
+  draw_where_dense_kernel<<<static_cast<unsigned>(blocks), threads, 0, stream>>>(
+      static_cast<const unsigned char *>(mask), a, b, out, n, da, db, code);
+}
+extern "C" void draw_nonzero_flags_to_indices(const void *x, void *out_indices,
+                                              void *out_count, int64_t n,
+                                              void *cub_temp, size_t cub_bytes,
+                                              cudaStream_t stream) {
+  // The flags predicate: load by dtype, compare against the type's zero.
+  // cub::DeviceSelect::Flagged over a counting iterator packs the indices of
+  // the non-zeros in input (row-major) order and writes the count.
+  cub::DeviceSelect::Flagged(
+      cub_temp, cub_bytes, cub::CountingInputIterator<int64_t>(0),
+      static_cast<const uint8_t *>(x), static_cast<int64_t *>(out_indices),
+      static_cast<int64_t *>(out_count), static_cast<long>(n), stream);
+}
+extern "C" size_t draw_nonzero_temp_bytes(int64_t n, cudaStream_t stream) {
+  size_t bytes = 0;
+  cub::DeviceSelect::Flagged(nullptr, bytes, cub::CountingInputIterator<int64_t>(0),
+                             static_cast<const uint8_t *>(nullptr),
+                             static_cast<int64_t *>(nullptr), static_cast<int64_t *>(nullptr),
+                             static_cast<long>(n), stream);
+  return bytes;
+}
+
+// The fp32 addcmul: ATen PointwiseOpsKernel.cu's `a + value * (b * c)` with
+// value = 1.0f - nvcc's -fmad contraction folds it into fma(b, c, a) (the
+// value*b product is exact, so the fused unrounded-product accumulation is
+// what the reference build's bits carry). t2_form: 0 gate (b*d+c), 1 dense
+// (i), 2 (B,mid,1) tail (i/d), 4 leading-1 (i % d).
+__global__ void addcmul_f32_kernel(const float *__restrict__ self, const float *__restrict__ t1,
+                                   const float *__restrict__ t2, float *__restrict__ out,
+                                   int64_t total, int mid, int64_t d, int t2_form) {
+  const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+  for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < total;
+       i += stride) {
+    const int64_t b = i / (static_cast<int64_t>(mid) * d);
+    const int64_t gi = t2_form == 1 ? i : (t2_form == 2 ? i / d : (t2_form == 4 ? i % d
+                                                                               : b * d + i % d));
+    out[i] = __fmaf_rn(t1[i], t2[gi], self[i]);
+  }
+}
+extern "C" void draw_elt_addcmul_f32(const void *self_f32, const void *t1_f32, const void *t2_f32,
+                                     void *out_f32, int64_t b, int64_t mid, int64_t d,
+                                     int t2_form, cudaStream_t stream) {
+  const int64_t total = b * mid * d;
+  const int64_t blocks = std::min<int64_t>((total + kEltThreads - 1) / kEltThreads, 32768);
+  addcmul_f32_kernel<<<static_cast<unsigned>(blocks), kEltThreads, 0, stream>>>(
+      static_cast<const float *>(self_f32), static_cast<const float *>(t1_f32),
+      static_cast<const float *>(t2_f32), static_cast<float *>(out_f32), total,
+      static_cast<int>(mid), d, t2_form);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
 }

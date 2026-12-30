@@ -14,7 +14,6 @@
 #include "elt.h"
 #include "create.h"
 #include "norm.h"
-#include "ops.h"
 #include "sdpa_flash.h"
 #include "te.h"
 

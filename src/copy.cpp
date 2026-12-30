@@ -31,88 +31,10 @@ int dtype_index(DType t) {
   throw std::runtime_error("copy: unknown dtype");
 }
 
-// c10::BFloat16(float): RNE on the upper half word (util/BFloat16.h).
-uint16_t host_f32_to_bf16(float v) {
-  const uint32_t bits = *reinterpret_cast<const uint32_t *>(&v);
-  if ((bits & 0x7F800000u) == 0x7F800000u && (bits & 0x007FFFFFu) != 0) {
-    uint16_t out = static_cast<uint16_t>(bits >> 16);
-    out |= 0x0040;
-    return out;
-  }
-  const uint32_t rounding_bias = ((bits >> 16) & 1) + 0x7FFF;
-  return static_cast<uint16_t>((bits + rounding_bias) >> 16);
-}
-
-float host_bf16_to_f32(uint16_t bits) {
-  const uint32_t out = static_cast<uint32_t>(bits) << 16;
-  float f;
-  std::memcpy(&f, &out, sizeof(f));
-  return f;
-}
 
 // c10::Half(float): the F16C hardware conversion where the reference build
-// uses it, else the verbatim software converter (torch/headeronly Half.h).
-uint16_t host_f32_to_f16(float v) {
-#if defined(__F16C__)
-  return static_cast<uint16_t>(_cvtss_sh(v, _MM_FROUND_TO_NEAREST_INT));
-#else
-  constexpr uint32_t scale_to_inf_bits = UINT32_C(239) << 23;
-  constexpr uint32_t scale_to_zero_bits = UINT32_C(17) << 23;
-  float scale_to_inf, scale_to_zero;
-  std::memcpy(&scale_to_inf, &scale_to_inf_bits, sizeof(scale_to_inf));
-  std::memcpy(&scale_to_zero, &scale_to_zero_bits, sizeof(scale_to_zero));
-  float base = (std::fabs(v) * scale_to_inf) * scale_to_zero;
-  const uint32_t w = *reinterpret_cast<const uint32_t *>(&v);
-  const uint32_t shl1_w = w + w;
-  const uint32_t sign = w & UINT32_C(0x80000000);
-  uint32_t bias = shl1_w & UINT32_C(0xFF000000);
-  if (bias < UINT32_C(0x71000000)) bias = UINT32_C(0x71000000);
-  float bf;
-  const uint32_t bb = (bias >> 1) + UINT32_C(0x07800000);
-  std::memcpy(&bf, &bb, sizeof(bf));
-  base = bf + base;
-  const uint32_t bits = *reinterpret_cast<const uint32_t *>(&base);
-  const uint32_t exp_bits = (bits >> 13) & UINT32_C(0x00007C00);
-  const uint32_t mantissa_bits = bits & UINT32_C(0x00000FFF);
-  const uint32_t nonsign = exp_bits + mantissa_bits;
-  return static_cast<uint16_t>((sign >> 16) |
-                               (shl1_w > UINT32_C(0xFF000000) ? UINT16_C(0x7E00) : nonsign));
-#endif
-}
-
 // fp16 -> fp32 widening, verbatim torch/headeronly Half.h
 // fp16_ieee_to_fp32_value (the hardware _cvtsh_ss path the F16C reference
-// build takes is IEEE-equal to this software walk).
-float host_f16_to_f32(uint16_t bits) {
-  const uint32_t w = static_cast<uint32_t>(bits) << 16;
-  const uint32_t sign = w & UINT32_C(0x80000000);
-  const uint32_t two_w = w + w;
-  constexpr uint32_t exp_offset = UINT32_C(0xE0) << 23;
-  constexpr uint32_t scale_bits = UINT32_C(15) << 23;
-  float exp_scale_val = 0;
-  std::memcpy(&exp_scale_val, &scale_bits, sizeof(exp_scale_val));
-  const float exp_scale = exp_scale_val;
-  const uint32_t norm_bits = (two_w >> 4) + exp_offset;
-  float normalized_value;
-  std::memcpy(&normalized_value, &norm_bits, sizeof(normalized_value));
-  normalized_value *= exp_scale;
-  constexpr uint32_t magic_mask = UINT32_C(126) << 23;
-  constexpr float magic_bias = 0.5f;
-  const uint32_t denorm_bits = (two_w >> 17) | magic_mask;
-  float denormalized_value;
-  std::memcpy(&denormalized_value, &denorm_bits, sizeof(denormalized_value));
-  denormalized_value -= magic_bias;
-  constexpr uint32_t denormalized_cutoff = UINT32_C(1) << 27;
-  float dv = denormalized_value, nv = normalized_value;
-  const uint32_t dv_bits = *reinterpret_cast<const uint32_t *>(&dv);
-  const uint32_t nv_bits = *reinterpret_cast<const uint32_t *>(&nv);
-  const uint32_t result =
-      sign | (two_w < denormalized_cutoff ? dv_bits : nv_bits);
-  float out;
-  std::memcpy(&out, &result, sizeof(out));
-  return out;
-}
-
 // The host cast walk (one element), matching the device convert_element table.
 void host_convert(void *dst, const void *src, int sd, int dd) {
   double dv = 0;
@@ -291,6 +213,93 @@ void memcpy_pipes(const Tensor &dst, const Tensor &src) {
   cudaStreamSynchronize(stream());
 }
 
+
+bool pattern_is_zero(DType t, uint64_t p) {
+  switch (element_size(t)) {
+    case 1: return (p & 0xFFu) == 0;
+    case 2: return (p & 0xFFFFu) == 0;
+    case 4: return (p & 0xFFFFFFFFu) == 0;
+    default: return p == 0;
+  }
+}
+
+}  // namespace
+
+
+// c10::BFloat16(float): RNE on the upper half word (util/BFloat16.h).
+uint16_t host_f32_to_bf16(float v) {
+  const uint32_t bits = *reinterpret_cast<const uint32_t *>(&v);
+  if ((bits & 0x7F800000u) == 0x7F800000u && (bits & 0x007FFFFFu) != 0) {
+    uint16_t out = static_cast<uint16_t>(bits >> 16);
+    out |= 0x0040;
+    return out;
+  }
+  const uint32_t rounding_bias = ((bits >> 16) & 1) + 0x7FFF;
+  return static_cast<uint16_t>((bits + rounding_bias) >> 16);
+}
+
+
+// uses it, else the verbatim software converter (torch/headeronly Half.h).
+uint16_t host_f32_to_f16(float v) {
+#if defined(__F16C__)
+  return static_cast<uint16_t>(_cvtss_sh(v, _MM_FROUND_TO_NEAREST_INT));
+#else
+  constexpr uint32_t scale_to_inf_bits = UINT32_C(239) << 23;
+  constexpr uint32_t scale_to_zero_bits = UINT32_C(17) << 23;
+  float scale_to_inf, scale_to_zero;
+  std::memcpy(&scale_to_inf, &scale_to_inf_bits, sizeof(scale_to_inf));
+  std::memcpy(&scale_to_zero, &scale_to_zero_bits, sizeof(scale_to_zero));
+  float base = (std::fabs(v) * scale_to_inf) * scale_to_zero;
+  const uint32_t w = *reinterpret_cast<const uint32_t *>(&v);
+  const uint32_t shl1_w = w + w;
+  const uint32_t sign = w & UINT32_C(0x80000000);
+  uint32_t bias = shl1_w & UINT32_C(0xFF000000);
+  if (bias < UINT32_C(0x71000000)) bias = UINT32_C(0x71000000);
+  float bf;
+  const uint32_t bb = (bias >> 1) + UINT32_C(0x07800000);
+  std::memcpy(&bf, &bb, sizeof(bf));
+  base = bf + base;
+  const uint32_t bits = *reinterpret_cast<const uint32_t *>(&base);
+  const uint32_t exp_bits = (bits >> 13) & UINT32_C(0x00007C00);
+  const uint32_t mantissa_bits = bits & UINT32_C(0x00000FFF);
+  const uint32_t nonsign = exp_bits + mantissa_bits;
+  return static_cast<uint16_t>((sign >> 16) |
+                               (shl1_w > UINT32_C(0xFF000000) ? UINT16_C(0x7E00) : nonsign));
+#endif
+}
+
+
+// build takes is IEEE-equal to this software walk).
+float host_f16_to_f32(uint16_t bits) {
+  const uint32_t w = static_cast<uint32_t>(bits) << 16;
+  const uint32_t sign = w & UINT32_C(0x80000000);
+  const uint32_t two_w = w + w;
+  constexpr uint32_t exp_offset = UINT32_C(0xE0) << 23;
+  constexpr uint32_t scale_bits = UINT32_C(15) << 23;
+  float exp_scale_val = 0;
+  std::memcpy(&exp_scale_val, &scale_bits, sizeof(exp_scale_val));
+  const float exp_scale = exp_scale_val;
+  const uint32_t norm_bits = (two_w >> 4) + exp_offset;
+  float normalized_value;
+  std::memcpy(&normalized_value, &norm_bits, sizeof(normalized_value));
+  normalized_value *= exp_scale;
+  constexpr uint32_t magic_mask = UINT32_C(126) << 23;
+  constexpr float magic_bias = 0.5f;
+  const uint32_t denorm_bits = (two_w >> 17) | magic_mask;
+  float denormalized_value;
+  std::memcpy(&denormalized_value, &denorm_bits, sizeof(denormalized_value));
+  denormalized_value -= magic_bias;
+  constexpr uint32_t denormalized_cutoff = UINT32_C(1) << 27;
+  float dv = denormalized_value, nv = normalized_value;
+  const uint32_t dv_bits = *reinterpret_cast<const uint32_t *>(&dv);
+  const uint32_t nv_bits = *reinterpret_cast<const uint32_t *>(&nv);
+  const uint32_t result =
+      sign | (two_w < denormalized_cutoff ? dv_bits : nv_bits);
+  float out;
+  std::memcpy(&out, &result, sizeof(out));
+  return out;
+}
+
 uint64_t fill_pattern(DType t, double v) {
   switch (t) {
     case DType::Byte: { auto x = static_cast<uint8_t>(v); uint64_t p; std::memcpy(&p, &x, 1); return p; }
@@ -305,17 +314,6 @@ uint64_t fill_pattern(DType t, double v) {
   }
   throw std::runtime_error("fill: unknown dtype");
 }
-
-bool pattern_is_zero(DType t, uint64_t p) {
-  switch (element_size(t)) {
-    case 1: return (p & 0xFFu) == 0;
-    case 2: return (p & 0xFFFFu) == 0;
-    case 4: return (p & 0xFFFFFFFFu) == 0;
-    default: return p == 0;
-  }
-}
-
-}  // namespace
 
 void copy_into(Tensor &dst, const Tensor &src) {
   if (dst.numel() == 0) return;
@@ -594,6 +592,12 @@ T item_read(const Tensor &x) {
   return v;
 }
 }  // namespace
+float host_bf16_to_f32(uint16_t bits) {
+  const uint32_t out = static_cast<uint32_t>(bits) << 16;
+  float f;
+  std::memcpy(&f, &out, sizeof(f));
+  return f;
+}
 
 double item_as_double(const Tensor &x) {
   switch (x.scalar_type()) {

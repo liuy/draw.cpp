@@ -4,8 +4,8 @@
 #include "kitchen_attn.h"
 #include "create.h"
 
-#include <ATen/cuda/CUDAContext.h>
-#include <cuda_runtime.h>
+#include <cuda_runtime_api.h>
+#include <c10/cuda/CUDAStream.h>
 
 #include <algorithm>
 #include <cmath>
@@ -43,8 +43,23 @@ namespace {
 // sage_attn_launcher.cu div_ceil.
 int64_t div_ceil(int64_t a, int64_t b) { return (a + b - 1) / b; }
 
+int device_capability() {
+  int device = 0, major = 0, minor = 0;
+  if (cudaGetDevice(&device) != cudaSuccess ||
+      cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device) != cudaSuccess ||
+      cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, device) != cudaSuccess) {
+    return 0;
+  }
+  return major * 10 + minor;
+}
+
+[[noreturn]] void check_fail(const std::string &msg) { throw std::runtime_error(msg); }
+
+#define KITCHEN_CHECK(cond, msg) \
+  if (!(cond)) check_fail(msg)
+
 // sage_attention.py:57-79. Only the CUDA backend (no HIP in this build).
-int select_cta_k(const at::Tensor &q, const at::Tensor &k, bool has_mask) {
+int select_cta_k(const Tensor &q, const Tensor &k, bool has_mask) {
   constexpr int kCtaK = 64;
   constexpr int kLargeCtaK = 128;
   const int64_t kv_length = k.size(-2);
@@ -56,38 +71,30 @@ int select_cta_k(const at::Tensor &q, const at::Tensor &k, bool has_mask) {
   return kCtaK;
 }
 
-int device_capability() {
-  int device = 0, major = 0, minor = 0;
-  if (cudaGetDevice(&device) != cudaSuccess ||
-      cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device) != cudaSuccess ||
-      cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, device) != cudaSuccess) {
-    return 0;
-  }
-  return major * 10 + minor;
-}
-
 }  // namespace
 
 bool kitchen_int8_attention_is_available() {
-  if (!at::cuda::is_available()) return false;
+  int count = 0;
+  if (cudaGetDeviceCount(&count) != cudaSuccess || count == 0) return false;
   return device_capability() >= 75;
 }
 
-at::Tensor kitchen_int8_attention(const at::Tensor &q, const at::Tensor &k, const at::Tensor &v,
-                                  std::optional<double> scale) {
+Tensor kitchen_int8_attention(const Tensor &q, const Tensor &k, const Tensor &v,
+                              std::optional<double> scale) {
   // _validate_inputs (sage_attention.py:165-219), trimmed to what this fixed call path
   // can produce: 4D bf16 CUDA with unit-stride head dim and matching batch/head geometry.
-  TORCH_CHECK(q.is_cuda() && k.is_cuda() && v.is_cuda(), "kitchen attention needs CUDA tensors");
-  TORCH_CHECK(q.scalar_type() == at::kBFloat16 && k.scalar_type() == at::kBFloat16 &&
-                  v.scalar_type() == at::kBFloat16,
-              "kitchen attention runs bf16");
-  TORCH_CHECK(q.dim() == 4 && k.dim() == 4 && v.dim() == 4, "q/k/v must be [B, H, S, D]");
-  TORCH_CHECK(q.size(-1) == k.size(-1) && q.size(-1) == v.size(-1), "head dims must match");
-  TORCH_CHECK(q.size(0) == k.size(0) && q.size(1) == k.size(1), "batch/heads must match");
-  TORCH_CHECK(q.size(2) == v.size(2) && k.size(2) == v.size(2), "seq lens must match");
-  TORCH_CHECK(q.size(3) == 128, "this path pins head_dim 128");
-  TORCH_CHECK(q.stride(3) == 1 && k.stride(3) == 1 && v.stride(3) == 1, "head dim must be contiguous");
-  TORCH_CHECK(!scale.has_value(), "the flux3 call path never passes a scale");
+  KITCHEN_CHECK(q.is_cuda() && k.is_cuda() && v.is_cuda(), "kitchen attention needs CUDA tensors");
+  KITCHEN_CHECK(q.scalar_type() == DType::BFloat16 && k.scalar_type() == DType::BFloat16 &&
+                    v.scalar_type() == DType::BFloat16,
+                "kitchen attention runs bf16");
+  KITCHEN_CHECK(q.dim() == 4 && k.dim() == 4 && v.dim() == 4, "q/k/v must be [B, H, S, D]");
+  KITCHEN_CHECK(q.size(-1) == k.size(-1) && q.size(-1) == v.size(-1), "head dims must match");
+  KITCHEN_CHECK(q.size(0) == k.size(0) && q.size(1) == k.size(1), "batch/heads must match");
+  KITCHEN_CHECK(q.size(2) == v.size(2) && k.size(2) == v.size(2), "seq lens must match");
+  KITCHEN_CHECK(q.size(3) == 128, "this path pins head_dim 128");
+  KITCHEN_CHECK(q.stride(3) == 1 && k.stride(3) == 1 && v.stride(3) == 1,
+                "head dim must be contiguous");
+  KITCHEN_CHECK(!scale.has_value(), "the flux3 call path never passes a scale");
 
   const int64_t B = q.size(0), H = q.size(1), Lq = q.size(2), Lk = k.size(2), D = q.size(3);
   const int cta_k = select_cta_k(q, k, false);
@@ -101,10 +108,10 @@ at::Tensor kitchen_int8_attention(const at::Tensor &q, const at::Tensor &k, cons
   const int64_t channels = B * H * D;
   const int64_t nbytes = q.numel() + k.numel() + channels * padded_Lk +
                          4 * (query_scales + key_scales + channels + B * H);
-  at::Tensor scratch = draw::create_empty({nbytes}, q.options().dtype(at::kByte));
+  Tensor scratch = create_empty({nbytes}, DType::Byte, q.device());
   uint8_t *base = scratch.data_ptr<uint8_t>();
   const auto take = [&](int64_t bytes) {
-    TORCH_CHECK(bytes <= nbytes - (base - scratch.data_ptr<uint8_t>()), "workspace overrun");
+    KITCHEN_CHECK(bytes <= nbytes - (base - scratch.data_ptr<uint8_t>()), "workspace overrun");
     uint8_t *p = base;
     base += bytes;
     return static_cast<void *>(p);
@@ -116,8 +123,8 @@ at::Tensor kitchen_int8_attention(const at::Tensor &q, const at::Tensor &k, cons
   void *k_scale = take(4 * key_scales);
   void *v_scale = take(4 * channels);
   void *anchor_indices = take(4 * B * H);
-  TORCH_CHECK(reinterpret_cast<uintptr_t>(scratch.data_ptr()) % 16 == 0,
-              "the workspace must stay 16-byte aligned for the kernels");
+  KITCHEN_CHECK(reinterpret_cast<uintptr_t>(scratch.data_ptr()) % 16 == 0,
+                "the workspace must stay 16-byte aligned for the kernels");
 
   // dlpack_bindings.cpp launch_sage_sdpa (bf16 in/out, no mask, no fp32 staging).
   launch_quant_qk_per_thread_int8(
@@ -126,11 +133,11 @@ at::Tensor kitchen_int8_attention(const at::Tensor &q, const at::Tensor &k, cons
       static_cast<int>(Lk), static_cast<int>(D),
       128 /* BLKQ */, 32 /* WARPQ, D != 256 */, cta_k /* BLKK */, cta_k /* WARPK */,
       q.stride(0), q.stride(1), q.stride(2), k.stride(0), k.stride(1), k.stride(2),
-      2 /* input bf16 */, anchor_indices, at::cuda::getCurrentCUDAStream());
+      2 /* input bf16 */, anchor_indices, c10::cuda::getCurrentCUDAStream().stream());
   launch_quant_v_int8_kernel(v.const_data_ptr(), v_int8, v_scale, static_cast<int>(B),
                              static_cast<int>(H), static_cast<int>(Lk), static_cast<int>(D),
                              static_cast<int>(padded_Lk), v.stride(0), v.stride(1), v.stride(2),
-                             2, at::cuda::getCurrentCUDAStream());
+                             2, c10::cuda::getCurrentCUDAStream().stream());
 
   // Quantization packs each head contiguously; strides mirror launch_sage_sdpa.
   const int64_t qi_st_h = Lq * D;
@@ -140,7 +147,7 @@ at::Tensor kitchen_int8_attention(const at::Tensor &q, const at::Tensor &k, cons
   const int v_st_d = static_cast<int>(padded_Lk);
   const int64_t v_st_h = D * padded_Lk;
   const int64_t v_st_bz = H * v_st_h;
-  at::Tensor out = draw::create_empty({B, H, Lq, D}, q.options());
+  Tensor out = create_empty({B, H, Lq, D}, q.scalar_type(), q.device());
   launch_sage_attn_kernel(
       q_int8, k_int8, v_int8, out.data_ptr(), q_scale, k_scale, v_scale,
       nullptr /* mask */, 0, 0, 0, 0, -1 /* mask dtype */, cta_k,
@@ -152,7 +159,7 @@ at::Tensor kitchen_int8_attention(const at::Tensor &q, const at::Tensor &k, cons
       qi_st_bz, static_cast<int>(D), qi_st_h,
       // python: original_head_dim**-0.5 in double, the binding takes float.
       static_cast<float>(std::pow(static_cast<double>(D), -0.5)),
-      2 /* output bf16 */, at::cuda::getCurrentCUDAStream(), nullptr /* tile bias */,
+      2 /* output bf16 */, c10::cuda::getCurrentCUDAStream().stream(), nullptr /* tile bias */,
       nullptr /* expanded fp32 out */);
   return out;
 }

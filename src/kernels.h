@@ -85,6 +85,15 @@ void draw_rotate_quant_fused(const void *x_bf16, const void *h_bf16, void *q_int
 void draw_elt_addcmul_bf16(const void *self_bf16, const void *t1_bf16, const void *t2_bf16,
                            void *out_bf16, int64_t b, int64_t mid, int64_t d, int t2_dense,
                            cudaStream_t stream);
+/** The fp32 addcmul (the vision rope injection's promoted form: result_type
+ *  (bf16, fp32) = fp32, so self/t2 ride fp32 and t1 has been widened first):
+ *  ATen's `self + value * (t1 * t2)` with value=1 rounds the product before
+ *  the add - the explicit __fmul_rn/__fadd_rn pair pins that two-rounding
+ *  order against nvcc's fma contraction. Same t2_form table as the bf16 walk
+ *  (0 gate / 1 dense / 2 (B,mid,1) tail / 4 leading-1). */
+void draw_elt_addcmul_f32(const void *self_f32, const void *t1_f32, const void *t2_f32,
+                          void *out_f32, int64_t b, int64_t mid, int64_t d, int t2_dense,
+                          cudaStream_t stream);
 
 /** silu: ATen ActivationSiluKernel.cu = x / (1 + exp(-x)) in opmath fp32, one
  *  round on the store. */
@@ -132,6 +141,8 @@ void draw_elt_mul_scalar_f32(const void *a_f32, double s, void *out_f32, int64_t
                              cudaStream_t stream);
 /** min(max(x, lo), hi) with lo/hi device [1] broadcasts - the sampler's
  *  step_noise.clamp(-clip_val, clip_val). min/max only, no rounding. */
+void draw_elt_clamp_ew_f32(const void *x_f32, const void *lo_f32, const void *hi_f32,
+                           void *out_f32, int64_t total, cudaStream_t stream);
 void draw_elt_clamp_f32(const void *x_f32, const void *lo_f32, const void *hi_f32,
                         void *out_f32, int64_t total, cudaStream_t stream);
 
@@ -281,6 +292,10 @@ void draw_reduce_varmean_f32(const void *in, void *var_out, void *mean_out,
  *  axis, rows strided by row_stride_elems elements); covers the vae_rms_norm
  *  x.norm(2, 1, keepdim) form where M is not the fastest-reduced dim. out gets
  *  the M projected values (sqrt applied), elem_size 2 = bf16 else fp32. */
+/** aminmax over the last dim: per row min/max into fp32 outs (half-width
+ *  inputs widen exactly); the values are order-free, one sequential walk. */
+void draw_reduce_aminmax_lastdim(const void *in, void *mn, void *mx, int64_t rows, int64_t m,
+                                 int elem_size, cudaStream_t stream);
 void draw_reduce_norm2(const void *in, void *out, int elem_size, int64_t C, int64_t M,
                        int64_t row_stride_elems, cudaStream_t stream);
 
@@ -365,6 +380,21 @@ void draw_index_add_rows(void *self, const void *idx, const void *src, int64_t n
  *  Pins come from probe measurements (docs/bench.md per-shape table), not from the
  *  first-call race: benchmark shapes and production shapes favor different tiles. */
 int draw_scaled_mm_shape_override(int64_t m, int64_t k, int64_t n);
+/** where(mask, a, b) over dense same-shape operands, either side optionally a [1]
+ *  broadcast (da/db are 1 or n) - the boolean-mask-to-bias conversion's 0-dim
+ *  scalars. Pure select; dtype code 4=f32, 8=bf16, 9=f16. */
+void draw_where_dense(const void *mask, const void *a, const void *b, void *out, int64_t n,
+                      int64_t da, int64_t db, int code, cudaStream_t stream);
+/** nonzero compaction: out_indices[i] = the linear index of the i-th non-zero
+ *  flag byte (row-major input order, deterministic scan), out_count[0] = the
+ *  total. cub::DeviceSelect::Flagged over a counting iterator - the same
+ *  order-stable select ATen's nonzero_cuda walk rides. */
+void draw_nonzero_flags_to_indices(const void *x, void *out_indices, void *out_count,
+                                   int64_t n, void *cub_temp, size_t cub_bytes,
+                                   cudaStream_t stream);
+/** The cub temp-storage size query for an n-element nonzero call (host side). */
+size_t draw_nonzero_temp_bytes(int64_t n, cudaStream_t stream);
+
 
 
 

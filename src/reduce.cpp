@@ -57,12 +57,32 @@ std::pair<Tensor, Tensor> reduce_var_mean_lastdim(const Tensor &x) {
 }
 
 Tensor reduce_norm2_channels(const Tensor &x) {
-  // Two production layouts: 5-D [1, C, T, H, W] (the decode/encoder backbone)
-  // and 4-D [bt, C, H, W] (the attention block's folded form).
-  if (!x.is_cuda() || !x.is_contiguous() || x.numel() == 0 ||
-      (x.dim() != 5 && x.dim() != 4)) {
+  // Three production layouts: the contiguous 5-D [1, C, T, H, W] backbone
+  // frame, the contiguous 4-D [1, C, H, W] attention-block fold, and the
+  // narrowed encoder strip window - 5-D with the original H pitch kept in
+  // stride(1) (a narrow on dim 3/4 of a contiguous frame; the [C, M'] view's
+  // rows ride that pitch, so the same per-output accumulation runs unchanged).
+  bool strip = false;
+  if (!x.is_cuda() || x.numel() == 0 || (x.dim() != 5 && x.dim() != 4)) {
     throw std::runtime_error(
-        "reduce_norm2: unsupported form (claimed: CUDA contiguous 4/5-D)");
+        "reduce_norm2: unsupported form (claimed: CUDA contiguous or narrowed-strip 4/5-D)");
+  }
+  int64_t row_pitch = 0;
+  if (x.is_contiguous()) {
+    row_pitch = x.dim() == 5 ? x.size(2) * x.size(3) * x.size(4) : x.size(2) * x.size(3);
+  } else if (x.dim() == 5) {
+    const int64_t w = x.size(4), hw = x.size(3) * w, thw = x.size(2) * hw;
+    if (!(x.stride(4) == 1 && x.stride(3) == w && x.stride(2) == hw &&
+          x.stride(1) % thw == 0)) {
+      throw std::runtime_error(
+          "reduce_norm2: unsupported form (strip layout must keep the row-major inner frame)");
+    }
+    strip = true;
+    row_pitch = x.stride(1) / thw * thw;
+    if (row_pitch != x.stride(1)) throw std::runtime_error("reduce_norm2: strip pitch");
+  } else {
+    throw std::runtime_error(
+        "reduce_norm2: unsupported form (4-D must be contiguous)");
   }
   const bool bf16 = x.scalar_type() == DType::BFloat16;
   if (!bf16 && x.scalar_type() != DType::Float) {
@@ -71,8 +91,8 @@ Tensor reduce_norm2_channels(const Tensor &x) {
   const int64_t c = x.size(1);
   const int64_t M = x.dim() == 5 ? x.size(2) * x.size(3) * x.size(4) : x.size(2) * x.size(3);
   if (x.dim() == 4 && x.size(0) != 1) {
-    // bt rows fold into M's outer... the [C, M] view needs batch 1; fold bt
-    // into M is wrong (reduction is over C per bt). Only batch-1 is claimed.
+    // The [C, M] view needs batch 1; folding bt into M is wrong (the reduction
+    // is over C per bt). Only batch-1 is claimed.
     throw std::runtime_error("reduce_norm2: batch > 1 4-D unsupported");
   }
   if (M == 0 || M % 4 != 0 || (c * M) % 4 != 0 || c * M > int64_t{1} << 31) {
@@ -90,7 +110,8 @@ Tensor reduce_norm2_channels(const Tensor &x) {
   if (!row_aligned(out.data_ptr(), static_cast<size_t>(elem) * 4)) {
     throw std::runtime_error("reduce_norm2: output alignment under the vec4 gate");
   }
-  draw_reduce_norm2(x.const_data_ptr(), out.data_ptr(), elem, c, M, M, stream());
+  draw_reduce_norm2(x.const_data_ptr(), out.data_ptr(), elem, c, M, row_pitch, stream());
+  (void)strip;
   return out;
 }
 
@@ -176,4 +197,26 @@ Tensor reduce_argmin(const Tensor &x) {
   return tensor(std::vector<int64_t>{best}, TensorOptions().dtype_(DType::Long));
 }
 
+
+std::pair<Tensor, Tensor> reduce_aminmax_lastdim(const Tensor &x_in) {
+  // A strided input stages contiguous first: aminmax is exact and order-free,
+  // so the staged walk is bitwise the ATen walk on the original strides.
+  const Tensor x = x_in.is_contiguous() ? x_in : x_in.contiguous();
+  if (!x.is_cuda() || x.numel() == 0 || x.dim() < 1 ||
+      (x.scalar_type() != DType::Float && x.scalar_type() != DType::BFloat16)) {
+    throw std::runtime_error(
+        "reduce_aminmax: unsupported form (claimed: CUDA fp32/bf16 contiguous last dim)");
+  }
+  const int64_t m = x.size(-1);
+  int64_t rows = 1;
+  for (int64_t i = 0; i < x.dim() - 1; i++) rows *= x.size(i);
+  std::vector<int64_t> out_sizes = x.sizes().vec();
+  out_sizes.back() = 1;
+  const TensorOptions opts = TensorOptions().dtype_(DType::Float).device_(x.device());
+  Tensor mn = empty(IntArrayRef(out_sizes), opts);
+  Tensor mx = empty(IntArrayRef(out_sizes), opts);
+  draw_reduce_aminmax_lastdim(x.const_data_ptr(), mn.data_ptr(), mx.data_ptr(), rows, m,
+                              x.scalar_type() == DType::Float ? 4 : 2, stream());
+  return {mn, mx};
+}
 }  // namespace draw

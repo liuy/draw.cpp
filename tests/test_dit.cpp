@@ -14,7 +14,6 @@ using namespace drawtest;
 
 #include "qwen_dit.h"
 #include "qwen_latent.h"
-#include "ops.h"
 #include "safetensors.h"
 
 namespace {
@@ -54,7 +53,8 @@ TEST_CASE("one DiT step on the GPU matches ComfyUI's reference forward") {
 
   at::Tensor out = A(dit.forward(D(xc), D(t.to(at::kCUDA)), D(cc)));
   REQUIRE(sizes(out) == drawtest::json_ints(drawtest::load_json("dit_meta.json")["out_shape"]));
-  MESSAGE("out bitwise: " << at::equal(out.cpu(), want_out));
+  MESSAGE("out bitwise: " << at::equal(out.cpu(), want_out) << " maxabs "
+          << (out.cpu().to(at::kFloat) - want_out.to(at::kFloat)).abs().max().item<double>());
   CHECK(at::equal(out.cpu(), want_out));
 }
 

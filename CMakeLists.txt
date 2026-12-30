@@ -18,9 +18,10 @@ if(NOT CMAKE_BUILD_TYPE)
   set(CMAKE_BUILD_TYPE Release)
 endif()
 
-# libtorch ships prebuilt cubins for sm_50..sm_90; TORCH_CUDA_ARCH_LIST must stay unset
-# (setting it makes ATen's device build fail). kernels.cu is built separately with the
-# explicit CUDA_ARCHITECTURES list above.
+# libtorch stays on disk for the tests' ATen reference facility (the A/B legs);
+# the production link is gone - only find_package's include dirs for the test
+# targets still come from it. TORCH_CUDA_ARCH_LIST stays unset (setting it
+# makes the vendored builds fail).
 find_package(Torch REQUIRED PATHS ${CMAKE_SOURCE_DIR}/third_party/libtorch NO_DEFAULT_PATH)
 
 # quant.cpp talks to cuBLASLt directly for the int8 GEMM (see int8_gemm_lt).
@@ -109,11 +110,11 @@ if(NOT FLASH_NVCC_VERSION MATCHES "release 12\\.6, V12\\.6\\.85")
     "torch 2.14.0+cu126 wheel; found: ${FLASH_NVCC_VERSION}). SASS identity - and "
     "with it bit-level identity - holds only for this compiler build.")
 endif()
-# TORCH_INCLUDE_DIRS is a bare path list; prefix each entry for the custom
-# command (a single -I${TORCH_INCLUDE_DIRS} would feed the second path to
-# nvcc as an input file).
-set(FLASH_TORCH_INCLUDES ${TORCH_INCLUDE_DIRS})
-list(TRANSFORM FLASH_TORCH_INCLUDES PREPEND "-I")
+# The kernel headers' only external dependencies are the vendored c10 header
+# tree (third_party/c10-alloc/include - the verbatim libtorch 2.14.0 copies)
+# and the two ATen philox headers the flash philox_unpack pulls; the libtorch
+# include tree is gone from the production build.
+set(C10_VENDOR_INCLUDES -I${CMAKE_SOURCE_DIR}/third_party/c10-alloc/include)
 set(FLASH_FLAGS
   -O3 -DNDEBUG
   -DLIBCUDACXX_ENABLE_SIMPLIFIED_COMPLEX_OPERATIONS
@@ -137,7 +138,7 @@ set(FLASH_FLAGS
   -DTORCH_ASSERT_NO_OPERATORS
   -I${FLASH_ATTN_SRC}
   -I${FLASH_ATTN_CUTLASS}
-  ${FLASH_TORCH_INCLUDES})
+  ${C10_VENDOR_INCLUDES})
 set(FLASH_HEADERS
   ${FLASH_ATTN_SRC}/block_info.h
   ${FLASH_ATTN_SRC}/dropout.h
@@ -197,8 +198,6 @@ add_custom_target(flash_attn ALL DEPENDS ${FLASH_ARCHIVE})
 # launch stubs).
 set(MEMEFF_ATTN_ROOT ${CMAKE_SOURCE_DIR}/third_party/mem-eff-attn)
 set(MEMEFF_CUTLASS ${CMAKE_SOURCE_DIR}/third_party/cutlass-flash/include)
-set(MEMEFF_TORCH_INCLUDES ${TORCH_INCLUDE_DIRS})
-list(TRANSFORM MEMEFF_TORCH_INCLUDES PREPEND "-I")
 set(MEMEFF_NVCC "${CUDAToolkit_NVCC_EXECUTABLE}")
 set(MEMEFF_FLAGS
   -O3 -DNDEBUG
@@ -218,7 +217,7 @@ set(MEMEFF_FLAGS
   -DC10_NODEPRECATED
   -I${MEMEFF_ATTN_ROOT}
   -I${MEMEFF_CUTLASS}
-  ${MEMEFF_TORCH_INCLUDES})
+  ${C10_VENDOR_INCLUDES})
 file(GLOB MEMEFF_HEADERS CONFIGURE_DEPENDS
   ${MEMEFF_ATTN_ROOT}/ATen/native/transformers/cuda/mem_eff_attention/*.h
   ${MEMEFF_ATTN_ROOT}/ATen/native/transformers/cuda/mem_eff_attention/*/*.h)
@@ -243,8 +242,10 @@ add_custom_command(OUTPUT ${MEMEFF_HOST_OBJ}
   COMMAND ${CMAKE_COMMAND} -E make_directory ${CMAKE_BINARY_DIR}/mem_eff
   COMMAND ${MEMEFF_NVCC} ${MEMEFF_FLAGS} -std=c++20
           -I${CMAKE_SOURCE_DIR}/src
+          -I${CMAKE_SOURCE_DIR}/third_party/c10-alloc/include
+          -I${CMAKE_SOURCE_DIR}/third_party/draw-gen
           -c ${CMAKE_SOURCE_DIR}/src/sdpa_memeff_kernels.cu -o ${MEMEFF_HOST_OBJ}
-  DEPENDS ${CMAKE_SOURCE_DIR}/src/sdpa_memeff_kernels.cu ${CMAKE_SOURCE_DIR}/src/sdpa_memeff.h ${MEMEFF_HEADERS}
+  DEPENDS ${CMAKE_SOURCE_DIR}/src/sdpa_memeff_kernels.cu ${CMAKE_SOURCE_DIR}/src/sdpa_memeff.h ${CMAKE_SOURCE_DIR}/src/sdpa_claims.h ${MEMEFF_HEADERS}
   VERBATIM)
 list(APPEND MEMEFF_OBJS ${MEMEFF_HOST_OBJ})
 set(MEMEFF_ARCHIVE ${CMAKE_BINARY_DIR}/libmem_eff.a)
@@ -290,8 +291,8 @@ target_compile_options(draw_base PUBLIC -Wall -Wextra -Wno-unused-parameter)
 # reference venv's nvidia-cudnn-cu12 9.10.2 headers are the exact set the torch
 # 2.14.0+cu126 wheel was built against (CUDNN_HOME overrides; system paths as the
 # no-venv fallback). libcudnn links against the same bundled stub ATen loads
-# (third_party/libtorch/lib/libcudnn.so.9 - its sub-libraries resolve from the system,
-# so the reference walk and this direct call share one engine library).
+# (the system libcudnn.so.9 the bundled stub re-exports - the reference walk
+# and this direct call share one engine library).
 find_path(CUDNN_INCLUDE_DIR cudnn.h
   HINTS ENV{CUDNN_HOME}
   PATHS
@@ -303,15 +304,12 @@ if(NOT CUDNN_INCLUDE_DIR)
     "cudnn.h not found: the cudnn SDPA direct connection needs the cuDNN SDK headers "
     "(the reference venv ships them under nvidia/cudnn/include, or set CUDNN_HOME).")
 endif()
-if(NOT EXISTS "${CMAKE_SOURCE_DIR}/third_party/libtorch/lib/libcudnn.so.9")
-  message(FATAL_ERROR "third_party/libtorch/lib/libcudnn.so.9 missing: run tools/fetch-libtorch.sh")
-endif()
+
 
 # L1: the compute layer - fused kernels, the quantized linear stack, the kitchen
 # attention/group-norm host sides. Owns the kitchen_sage archive and the CUDA sources.
 add_library(draw_ops STATIC
   src/backend_cuda.cpp
-  src/ops.cpp
   src/quant.cpp
   src/elt.cpp
   src/norm.cpp
@@ -334,7 +332,9 @@ add_library(draw_ops STATIC
   src/cutlass_gemm.cu
   third_party/c10-alloc/CUDACachingAllocator.cpp
   third_party/c10-alloc/CUDAAllocatorConfig.cpp
-  third_party/c10-alloc/CUDAMallocAsyncAllocator.cpp)
+  third_party/c10-alloc/CUDAMallocAsyncAllocator.cpp
+  third_party/c10-alloc/c10_link_shim.cpp
+  third_party/draw-gen/generator.cpp)
 add_dependencies(draw_ops kitchen_sage flash_attn mem_eff)
 set_target_properties(draw_ops PROPERTIES CUDA_ARCHITECTURES "61;89")
 # cutlass_gemm.cu instantiates only the sm80-path int8 kernels sm89 runs; building
@@ -366,30 +366,35 @@ else()
   set_source_files_properties(src/rng.cpp PROPERTIES
     INCLUDE_DIRECTORIES "${CMAKE_SOURCE_DIR}/third_party/avx-mathfun")
 endif()
-# The vendored c10 allocator (de-libtorch round 11): the two upstream .cpp
-# files plus src/backend_cuda.cpp (their only in-tree consumer) see the vendored
-# headers, which shadow nothing - <c10/cuda/CUDACachingAllocator.h> keeps
-# resolving to libtorch's (backend_cuda.cpp cross-drains the .so's pool through it).
-# Compile coupling = the project toolchain (gcc 11.4, C++20) against the
-# libtorch 2.14.0 headers the pin already fixes; allocator code is not a
-# bit-level kernel, so SASS parity does not apply.
-set_source_files_properties(
-  src/backend_cuda.cpp
-  third_party/c10-alloc/CUDACachingAllocator.cpp
-  third_party/c10-alloc/CUDAAllocatorConfig.cpp
-  third_party/c10-alloc/CUDAMallocAsyncAllocator.cpp
+# The vendored c10 allocator (de-libtorch round 11): the upstream .cpp files
+# see the vendored header tree (their includes were rewritten to the flat
+# self-closure headers; the flat headers in turn include <c10/...>, resolving
+# into third_party/c10-alloc/include on draw_ops' PUBLIC path).
+# Compile coupling = the project toolchain (gcc 11.4, C++20); allocator code is
+# not a bit-level kernel, so SASS parity does not apply. backend_cuda.cpp keeps
+# the flat-dir include (the draw::cudapool header the vendored .cpp files share).
+set_source_files_properties(src/backend_cuda.cpp
   PROPERTIES INCLUDE_DIRECTORIES "${CMAKE_SOURCE_DIR}/third_party/c10-alloc")
 target_include_directories(draw_ops PUBLIC
   ${CMAKE_SOURCE_DIR}/third_party/cutlass/include
   ${CMAKE_SOURCE_DIR}/third_party/cutlass_extensions
   ${CUDAToolkit_INCLUDE_DIRS}
-  ${TORCH_INCLUDE_DIRS})
-# The family headers still speak at::Tensor (the direct-connection internals);
-# the torch link moved here from draw_base, which is torch-free since the fat
-# Tensor replaced its ATen shim.
-target_link_libraries(draw_ops PUBLIC ${TORCH_LIBRARIES})
-target_link_libraries(draw_ops PUBLIC draw_base ${KITCHEN_ARCHIVE} ${FLASH_ARCHIVE} ${MEMEFF_ARCHIVE} CUDA::cublas CUDA::cublasLt
-  ${CMAKE_SOURCE_DIR}/third_party/libtorch/lib/libcudnn.so.9)
+  ${CMAKE_SOURCE_DIR}/third_party/c10-alloc/include
+  ${CMAKE_SOURCE_DIR}/third_party/draw-gen)
+# The libtorch link is gone (the closing round): every c10 name resolves to the
+# vendored verbatim header tree plus c10_link_shim.cpp's in-tree definitions of
+# the out-of-line symbols the pool and the flash/mem_eff kernel objects used to
+# pull from libc10.so/libc10_cuda.so. libcudnn comes from the system install
+# (the same 9.26 engine libraries the bundled stub re-exports - one engine
+# library for the cudnn SDPA direct connection, see AGENTS.md).
+find_library(CUDNN_LIBRARY NAMES libcudnn.so.9 cudnn
+  HINTS "${CUDNN_INCLUDE_DIR}/../lib" ENV{CUDNN_HOME}
+  PATHS /usr/lib/x86_64-linux-gnu /usr/local/cuda/lib64)
+if(NOT CUDNN_LIBRARY)
+  message(FATAL_ERROR "libcudnn not found for the cudnn SDPA direct connection")
+endif()
+target_link_libraries(draw_ops PUBLIC draw_base ${KITCHEN_ARCHIVE} ${FLASH_ARCHIVE} ${MEMEFF_ARCHIVE} CUDA::cublas CUDA::cublasLt CUDA::nvrtc
+  ${CUDNN_LIBRARY})
 
 # L2: shared model towers - the Qwen3-VL TE (qwen + flux3 families) and the vision
 # tower (qwen i2i + the O1 ref path), plus the prompt-template/tokenization glue both
@@ -452,14 +457,15 @@ add_executable(draw src/main.cpp)
 target_link_libraries(draw PRIVATE draw_pipe)
 # Op-level microbench for the fused kernels (round 12); not installed, dev tool.
 add_executable(bench_ops tools/bench/bench_ops.cpp)
-target_link_libraries(bench_ops PRIVATE draw_ops)
+target_include_directories(bench_ops PRIVATE ${TORCH_INCLUDE_DIRS})
+target_link_libraries(bench_ops PRIVATE draw_ops ${TORCH_LIBRARIES})
 
-# Single-directory distribution: the binaries find libtorch's .so next to them or
-# in the vendored tree, without LD_LIBRARY_PATH in the user's shell.
+# Single-directory distribution: $ORIGIN covers the vendored cudnn-adjacent
+# libs; there is no libtorch .so to find anymore.
 if(NOT WIN32)
   set_target_properties(draw PROPERTIES
-    BUILD_RPATH "${TORCH_LIBRARY_DIR};$ORIGIN;$ORIGIN/lib"
-    INSTALL_RPATH "$ORIGIN;$ORIGIN/lib;$ORIGIN/../third_party/libtorch/lib")
+    BUILD_RPATH "$ORIGIN;$ORIGIN/lib"
+    INSTALL_RPATH "$ORIGIN;$ORIGIN/lib")
 endif()
 
 enable_testing()
@@ -499,11 +505,17 @@ set(DRAW_CPU_TESTS test_cli test_tokenizer test_safetensors test_dit_mask)
 foreach(test_src ${DRAW_TEST_SRC})
   get_filename_component(test_name ${test_src} NAME_WE)
   add_executable(${test_name} ${test_src})
+  # Tests keep the libtorch link (the A/B reference facility): the ATen-typed
+  # fixtures and the at:: comparisons live only on this side of the boundary.
+  # The torch libs come LAST - the ld order that resolves the vendored shim's
+  # c10 symbols against the .so's own exports.
+  target_include_directories(${test_name} PRIVATE ${TORCH_INCLUDE_DIRS})
   if(DEFINED TEST_LINKS_${test_name})
     target_link_libraries(${test_name} PRIVATE ${TEST_LINKS_${test_name}})
   else()
     target_link_libraries(${test_name} PRIVATE draw_pipe)
   endif()
+  target_link_libraries(${test_name} PRIVATE ${TORCH_LIBRARIES})
   add_test(NAME ${test_name} COMMAND ${test_name})
   set_tests_properties(${test_name} PROPERTIES WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
   # DRAW_FIXTURE_DIR deliberately unset here: the Makefile gates pin it to

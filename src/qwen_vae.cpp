@@ -1,5 +1,6 @@
 // Ported from ComfyUI comfy/ldm/wan/vae2_2.py + comfy/ldm/wan/vae.py (GPL-3.0).
 #include "qwen_vae.h"
+#include "upsample.h"
 
 #include <algorithm>
 #include <stdexcept>
@@ -263,7 +264,7 @@ Tensor VAE::dec_resample_chain(const UpGroup &g, const Tensor &r4, const std::st
   // p is the resample Sequential's name (e.g. …upsamples.3.resample); children are .0/.1:
   // nearest-exact 2x by OUTPUT SIZE, then 3x3 pad 1.
   emit(sink, "in:" + p + ".0", r4);
-  Tensor u = up_nearest_exact2d(r4, IntArrayRef(std::vector<int64_t>{r4.size(2) * 2, r4.size(3) * 2}));
+  Tensor u = famups::up_nearest_exact2d(r4, IntArrayRef(std::vector<int64_t>{r4.size(2) * 2, r4.size(3) * 2}));
   emit(sink, p + ".0", u);
   emit(sink, "in:" + p + ".1", u);
   Tensor y = conv(g.resample, u, 1);

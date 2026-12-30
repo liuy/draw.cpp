@@ -1,6 +1,10 @@
 // Ported from ComfyUI comfy/text_encoders/qwen35.py:460-694, qwen_vl.py:9-114 and
 // qwen3vl.py:25-67 (GPL-3.0). Line references point at those files unless noted.
 #include "vision.h"
+#include "sdpa_memeff.h"
+#include "conv.h"
+#include "sdpa_flash.h"
+#include "upsample.h"
 
 #include "elt.h"
 #include "copy.h"
@@ -41,7 +45,15 @@ void vision_dbg(const std::string &name, const Tensor &t) {
 // on the CPU - CUDA's pow kernel rounds the last ulp differently, and the error grows
 // through the freq table into every block's rope (3.8e-6 on the matrix, 2e-5 by mid).
 Tensor powf_table(float base, const Tensor &exponent) {
-  return 1.0 / pow(base, exponent);
+  const Tensor p = pow(base, exponent);
+  if (std::getenv("DRAW_O1_BISECT") != nullptr) {
+    static int dumped = 0;
+    if (dumped < 1) {
+      vision_dbg("powprobe_base_result", p);
+      dumped++;
+    }
+  }
+  return 1.0 / p;
 }
 
 }  // namespace
@@ -85,7 +97,7 @@ std::pair<Tensor, Tensor> vision_preprocess(const Tensor &image,
   Tensor img = image.slice(0, 0, 1).permute({0, 3, 1, 2}).squeeze(0);  // (3, H, W)
   if (h_bar != height || w_bar != width) {
     // :48-53: bilinear, align_corners=False.
-    img = up_bilinear2d(img.unsqueeze(0), {h_bar, w_bar}).squeeze(0);
+    img = famups::up_bilinear2d(img.unsqueeze(0), {h_bar, w_bar}).squeeze(0);
   }
   Tensor normalized = (img - mean) / std;  // :54-56, broadcast over H, W
   const int64_t grid_h = h_bar / cfg.patch_size, grid_w = w_bar / cfg.patch_size;
@@ -281,7 +293,16 @@ VisionOutput Qwen3VLVisionModel::forward(const Tensor &patches, const Tensor &gr
       powf_table(10000.0f, arange(0, static_cast<int64_t>(rope_dim), 2,
                                   TensorOptions().dtype_(DType::Float)) /
                                static_cast<double>(rope_dim));
-  Tensor freqs = fam::mul_outer(arange(static_cast<int64_t>(max_hw), f32), inv_freq.to(x.device()));  // (max_hw, rope_dim/2)
+  Tensor arange_probe = arange(static_cast<int64_t>(max_hw), f32);
+  vision_dbg("vit_probe_arange24", arange_probe);
+  vision_dbg("vit_probe_invfreq", inv_freq);
+  vision_dbg("vit_probe_powexp", arange(0, static_cast<int64_t>(rope_dim), 2,
+                                  TensorOptions().dtype_(DType::Float)) /
+                               static_cast<double>(rope_dim));
+  vision_dbg("vit_probe_powbase", pow(10000.0, arange(0, static_cast<int64_t>(rope_dim), 2,
+                                  TensorOptions().dtype_(DType::Float)) /
+                               static_cast<double>(rope_dim)));
+  Tensor freqs = fam::mul_outer(arange_probe, inv_freq.to(x.device()));  // (max_hw, rope_dim/2)
   // freq_table[pos_ids] with pos_ids (tokens, 2) = (row, col): (tokens, 2, 18), then the
   // per-axis halves are concatenated by flatten(1).
   Tensor embeds =
@@ -315,14 +336,29 @@ VisionOutput Qwen3VLVisionModel::forward(const Tensor &patches, const Tensor &gr
       Tensor tt = t.unflatten(-1, {2, sin_half});                       // (T, H, 2, D/2)
       Tensor diag = matrix.diagonal(0, -2, -1).movedim(-1, -2);        // (T, 1, D/2, 2)
       Tensor o2 = tt * diag;
+      if (i == 0) {
+        vision_dbg("vit_probe_matrix", matrix);
+        vision_dbg("vit_probe_cos", cos);
+        vision_dbg("vit_probe_embeds", embeds);
+        vision_dbg("vit_probe_freqs", freqs);
+        vision_dbg("vit_probe_o2", o2);
+        vision_dbg("vit_probe_diag", diag);
+        vision_dbg("vit_probe_mcol", matrix.select(-2, 0).select(-1, 1));
+        vision_dbg("vit_probe_t1", t.slice(-1, sin_half, t.size(-1)));
+      }
       o2.select(-2, 0).addcmul_(t.slice(-1, sin_half, t.size(-1)),
                                 matrix.select(-2, 0).select(-1, 1));
+      if (i == 0) vision_dbg("vit_probe_o2_a", o2);
       o2.select(-2, 1).addcmul_(t.slice(-1, 0, sin_half),
                                 matrix.select(-2, 1).select(-1, 0));
+      if (i == 0) vision_dbg("vit_probe_o2_b", o2);
       return o2.reshape(t.sizes()).to(t.scalar_type());
     };
+    if (i == 0) vision_dbg("vit_probe_b0_q_pre", q);
     q = split_half(q);
+    if (i == 0) vision_dbg("vit_probe_b0_q_rope", q);
     k = split_half(k);
+    if (i == 0) vision_dbg("vit_probe_b0_k_rope", k);
     // VisionAttention (:516-531): SDPA per cu_seqlens window, heads first, no mask.
     // (cu_seqlens counts are small; the int truncation below is a lint-noise cast.)
     // SDPA hands back (1, heads, tokens, dim); the heads axis comes back before the
@@ -331,9 +367,16 @@ VisionOutput Qwen3VLVisionModel::forward(const Tensor &patches, const Tensor &gr
     // claim them, head_dim 72 riding the hdim96 file); the TE tower's fp32 calls are
     // the mem_efficient family (the f32 rf kernel; both wrappers own their
     // comfy.ops branch and stand down for anything outside their claim).
+    if (i == 0) {
+      vision_dbg("vit_probe_b0_norm0", x);
+      vision_dbg("vit_probe_b0_h", h);
+      vision_dbg("vit_probe_b0_qkv", qkv);
+    }
+
     Tensor qs = q.transpose(0, 1).unsqueeze(0);
     Tensor ks = k.transpose(0, 1).unsqueeze(0);
     Tensor vs = v.transpose(0, 1).unsqueeze(0);
+    vision_dbg("vit_probe_qs", qs);
     Tensor o = q.scalar_type() == DType::Float
                        ? sdpa_memeff(qs, ks, vs, std::nullopt, 0.0, false, std::nullopt, false)
                        : sdpa_flash(qs, ks, vs, 0.0, false, std::nullopt, false);

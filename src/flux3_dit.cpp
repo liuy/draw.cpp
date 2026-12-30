@@ -8,7 +8,17 @@
 
 #include <nlohmann/json.hpp>
 
-#include "compat.h"
+#include <stdexcept>
+#include <string>
+
+#include "kitchen_attn.h"
+#include "sdpa_flash.h"
+// The ATen TORCH_CHECK spelling the reference code paths keep: same message
+// text, a plain throw (the compat link is gone).
+#define TORCH_CHECK(cond, ...) \
+  do { \
+    if (!(cond)) throw std::runtime_error(std::string(__VA_ARGS__)); \
+  } while (0)
 
 namespace draw {
 namespace {
@@ -25,7 +35,7 @@ void dbg(const std::string &name, const Tensor &t) {
   static int forwards = -1;
   if (bisect_dir() == nullptr) return;
   if (name == "dbg_forward_start") forwards++;
-  if (forwards != 0) return;
+  if (forwards > 0) return;
   // bf16 stays bf16: the values are bf16 already, the python probe compares in fp32.
   save_safetensors(std::string(bisect_dir()) + "/" + name + ".safetensors",
                    {{name, t.cpu().contiguous()}});
@@ -112,7 +122,7 @@ Flux3DiT::Flux3DiT(const Flux3Config &config, Device device, const SafeFile &wei
                              static_cast<const char *>(blob.const_data_ptr()) + blob.numel());
       const nlohmann::json j = nlohmann::json::parse(conf);
       if (j.value("attention", "") == "comfy_kitchen_int8") {
-        TORCH_CHECK(kitchen_attention_available(),
+        TORCH_CHECK(kitchen_int8_attention_is_available(),
                     "checkpoint wants comfy_kitchen_int8 attention but it is unavailable");
         b.kitchen_attention = true;
       } else {
@@ -191,14 +201,17 @@ Tensor Flux3DiT::block_forward(
   Tensor k = parts[1].reshape({B, N, heads, hd});
   Tensor v = parts[2].reshape({B, N, heads, hd});
   Tensor mlp = block.mlp_in.forward(x_mod);
-  if (label == "dbg_image_b0") {
+  if (label.find("txt_b0") != std::string::npos || label == "dbg_image_b0") {
     dbg(label + ".x_mod", x_mod);
     dbg(label + ".qkv", qkv);
     dbg(label + ".mlp", mlp);
   }
 
   std::tie(q, k) = rms_rope(q, k, pe, block.norm_q, block.norm_k, config_.eps);
-  if (label == "dbg_image_b0") {
+  if (label.find("txt_b0") != std::string::npos)
+    save_safetensors("/tmp/f3_probe_" + std::string("ours") + "/q_rope.safetensors",
+                     {{"q", q.cpu().contiguous()}});
+  if (label.find("txt_b0") != std::string::npos || label == "dbg_image_b0") {
     dbg(label + ".q_rope", q);
     dbg(label + ".k_rope", k);
   }
@@ -222,7 +235,7 @@ Tensor Flux3DiT::block_forward(
     merged = o.permute({0, 2, 1, 3}).reshape({B, N, int64_t{heads} * hd});
   }
   Tensor out = block.attn_out.forward(merged);
-  if (label == "dbg_image_b0") {
+  if (label.find("txt_b0") != std::string::npos || label == "dbg_image_b0") {
     dbg(label + ".attn", merged);
     dbg(label + ".attn_out", out);
   }
@@ -231,7 +244,7 @@ Tensor Flux3DiT::block_forward(
   // addcmul(attn_out, swiglu_out, 1) in bf16, one rounding on the product.
   Tensor mlp_act = block.mlp_out.forward_swiglu(mlp);
   out = addcmul(out, mlp_act, ones_like(out.slice(-1, 0, 1)));
-  if (label == "dbg_image_b0") {
+  if (label.find("txt_b0") != std::string::npos || label == "dbg_image_b0") {
     dbg(label + ".mlp_act", mlp_act);
     dbg(label + ".out_total", out);
   }
@@ -258,16 +271,19 @@ Tensor Flux3DiT::preprocess_txt(const Tensor &context) const {
 Tensor Flux3DiT::txt_stream(const Tensor &context, const Tensor &vec0) const {
   // model.py:187-202: txt_in GEMM then the 5 txt blocks under the stream's modulation.
   Tensor txt = linear(context, txt_in_w_);
-  dbg("dbg_txt_in", txt);
+  save_safetensors("/tmp/f3_probe/txt_in.safetensors", {{"x", txt.cpu().contiguous()}});
   const auto [t_shift, t_scale, t_gate] = mod3(early_txt_, vec0);
+  save_safetensors("/tmp/f3_probe/mod3.safetensors",
+                   {{"s", t_scale.cpu().contiguous()}, {"g", t_gate.cpu().contiguous()}});
   Tensor ids = text_ids(txt.size(1));
-  dbg("dbg_txt_ids", ids);
   Tensor pe = rope(ids);
+  save_safetensors("/tmp/f3_probe/pe.safetensors", {{"pe", pe.cpu().contiguous()}});
   const std::vector<std::tuple<int64_t, int64_t, Tensor, Tensor, Tensor>> spans{
       {0, txt.size(1), t_shift, t_scale, t_gate}};
   for (size_t bi = 0; bi < txt_blocks_.size(); bi++) {
     txt = block_forward(txt_blocks_[bi], txt, pe, spans,
                         "dbg_txt_b" + std::to_string(bi));
+    if (bi == 0) save_safetensors("/tmp/f3_probe/b0.safetensors", {{"b0", txt.cpu().contiguous()}});
   }
   return txt;
 }

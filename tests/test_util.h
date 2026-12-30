@@ -12,7 +12,7 @@
 #include <torch/torch.h>
 #include <nlohmann/json.hpp>
 
-#include "compat.h"
+#include "aten_compat.h"
 #include "aten_bridge.h"
 
 // c10's logging headers define CHECK(cond) as an aborting FATAL_IF, which shadows doctest's

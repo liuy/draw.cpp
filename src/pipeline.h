@@ -7,7 +7,7 @@
 #include <utility>
 #include <vector>
 
-#include <torch/torch.h>
+#include "tensor.h"
 
 #include "draw_core/pipeline_flux3.h"
 #include "draw_core/sampler.h"

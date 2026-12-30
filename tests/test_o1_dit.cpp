@@ -154,6 +154,55 @@ TEST_CASE("the normal scheduler sigmas match the reference schedule bitwise") {
   }
 }
 
+TEST_CASE("the o1 TE rope injection is bitwise the ATen chain at the DiT shapes") {
+  at::manual_seed(9);
+  const auto bf = at::TensorOptions().dtype(at::kBFloat16).device(at::kCUDA);
+  const int64_t heads = 8, seq = 1055, dim = 128, half = dim / 2;
+  at::Tensor x = at::randn({1, heads, seq, dim}, bf);
+  // The rope matrix exactly as te_rope_matrix builds it (from float tables).
+  at::Tensor cos = at::randn({1, seq, dim}, at::TensorOptions().dtype(at::kFloat).device(at::kCUDA));
+  at::Tensor sin = at::randn({1, seq, half}, cos.options());
+  at::Tensor neg_sin = -sin;
+  at::Tensor matrix = at::stack({cos.slice(-1, 0, half), neg_sin, sin,
+                                 cos.slice(-1, half, dim)}, -1)
+                          .reshape({1, seq, half, 2, 2})
+                          .to(at::kBFloat16);
+  // The ATen reference chain (te.cpp's own walk spelled in ATen).
+  at::Tensor diagonal = matrix.diagonal(0, -2, -1).movedim(-1, -2);
+  at::Tensor want = x.unflatten(-1, {2, half}) * diagonal;
+  want.select(-2, 0).addcmul_(x.slice(-1, half, dim), matrix.select(-2, 0).select(-1, 1));
+  want.select(-2, 1).addcmul_(x.slice(-1, 0, half), matrix.select(-2, 1).select(-1, 0));
+  const at::Tensor want_merged = want.reshape(x.sizes());  // the function's (..., 128) form
+  at::Tensor got = draw::te_apply_rope_split_half1(x, matrix);
+  CHECK(at::equal(got, want_merged));
+  // Bisect: the diagonal mul, then each injection, one own op at a time.
+  draw::Tensor dx = drawtest::D(x);
+  draw::Tensor dmatrix = drawtest::D(matrix);
+  draw::Tensor ddiag = dmatrix.diagonal(0, -2, -1).movedim(-1, -2);
+  draw::Tensor dmul = dx.unflatten(-1, {2, half}) * ddiag;
+  at::Tensor want_mul = x.unflatten(-1, {2, half}) * diagonal;
+  CHECK(at::equal(drawtest::A(dmul), want_mul));
+  dmul.select(-2, 0).addcmul_(dx.slice(-1, half, dim), dmatrix.select(-2, 0).select(-1, 1));
+  {
+    at::Tensor want1 = x.unflatten(-1, {2, half}) * diagonal;
+    want1.select(-2, 0).addcmul_(x.slice(-1, half, dim), matrix.select(-2, 0).select(-1, 1));
+    CHECK(at::equal(drawtest::A(dmul), want1));
+  }
+  dmul.select(-2, 1).addcmul_(dx.slice(-1, 0, half), dmatrix.select(-2, 1).select(-1, 0));
+  CHECK(at::equal(drawtest::A(dmul), want));
+  // All-contiguous form-4 (no staging): isolates the kernel from the staging.
+  {
+    at::Tensor self_c = at::randn({1, 8, seq, 64}, bf);
+    at::Tensor t1_c = at::randn({1, 8, seq, 64}, bf);
+    at::Tensor t2_c = at::randn({1, seq, 64}, bf);
+    at::Tensor want_c = self_c.clone();
+    want_c.addcmul_(t1_c, t2_c);
+    draw::Tensor dself_c = drawtest::D(self_c);
+    dself_c.addcmul_(drawtest::D(t1_c), drawtest::D(t2_c));
+    CHECK(at::equal(drawtest::A(dself_c), want_c));
+  }
+}
+
 TEST_CASE("one cold DiT forward matches ComfyUI's step capture bitwise and fills the KV cache") {
   const nlohmann::json meta = drawtest::load_json("hidream_o1/tokens.json");
   const int64_t size = meta["size"].get<int64_t>();

@@ -43,6 +43,12 @@ Tensor clamp_t(const Tensor &x, const Tensor &lo, const Tensor &hi);
 
 /** where(mask, a, b) for the o1 <|tms|> injection form. */
 Tensor where(const Tensor &mask, const Tensor &broadcast_a, const Tensor &b);
+/** at::broadcast_shapes for the right-aligned two-operand form: dims agree or
+ *  either side is 1 (or missing). Returns the common shape, or nullopt. */
+std::optional<std::vector<int64_t>> bcast_shape(const Tensor &a, const Tensor &b);
+/** bcast_shape materialization: expand + contiguous (identity when the sizes
+ *  already match). */
+Tensor bcast_materialize(const Tensor &t, const std::vector<int64_t> &shape);
 
 // -- the closing round's extension ------------------------------------------
 
@@ -50,6 +56,9 @@ enum class UOp { Cos, Sin, Exp, Sqrt, Rsqrt, Abs, Neg, Round, Floor };
 Tensor unary(const Tensor &x, UOp op);
 
 enum class SOp { Add, Sub, Mul, Div, Rsub, ClampMin, ClampMax, Eq, Pow, Rdiv, PowSB };
+/** The generic-kernel dtype code (4=f32, 6=f64, 8=bf16, 9=f16, 3=i64, 2=i32);
+ *  -1 for the unclaimed widths. */
+int dtype_code(DType t);
 // The enum values ARE the draw_ew_scalar kernel op codes (kEltAdd..kEltPowSB in
 // kernels.cu) - keep the two tables in lockstep.
 Tensor scalar_op(const Tensor &x, double s, SOp op);

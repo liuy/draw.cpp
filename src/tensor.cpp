@@ -15,6 +15,21 @@
 
 namespace draw {
 
+// The backend registration slot: draw_base carries no CUDA dependency, so the
+// concrete TensorBackend installs itself from backend_cuda.cpp's static init.
+// A CPU-only link (tokenizer, safetensors, CLI) never extracts that object and
+// tb() fails loudly if anything reaches for a GPU walk without one.
+namespace {
+TensorBackend *g_backend = nullptr;
+}  // namespace
+void register_backend(TensorBackend *backend) { g_backend = backend; }
+TensorBackend &tb() {
+  if (g_backend == nullptr) {
+    throw std::runtime_error("tb: no backend registered (CUDA backend not linked/initialized)");
+  }
+  return *g_backend;
+}
+
 size_t element_size(DType t) {
   switch (t) {
     case DType::Byte:
@@ -563,7 +578,10 @@ Tensor Tensor::expand(const IntArrayRef &sizes) const {
         continue;
       }
       if (sizes_[static_cast<size_t>(j)] != 1) {
-        throw std::runtime_error("expand: the expanded size must match the existing one");
+        throw std::runtime_error("expand: the expanded size must match the existing one (src " +
+                                 std::to_string(sizes_[static_cast<size_t>(j)]) + " vs " +
+                                 std::to_string(target) + " at src dim " +
+                                 std::to_string(j) + ")");
       }
     }
     out.sizes_[static_cast<size_t>(i)] = target;
@@ -670,8 +688,43 @@ bool Tensor::is_contiguous(std::optional<MemoryFormat> mf) const {
   return true;
 }
 
+MemoryFormat Tensor::suggest_memory_format() const {
+  // TensorImpl.cpp verbatim: dense non-overlapping only; exact CL/CL3d
+  // strides otherwise fall to Contiguous.
+  if (!defined() || !is_non_overlapping_and_dense()) return MemoryFormat::Contiguous;
+  if (is_contiguous(MemoryFormat::Contiguous)) return MemoryFormat::Contiguous;
+  if (is_contiguous(MemoryFormat::ChannelsLast)) return MemoryFormat::ChannelsLast;
+  if (is_contiguous(MemoryFormat::ChannelsLast3d)) return MemoryFormat::ChannelsLast3d;
+  return MemoryFormat::Contiguous;
+}
+
+bool Tensor::is_non_overlapping_and_dense() const {
+  // Contiguity.h _compute_non_overlapping_and_dense verbatim: sort dims by
+  // stride (size<2 dims last), then the stride chain must tile [0, numel).
+  const int64_t n = dim();
+  if (numel() == 0) return true;
+  if (n == 1) return sizes_[0] < 2 || strides_[0] == 1;
+  std::vector<int64_t> perm(static_cast<size_t>(n));
+  for (int64_t i = 0; i < n; i++) perm[static_cast<size_t>(i)] = i;
+  std::sort(perm.begin(), perm.end(), [&](int64_t a, int64_t b) {
+    if (sizes_[static_cast<size_t>(a)] < 2) return false;
+    if (sizes_[static_cast<size_t>(b)] < 2) return true;
+    return strides_[static_cast<size_t>(a)] < strides_[static_cast<size_t>(b)];
+  });
+  int64_t require_stride = 1;
+  for (int64_t i = 0; i < n; i++) {
+    const int64_t size_perm_i = sizes_[static_cast<size_t>(perm[static_cast<size_t>(i)])];
+    if (size_perm_i < 2) return true;
+    if (strides_[static_cast<size_t>(perm[static_cast<size_t>(i)])] != require_stride) {
+      return false;
+    }
+    require_stride *= size_perm_i;
+  }
+  return true;
+}
+
 Tensor Tensor::contiguous(std::optional<MemoryFormat> mf) const {
-  // ATen's default argument is MemoryFormat::Contiguous - a materializing
+  // The default argument is MemoryFormat::Contiguous - a materializing
   // contiguous() never preserves the input's dense-but-transposed layout
   // (clone(Preserve) would keep the strides and the caller's .view would
   // still fail).
@@ -875,6 +928,7 @@ Tensor sin(const Tensor &x) { return tb().sin(x); }
 Tensor exp(const Tensor &x) { return tb().exp(x); }
 Tensor sqrt(const Tensor &x) { return tb().sqrt(x); }
 Tensor rsqrt(const Tensor &x) { return tb().rsqrt(x); }
+Tensor abs(const Tensor &x) { return tb().abs(x); }
 Tensor round(const Tensor &x) { return tb().round(x); }
 Tensor floor(const Tensor &x) { return tb().floor(x); }
 Tensor pow(const Tensor &base, const Tensor &exponent) { return tb().pow_tt(base, exponent); }
@@ -912,22 +966,10 @@ Tensor batch_norm_eval(const Tensor &x, const Tensor &mean, const Tensor &var, d
   return tb().batch_norm_eval(x, mean, var, eps);
 }
 
+
 namespace {
 std::vector<int64_t> one(int64_t v) { return {v}; }
 }  // namespace
-Tensor conv2d(const Tensor &x, const Tensor &w, const std::optional<Tensor> &bias,
-              const IntArrayRef &stride, const IntArrayRef &padding, const IntArrayRef &dilation,
-              int64_t groups) {
-  return tb().conv2d(x, w, bias.value_or(Tensor()), bias.has_value(), stride, padding,
-                     dilation, groups);
-}
-Tensor conv3d(const Tensor &x, const Tensor &w, const std::optional<Tensor> &bias,
-              const IntArrayRef &stride, const IntArrayRef &padding, const IntArrayRef &dilation,
-              int64_t groups) {
-  return tb().conv3d(x, w, bias.value_or(Tensor()), bias.has_value(), stride, padding,
-                     dilation, groups);
-}
-
 // Fused-kernel hosts that compose other ops host-side (ops.cpp semantics).
 // flux/layers.py:29-48 (the ops.cpp body, host composition of flat ops).
 Tensor timestep_embedding(const Tensor &t, int dim, double max_period, double time_factor) {

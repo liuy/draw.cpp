@@ -93,8 +93,11 @@ Tensor kitchen_group_norm_silu_pad3d(const Tensor &x_in, const Tensor &weight_in
                    .reshape({num_groups * cpg})
                    .to(x.device());
   Tensor weight_f32 = weight.to(DType::Float).contiguous();
-  Tensor rep_mean = index_select(stats_in.select(-1, 0), 1, idx);
-  Tensor rep_rstd = index_select(stats_in.select(-1, 1), 1, idx);
+  // The select columns ride the channels-last-3d stats layout: a strided view
+  // the gather claim can't take directly, so the columns materialize first -
+  // a value-neutral byte move (gather semantics don't read the source layout).
+  Tensor rep_mean = index_select(stats_in.select(-1, 0).contiguous(), 1, idx);
+  Tensor rep_rstd = index_select(stats_in.select(-1, 1).contiguous(), 1, idx);
   // group_norm_pad3d.py:52-53: scale = rstd.broadcast * weight; shift =
   // -mean.broadcast * SCALE (not weight - the scale factor carries the rstd).
   Tensor scale = fam::mul_col_bc(rep_rstd, weight_f32);

@@ -332,6 +332,51 @@ struct NormTwoOpsBF16 {
     return warp_shfl_down_f(acc, offset);
   }
 };
+// MinMaxOps<scalar_t, scalar_t, int32_t> verbatim (SharedReduceOps.h): the
+// aminmax accumulator pair with the explicit NaN propagation (a NaN on either
+// side wins the selection before any compare). The identifier is ATen's
+// pair(numeric_limits::upper_bound(), lower_bound()) = (+inf, -inf).
+struct MinMaxAcc {
+  float mn;
+  float mx;
+};
+__device__ __forceinline__ MinMaxAcc minmax_combine(MinMaxAcc a, MinMaxAcc b) {
+  const float min_val = (isnan(a.mn) || a.mn < b.mn) ? a.mn : b.mn;
+  const float max_val = (isnan(a.mx) || a.mx > b.mx) ? a.mx : b.mx;
+  return {min_val, max_val};
+}
+struct MinMaxOpsF {
+  __device__ MinMaxAcc ident() const { return {__int_as_float(0x7f800000), __int_as_float(0xff800000)}; }
+  __device__ MinMaxAcc reduce(MinMaxAcc acc, float data) const {
+    return minmax_combine(acc, {data, data});
+  }
+  __device__ MinMaxAcc combine(MinMaxAcc a, MinMaxAcc b) const { return minmax_combine(a, b); }
+  __device__ void project(MinMaxAcc acc, float *res0, float *res1) const {
+    *res0 = acc.mn;
+    *res1 = acc.mx;
+  }
+  __device__ MinMaxAcc warp_shfl_down(MinMaxAcc acc, int offset) const {
+    return {warp_shfl_down_f(acc.mn, offset), warp_shfl_down_f(acc.mx, offset)};
+  }
+};
+// The bf16 arm: elements widen exactly to the fp32 accumulator before the
+// selection (min/max of exactly-widened values equals the widened winner, so
+// the fp32 result is ATen's bf16 accumulate verbatim).
+struct MinMaxOpsBF16 {
+  __device__ MinMaxAcc ident() const { return {__int_as_float(0x7f800000), __int_as_float(0xff800000)}; }
+  __device__ MinMaxAcc reduce(MinMaxAcc acc, __nv_bfloat16 data) const {
+    const float f = __bfloat162float(data);
+    return minmax_combine(acc, {f, f});
+  }
+  __device__ MinMaxAcc combine(MinMaxAcc a, MinMaxAcc b) const { return minmax_combine(a, b); }
+  __device__ void project(MinMaxAcc acc, float *res0, float *res1) const {
+    *res0 = acc.mn;
+    *res1 = acc.mx;
+  }
+  __device__ MinMaxAcc warp_shfl_down(MinMaxAcc acc, int offset) const {
+    return {warp_shfl_down_f(acc.mn, offset), warp_shfl_down_f(acc.mx, offset)};
+  }
+};
 
 template <typename T>
 struct Vec1 {
@@ -890,6 +935,24 @@ void draw_reduce_norm2(const void *in, void *out, int elem_size, int64_t C, int6
     ReduceConfig config = set_reduce_config<4>(4, M, C, Layout::Norm);
     launch<float, float, float, NormTwoOpsF, 4, 4>(config, in, static_cast<char *>(out), nullptr,
                                                    row_stride_elems, 1, NormTwoOpsF{}, stream);
+  }
+}
+// ATen's aminmax over the last (contiguous) dim: gpu_reduce_kernel defaults
+// vt0=4 / input_vec_size=4; the fp32 out pair is dst0=mn dst1=mx (ATen's
+// thrust::pair order). element_size_bytes = sizeof(MinMaxAcc) = 8.
+void draw_reduce_aminmax_lastdim(const void *in, void *mn, void *mx, int64_t rows, int64_t m,
+                                 int elem_size, cudaStream_t stream) {
+  if (elem_size == 4) {
+    ReduceConfig config = set_reduce_config<4>(8, rows, m, Layout::Fastest);
+    launch<float, MinMaxAcc, float, MinMaxOpsF, 4, 4>(config, in, static_cast<char *>(mn),
+                                                      static_cast<char *>(mx), 1, 2, MinMaxOpsF{},
+                                                      stream);
+  } else {
+    ReduceConfig config = set_reduce_config<4>(8, rows, m, Layout::Fastest);
+    launch<__nv_bfloat16, MinMaxAcc, float, MinMaxOpsBF16, 4, 4>(config, in,
+                                                                 static_cast<char *>(mn),
+                                                                 static_cast<char *>(mx), 1, 2,
+                                                                 MinMaxOpsBF16{}, stream);
   }
 }
 

@@ -44,6 +44,10 @@ std::string weights_root(const std::string &models_dir) {
 Tensor flux3_lanczos(const Tensor &samples, int64_t width, int64_t height) {
   Tensor images = samples.dim() == 3 ? samples.unsqueeze(1) : samples;
   images = images.to(DeviceType::CPU).to(DType::Float);
+  // The callers hand sliced crops (the o1 ref chain's center crop): the family
+  // walk claims contiguous, and materializing the crop is a pure byte move
+  // (HEAD rode ATen's own fallback for the same layout).
+  images = images.contiguous();
   Tensor result = up_lanczos2d_aa(images, IntArrayRef(std::vector<int64_t>{height, width}));
   return result.clamp(0.0, 1.0).to(samples.device()).to(samples.scalar_type());
 }

@@ -1,57 +1,56 @@
-// Host side of the upsample gather family: guards, the escape hatch, routing
-// counters, and the ATen fallbacks. The walk below mirrors
-// upsample_nearest2d_out_cuda_template (UpSampleNearest2d.cu v2.14.0) line for
-// line - scale computation in float, the same-size shortcut, the
-// suggest_memory_format output allocation and the NHWC/NCHW path split - because
-// the values are pure gathers and only the layout and the index map carry bits.
+// Host side of the upsample gather family: routing counters and the claim
+// gates. The walk below mirrors upsample_nearest2d_out_cuda_template
+// (UpSampleNearest2d.cu v2.14.0) line for line - scale computation in float,
+// the same-size shortcut, the suggest_memory_format output allocation and the
+// NHWC/NCHW path split - because the values are pure gathers and only the
+// layout and the index map carry bits.
 #include "upsample.h"
-#include <ATen/cuda/CUDAContext.h>
+#include <cuda_runtime_api.h>
+#include <c10/cuda/CUDAStream.h>
 #include <cmath>
 #include <cstdlib>
-#include <vector>
 #include <numbers>
 #include <utility>
+#include <vector>
 #include "create.h"
 #include "kernels.h"
-namespace draw {
+namespace draw::famups {
 namespace {
-bool up_enabled() {
-  // Per-call read (the DRAW_* convention): the escape hatch must be flippable
-  // mid-process, which is how the A/B tests exercise both routes.
-  const char *flag = std::getenv("DRAW_OPS_UPSAMPLE");
-  return !(flag && *flag == '0');
-}
 UpsampleRouteStats &stats() {
   static UpsampleRouteStats s;
   return s;
 }
-cudaStream_t stream() { return at::cuda::getCurrentCUDAStream(); }
-bool up_dtype(const at::Tensor &x) {
+cudaStream_t stream() { return c10::cuda::getCurrentCUDAStream().stream(); }
+bool up_dtype(const Tensor &x) {
   const auto t = x.scalar_type();
-  return t == at::kBFloat16 || t == at::kHalf || t == at::kFloat;
+  return t == DType::BFloat16 || t == DType::Half || t == DType::Float;
 }
-int elem_size(const at::Tensor &x) {
-  return x.scalar_type() == at::kFloat ? 4 : 2;
+int elem_size(const Tensor &x) {
+  return x.scalar_type() == DType::Float ? 4 : 2;
 }
-at::Tensor nearest_fallback(const at::Tensor &input, at::IntArrayRef out_size, bool exact) {
-  return exact ? at::_upsample_nearest_exact2d(input, out_size, std::nullopt)
-               : at::upsample_nearest2d(input, out_size, std::nullopt);
-}
-at::Tensor nearest_impl(const at::Tensor &input, at::IntArrayRef out_size, bool exact) {
-  if (!up_enabled()) {
-    stats().fallback++;
-    return nearest_fallback(input, out_size, exact);
+std::string shape_str(const Tensor &t) {
+  std::string s;
+  for (int64_t i = 0; i < t.dim(); i++) {
+    s += (i ? "x" : "") + std::to_string(t.size(i));
   }
+  return s;
+}
+Tensor nearest_impl(const Tensor &input, const IntArrayRef &out_size, bool exact) {
   // The claim mirrors ATen's own preconditions (upsample_2d_common_check plus
-  // the int-safe dims the CUDA kernel indexes with); anything else hands the
-  // call to ATen, which raises the exact same errors it always did.
+  // the int-safe dims the CUDA kernel indexes with); anything else throws -
+  // there is no ATen route to hand it to.
   if (out_size.size() != 2 || !input.is_cuda() || !up_dtype(input) || input.dim() != 4 ||
       input.numel() == 0 || out_size[0] <= 0 || out_size[1] <= 0 ||
       input.size(2) > INT32_MAX || input.size(3) > INT32_MAX || out_size[0] > INT32_MAX ||
       out_size[1] > INT32_MAX || input.size(0) * input.size(1) > INT32_MAX ||
       out_size[0] * out_size[1] > INT32_MAX) {
-    stats().fallback++;
-    return nearest_fallback(input, out_size, exact);
+    const std::string out_desc = out_size.size() == 2
+                                     ? std::to_string(out_size[0]) + "x" +
+                                           std::to_string(out_size[1])
+                                     : std::to_string(out_size.size()) + "D";
+    throw std::runtime_error("up_nearest" + std::string(exact ? "_exact2d" : "2d") +
+                             ": unsupported form (input " + shape_str(input) + " out " +
+                             out_desc + ")");
   }
   (exact ? stats().nearest_exact : stats().nearest2d)++;
   const int64_t n = input.size(0), c = input.size(1);
@@ -61,23 +60,22 @@ at::Tensor nearest_impl(const at::Tensor &input, at::IntArrayRef out_size, bool 
   const float hscale = static_cast<float>(ih) / static_cast<float>(oh);
   const float wscale = static_cast<float>(iw) / static_cast<float>(ow);
   const auto mf = input.suggest_memory_format();
-  const at::Tensor output =
-      draw::create_empty({n, c, oh, ow}, input.options().memory_format(mf));
+  Tensor output = create_empty({n, c, oh, ow}, input.scalar_type(), input.device(), mf);
   if (input.sizes() == output.sizes()) {
     output.copy_(input);
     return output;
   }
-  if (mf == at::MemoryFormat::ChannelsLast && c >= 4 &&
-      output.is_contiguous(at::MemoryFormat::ChannelsLast)) {
-    const at::Tensor in = input.contiguous(at::MemoryFormat::ChannelsLast);
-    draw_upsample_nearest2d(in.const_data_ptr(), output.mutable_data_ptr(), c, ih, iw, oh, ow,
+  if (mf == MemoryFormat::ChannelsLast && c >= 4 &&
+      output.is_contiguous(MemoryFormat::ChannelsLast)) {
+    const Tensor in = input.contiguous(MemoryFormat::ChannelsLast);
+    draw_upsample_nearest2d(in.const_data_ptr(), output.data_ptr(), c, ih, iw, oh, ow,
                             hscale, wscale, exact ? 1 : 0, 1, elem_size(input), stream());
   } else {
-    at::Tensor output_c = output.is_contiguous()
-                              ? output
-                              : draw::create_empty(output.sizes(), output.options());
-    const at::Tensor in = input.contiguous();
-    draw_upsample_nearest2d(in.const_data_ptr(), output_c.mutable_data_ptr(), c, ih, iw, oh, ow,
+    Tensor output_c = output.is_contiguous()
+                          ? output
+                          : create_empty(output.sizes(), input.scalar_type(), input.device());
+    const Tensor in = input.contiguous();
+    draw_upsample_nearest2d(in.const_data_ptr(), output_c.data_ptr(), c, ih, iw, oh, ow,
                             hscale, wscale, exact ? 1 : 0, 0, elem_size(input), stream());
     if (!output.is_contiguous()) {
       output.copy_(output_c);
@@ -85,7 +83,6 @@ at::Tensor nearest_impl(const at::Tensor &input, at::IntArrayRef out_size, bool 
   }
   return output;
 }
-
 /** One 1-D axis of the aa weight tables (HelperInterpBase::
  *  _compute_indices_min_size_weights_aa + _compute_index_ranges_weights, float
  *  instantiation): center/invscale go through double literals and round once on
@@ -166,11 +163,6 @@ LanczosAxis lanczos_axis(int64_t in_size, int64_t out_size, float scale) {
   }
   return ax;
 }
-
-at::Tensor lanczos_fallback(const at::Tensor &input, at::IntArrayRef out_size) {
-  return at::_upsample_lanczos2d_aa(input, out_size, /*align_corners=*/false, std::nullopt);
-}
-
 /** One output pixel's tap sum, replicating the wheel's gcc-13 AVX2 loop
  *  shape bit for bit: the first product is a plain multiply, taps 1..K ride
  *  4-wide vector blocks whose products keep separate mul and add roundings
@@ -191,7 +183,7 @@ float window_sum(const float *s, const float *wt, int64_t n) {
 /** One separable pass over `in` -> `out`, interp along `dim` (UpSampleKernel.cpp
  *  interpolate_separable_1d / _zero_strides): per output index i a tap run of
  *  xsize weights from the precomputed tables, fp32 accumulate in tap order. */
-void lanczos_pass(const at::Tensor &in, const at::Tensor &out, int64_t in_d, int64_t out_d,
+void lanczos_pass(const Tensor &in, Tensor &out, int64_t in_d, int64_t out_d,
                   int64_t dim, const LanczosAxis &ax) {
   // in_d/out_d are the interp axis sizes; the planes keep the UNCHANGED dim
   // (ih for the horizontal pass, ow for the vertical one) on both sides.
@@ -200,7 +192,7 @@ void lanczos_pass(const at::Tensor &in, const at::Tensor &out, int64_t in_d, int
   const int64_t rows = horizontal ? in.size(2) : in.size(3);
   const int64_t in_w = in.size(3), out_w = out.size(3);
   const float *src = static_cast<const float *>(in.const_data_ptr());
-  float *dst = static_cast<float *>(out.mutable_data_ptr());
+  float *dst = static_cast<float *>(out.data_ptr());
   for (int64_t bc = 0; bc < b * c; bc++) {
     for (int64_t r = 0; r < rows; r++) {
       const float *line = horizontal ? src + (bc * in_d + r) * in_w
@@ -238,46 +230,158 @@ void lanczos_pass(const at::Tensor &in, const at::Tensor &out, int64_t in_d, int
   }
 }
 }  // namespace
-at::Tensor up_nearest_exact2d(const at::Tensor &input, at::IntArrayRef out_size) {
+Tensor up_nearest_exact2d(const Tensor &input, IntArrayRef out_size) {
   return nearest_impl(input, out_size, /*exact=*/true);
 }
-at::Tensor up_nearest2d(const at::Tensor &input, at::IntArrayRef out_size) {
+Tensor up_nearest2d(const Tensor &input, IntArrayRef out_size) {
   return nearest_impl(input, out_size, /*exact=*/false);
 }
-at::Tensor up_bicubic2d_identity(const at::Tensor &input, at::IntArrayRef out_size) {
-  const bool claim = up_enabled() && !input.is_cuda() && input.dim() == 4 &&
-                     input.scalar_type() == at::kFloat && out_size.size() == 2 &&
-                     input.sizes() == at::IntArrayRef{out_size[0], out_size[1]};
+Tensor up_bicubic2d_cpu_impl(const Tensor &input, IntArrayRef out_size);
+Tensor up_bicubic2d_identity(const Tensor &input, IntArrayRef out_size) {
+  // The identity tap degenerates on the 2-D tail: the o1 ref chain hands a
+  // 4-D (1, 3, H, W) image at a same-size (H, W) request (ATen's own meta
+  // allocates from the 4-D shape and the kernel degenerates per spatial map).
+  const bool claim = !input.is_cuda() && input.dim() == 4 &&
+                     input.scalar_type() == DType::Float && out_size.size() == 2 &&
+                     out_size[0] > 0 && out_size[1] > 0 && input.is_contiguous() &&
+                     input.numel() > 0;
   if (!claim) {
-    stats().fallback++;
-    return at::upsample_bicubic2d(input, out_size, /*align_corners=*/false, std::nullopt,
-                                  std::nullopt);
+    throw std::runtime_error(
+        "up_bicubic2d_identity: unsupported form (the o1 ref chain reaches only the "
+        "same-size CPU fp32 identity; input " + shape_str(input) + " out " +
+        (out_size.size() == 2 ? std::to_string(out_size[0]) + "x" + std::to_string(out_size[1])
+                              : std::to_string(out_size.size()) + "D") +
+        (input.is_cuda() ? " CUDA" : " CPU") + ")");
   }
-  // ATen's meta allocates empty(sizes, memory_format(suggest)) before the kernel
-  // degenerates to identity taps; the copy lands the same bytes in the same
-  // layout.
-  const at::Tensor output = draw::create_empty(input.sizes(),
-                                      input.options().memory_format(
-                                          input.suggest_memory_format()));
-  output.copy_(input);
+  const bool same_size = input.size(2) == out_size[0] && input.size(3) == out_size[1];
   stats().bicubic++;
+  if (same_size) {
+    // ATen's meta allocates empty(sizes, memory_format(suggest)) before the kernel
+    // degenerates to identity taps; the copy lands the same bytes in the same
+    // layout.
+    Tensor output =
+        create_empty(input.sizes(), input.scalar_type(), input.device(),
+                     input.suggest_memory_format());
+    output.copy_(input);
+    return output;
+  }
+  return up_bicubic2d_cpu_impl(input, out_size);
+}
+
+// upsample_non_separable_Nd_kernel_impl + HelperInterpCubic for CPU fp32
+// contiguous NCHW (the o1 ref chain's general resample, out_ndims=2,
+// interp_size=4): fp32 scale (area_pixel_compute_scale), per-output-index
+// fp32 source index + cubic coefficients (guard_index_and_lambda,
+// get_cubic_upsample_coefficients with A = -0.75), the clamped taps, and
+// InterpolateNonSeparable's accumulation order (width inner sum first,
+// height weights applied outside). Every intermediate is fp32, like the
+// reference's opmath_t on CPU.
+Tensor up_bicubic2d_cpu_impl(const Tensor &input, IntArrayRef out_size) {
+  const int64_t ih = input.size(2), iw = input.size(3);
+  const int64_t oh = out_size[0], ow = out_size[1];
+  const float scale_h = static_cast<float>(ih) / static_cast<float>(oh);
+  const float scale_w = static_cast<float>(iw) / static_cast<float>(ow);
+  Tensor output = create_empty({input.size(0), input.size(1), oh, ow},
+                               input.scalar_type(), input.device());
+  const float *in = input.const_data_ptr<float>();
+  float *out = output.data_ptr<float>();
+  const int64_t c = input.size(1);
+  std::vector<float> inner_w_buf(static_cast<size_t>(4) * static_cast<size_t>(ow));
+  auto inner_w = [ow, &inner_w_buf](size_t jh, size_t ox) -> float & {
+    return inner_w_buf[static_cast<size_t>(jh) * static_cast<size_t>(ow) + ox];
+  };
+  // Per-output-index tables (HelperInterpCubic::compute_indices_weights).
+  struct CubicTab {
+    int64_t idx[4];
+    float wts[4];
+  };
+  std::vector<CubicTab> th(static_cast<size_t>(oh)), tw(static_cast<size_t>(ow));
+  const auto build = [](int64_t in_size, int64_t out_size, float scale, std::vector<CubicTab> &tab) {
+    for (int64_t i = 0; i < out_size; i++) {
+      // area_pixel_compute_source_index (cubic=true: negatives kept).
+      const float src = scale * (static_cast<float>(i) + 0.5f) - 0.5f;
+      // guard_index_and_lambda.
+      int64_t input_index = static_cast<int64_t>(std::floor(src));
+      if (input_index > in_size - 1) input_index = in_size - 1;
+      float lambda = src - static_cast<float>(input_index);
+      lambda = lambda < 0.0f ? 0.0f : (lambda > 1.0f ? 1.0f : lambda);
+      // get_cubic_upsample_coefficients (A = -0.75).
+      constexpr float A = -0.75f;
+      const float x1 = lambda;
+      const float x2 = 1.0f - lambda;
+      const auto conv1 = [](float x) { return ((A + 2.0f) * x - (A + 3.0f)) * x * x + 1.0f; };
+      const auto conv2 = [](float x) {
+        return ((A * x - 5.0f * A) * x + 8.0f * A) * x - 4.0f * A;
+      };
+      tab[static_cast<size_t>(i)].wts[0] = conv2(x1 + 1.0f);
+      tab[static_cast<size_t>(i)].wts[1] = conv1(x1);
+      tab[static_cast<size_t>(i)].wts[2] = conv1(x2);
+      tab[static_cast<size_t>(i)].wts[3] = conv2(x2 + 1.0f);
+      for (int64_t j = 0; j < 4; j++) {
+        int64_t idx = input_index + j - 1;
+        idx = idx < 0 ? 0 : (idx > in_size - 1 ? in_size - 1 : idx);
+        tab[static_cast<size_t>(i)].idx[static_cast<size_t>(j)] = idx;
+      }
+    }
+  };
+  build(ih, oh, scale_h, th);
+  build(iw, ow, scale_w, tw);
+  // InterpolateNonSeparable<2>: width inner sum, height outer weights. The
+  // recursion evaluates the last dim first; the per-pixel accumulation order
+  // is output = t0*w0; output += t1*w1; ... over j = 0..3, inner then outer.
+  for (int64_t b = 0; b < input.size(0); b++) {
+    for (int64_t ch = 0; ch < c; ch++) {
+      const float *in_bc = in + (b * c + ch) * ih * iw;
+      float *out_bc = out + (b * c + ch) * oh * ow;
+      for (int64_t oy = 0; oy < oh; oy++) {
+        const CubicTab &ty = th[static_cast<size_t>(oy)];
+        // The width-interpolated rows for the four height taps (the inner
+        // InterpolateNonSeparable<1> sum: output = t0*w0; output += t1*w1; ...).
+        float inner[4];
+        for (int64_t jh = 0; jh < 4; jh++) {
+          const float *in_row = in_bc + static_cast<int64_t>(ty.idx[static_cast<size_t>(jh)]) * iw;
+          float v = 0.0f;
+          for (int64_t ox = 0; ox < ow; ox++) {
+            const CubicTab &tx = tw[static_cast<size_t>(ox)];
+            float acc = in_row[tx.idx[0]] * tx.wts[0];
+            acc += in_row[tx.idx[1]] * tx.wts[1];
+            acc += in_row[tx.idx[2]] * tx.wts[2];
+            acc += in_row[tx.idx[3]] * tx.wts[3];
+            v = acc;
+            inner_w(static_cast<size_t>(jh), static_cast<size_t>(ox)) = v;
+          }
+        }
+        // The height weights apply outside (InterpolateNonSeparable<2>).
+        for (int64_t ox = 0; ox < ow; ox++) {
+          float v = inner_w(static_cast<size_t>(0), static_cast<size_t>(ox)) * ty.wts[0];
+          v += inner_w(static_cast<size_t>(1), static_cast<size_t>(ox)) * ty.wts[1];
+          v += inner_w(static_cast<size_t>(2), static_cast<size_t>(ox)) * ty.wts[2];
+          v += inner_w(static_cast<size_t>(3), static_cast<size_t>(ox)) * ty.wts[3];
+          out_bc[static_cast<size_t>(ox)] = v;
+        }
+      }
+    }
+  }
   return output;
 }
-at::Tensor up_bilinear2d(const at::Tensor &input, at::IntArrayRef out_size) {
-  if (!up_enabled() || out_size.size() != 2 || !input.is_cuda() || input.dim() != 4 ||
-      input.scalar_type() != at::kFloat || input.numel() == 0 || out_size[0] <= 0 ||
+Tensor up_bilinear2d(const Tensor &input, IntArrayRef out_size) {
+  if (out_size.size() != 2 || !input.is_cuda() || input.dim() != 4 ||
+      input.scalar_type() != DType::Float || input.numel() == 0 || out_size[0] <= 0 ||
       out_size[1] <= 0 || input.size(2) > INT32_MAX || input.size(3) > INT32_MAX ||
       out_size[0] > INT32_MAX || out_size[1] > INT32_MAX ||
       input.size(2) * input.size(3) > INT32_MAX || out_size[0] * out_size[1] > INT32_MAX ||
-      input.suggest_memory_format() != at::MemoryFormat::Contiguous) {
-    stats().fallback++;
-    return at::upsample_bilinear2d(input, out_size, /*align_corners=*/false, std::nullopt,
-                                   std::nullopt);
+      input.suggest_memory_format() != MemoryFormat::Contiguous) {
+    const std::string out_desc = out_size.size() == 2
+                                     ? std::to_string(out_size[0]) + "x" +
+                                           std::to_string(out_size[1])
+                                     : std::to_string(out_size.size()) + "D";
+    throw std::runtime_error("up_bilinear2d: unsupported form (input " + shape_str(input) +
+                             " out " + out_desc + ")");
   }
   const int64_t b = input.size(0), c = input.size(1);
   const int64_t ih = input.size(2), iw = input.size(3);
   const int64_t oh = out_size[0], ow = out_size[1];
-  const at::Tensor output = draw::create_empty({b, c, oh, ow}, input.options());
+  Tensor output = create_empty({b, c, oh, ow}, input.scalar_type(), input.device());
   if (input.sizes() == output.sizes()) {
     output.copy_(input);
     return output;
@@ -286,22 +390,25 @@ at::Tensor up_bilinear2d(const at::Tensor &input, at::IntArrayRef out_size) {
   // compute_scales_value<float> with no explicit scales.
   const float rheight = static_cast<float>(ih) / static_cast<float>(oh);
   const float rwidth = static_cast<float>(iw) / static_cast<float>(ow);
-  draw_upsample_bilinear2d_f32(input.const_data_ptr(), output.mutable_data_ptr(), b, c, ih, iw,
+  draw_upsample_bilinear2d_f32(input.const_data_ptr(), output.data_ptr(), b, c, ih, iw,
                                oh, ow, rheight, rwidth, stream());
   return output;
 }
-
-at::Tensor up_lanczos2d_aa(const at::Tensor &input, at::IntArrayRef out_size) {
-  if (!up_enabled() || out_size.size() != 2 || input.dim() != 4 || !input.is_cpu() ||
-      input.scalar_type() != at::kFloat || !input.is_contiguous() || input.numel() == 0 ||
+Tensor up_lanczos2d_aa(const Tensor &input, IntArrayRef out_size) {
+  if (out_size.size() != 2 || input.dim() != 4 || !input.is_cpu() ||
+      input.scalar_type() != DType::Float || !input.is_contiguous() || input.numel() == 0 ||
       out_size[0] <= 0 || out_size[1] <= 0) {
-    stats().fallback++;
-    return lanczos_fallback(input, out_size);
+    const std::string out_desc = out_size.size() == 2
+                                     ? std::to_string(out_size[0]) + "x" +
+                                           std::to_string(out_size[1])
+                                     : std::to_string(out_size.size()) + "D";
+    throw std::runtime_error("up_lanczos2d_aa: unsupported form (input " + shape_str(input) +
+                             " out " + out_desc + ")");
   }
   const int64_t b = input.size(0), c = input.size(1);
   const int64_t ih = input.size(2), iw = input.size(3);
   const int64_t oh = out_size[0], ow = out_size[1];
-  const at::Tensor output = draw::create_empty({b, c, oh, ow}, input.options());
+  Tensor output = create_empty({b, c, oh, ow}, input.scalar_type(), input.device());
   if (output.numel() == 0) return output;
   if (input.sizes() == output.sizes()) {
     // upsample_separable_Nd_kernel_impl's same-size shortcut.
@@ -313,7 +420,7 @@ at::Tensor up_lanczos2d_aa(const at::Tensor &input, at::IntArrayRef out_size) {
   // area_pixel_compute_scale<float> per axis (no explicit scales).
   const float hscale = static_cast<float>(ih) / static_cast<float>(oh);
   const float wscale = static_cast<float>(iw) / static_cast<float>(ow);
-  at::Tensor temp_in = input;
+  Tensor temp_in = input;
   const int64_t changed = (ow != iw) + (oh != ih);
   int64_t remaining = changed;
   // Horizontal (W) first, then vertical (H); a pass that is not the last one
@@ -322,7 +429,7 @@ at::Tensor up_lanczos2d_aa(const at::Tensor &input, at::IntArrayRef out_size) {
     remaining -= 1;
     const LanczosAxis ax = lanczos_axis(iw, ow, wscale);
     if (remaining > 0) {
-      at::Tensor temp = draw::create_empty({b, c, ih, ow}, input.options());
+      Tensor temp = create_empty({b, c, ih, ow}, input.scalar_type(), input.device());
       lanczos_pass(temp_in, temp, ih, ow, /*dim=*/3, ax);
       temp_in = std::move(temp);
     } else {
@@ -337,6 +444,5 @@ at::Tensor up_lanczos2d_aa(const at::Tensor &input, at::IntArrayRef out_size) {
   }
   return output;
 }
-
 const UpsampleRouteStats &upsample_route_stats() { return stats(); }
-}  // namespace draw
+}  // namespace draw::famups

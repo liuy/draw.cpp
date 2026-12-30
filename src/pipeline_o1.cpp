@@ -2,7 +2,6 @@
 // changes): o1_pixels/o1_prepare_ref/generate_o1 carry the pixel-space conditioning
 // chain, the LCM sampling loop and the identity decode.
 #include "pipeline.h"
-#include "compat.h"
 
 #include "text_encode.h"
 
@@ -46,7 +45,7 @@ int64_t py_round(double v) { return static_cast<int64_t>(std::nearbyint(v)); }
 Tensor o1_resize_tensor(const Tensor &img_t, int64_t image_size, int64_t m) {
   Tensor t = img_t;
   while (std::min(t.size(-2), t.size(-1)) >= 2 * image_size) {
-    t = draw::pool_avg2d(t, {2, 2}, {2, 2});
+    t = draw::fampool::pool_avg2d(t, {2, 2}, {2, 2});
   }
   const int64_t height = t.size(-2), width = t.size(-1);
   const double s_max = static_cast<double>(image_size) * static_cast<double>(image_size);
@@ -83,7 +82,7 @@ Tensor o1_resize_tensor(const Tensor &img_t, int64_t image_size, int64_t m) {
     resize_w = py_round(static_cast<double>(width) / s2);
     resize_h = new_h;
   }
-  t = draw::up_bicubic2d_identity(t, {resize_h, resize_w});
+  t = draw::famups::up_bicubic2d_identity(t, {resize_h, resize_w});
   const int64_t top = (resize_h - new_h) / 2, left = (resize_w - new_w) / 2;
   return t.slice(-2, top, top + new_h).slice(-1, left, left + new_w);
 }

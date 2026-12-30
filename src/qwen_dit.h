@@ -6,7 +6,7 @@
 #include <string>
 #include <vector>
 
-#include <torch/torch.h>
+#include "tensor.h"
 
 #include "quant.h"
 #include "safetensors.h"

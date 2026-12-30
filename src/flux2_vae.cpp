@@ -4,11 +4,21 @@
 // strip_rows row decomposition - each strip hands cudnn a smaller conv than the full
 // image, which changes the reduction order and the bits. See AGENTS.md "FLUX.2 VAE".
 #include "flux2_vae.h"
+#include "sdpa_memeff.h"
+#include "conv.h"
+#include "upsample.h"
 
 #include <algorithm>
 #include <stdexcept>
 
-#include "compat.h"
+#include <stdexcept>
+#include <string>
+// The ATen TORCH_CHECK spelling the reference code paths keep: same message
+// text, a plain throw (the compat link is gone).
+#define TORCH_CHECK(cond, ...) \
+  do { \
+    if (!(cond)) throw std::runtime_error(std::string(__VA_ARGS__)); \
+  } while (0)
 #include "kitchen_gn.h"
 
 namespace draw {
@@ -163,7 +173,7 @@ class Flux2VAE::Impl {
                       const Tensor &rows, int64_t top, int64_t bottom) const {
     Tensor r = rows;
     if (scale > 1) {
-      r = up_nearest2d(r, IntArrayRef(std::vector<int64_t>{r.size(2) * 2, r.size(3) * 2}));
+      r = famups::up_nearest2d(r, IntArrayRef(std::vector<int64_t>{r.size(2) * 2, r.size(3) * 2}));
     }
     Tensor padded = kitchen_group_norm_silu_pad3d(
         r.unsqueeze(2), norm_w, norm_b, groups, eps, {1, 1, top, bottom, 0},

@@ -7,7 +7,7 @@
 #include <utility>
 #include <vector>
 
-#include <torch/torch.h>
+#include "tensor.h"
 
 #include "safetensors.h"
 

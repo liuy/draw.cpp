@@ -8,7 +8,6 @@
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <doctest/doctest.h>
 
-#include "ops.h"
 #include "reduce.h"
 #include "safetensors.h"
 
@@ -307,6 +306,57 @@ TEST_CASE("the ported reductions are bitwise the ATen walks") {
     threw = true;
   }
   CHECK(threw);
+}
+
+TEST_CASE("aminmax over the last dim and nonzero are bitwise the ATen walks") {
+  if (!at::cuda::is_available()) return;
+  at::manual_seed(13);
+  // aminmax over the last dim: the quant scale form (rows x 4096 fp32), a
+  // bf16 multi-row form (widen-exactly path), and a small odd tail.
+  for (const auto &[shape, dt] :
+       {std::make_pair(std::vector<int64_t>{4096, 4096}, at::kFloat),
+        std::make_pair(std::vector<int64_t>{2, 48, 256}, at::kBFloat16),
+        std::make_pair(std::vector<int64_t>{7, 33}, at::kFloat)}) {
+    at::Tensor x = at::randn(shape, at::TensorOptions().dtype(dt).device(at::kCUDA));
+    auto [gmn, gmx] = draw::reduce_aminmax_lastdim(x);
+    auto [wmn, wmx] = at::aminmax(x, /*dim=*/-1, /*keepdim=*/true);
+    CHECK(sizes(gmn) == sizes(wmn));
+    CHECK(sizes(gmx) == sizes(wmx));
+    CHECK(at::equal(gmn, wmn));
+    CHECK(at::equal(gmx, wmx));
+  }
+  // NaN propagates into both outputs (ATen's MinMaxOps isnan selection).
+  {
+    at::Tensor x = at::randn({4, 16}, at::TensorOptions().dtype(at::kFloat).device(at::kCUDA));
+    x[2][5] = std::numeric_limits<float>::quiet_NaN();
+    auto [gmn, gmx] = draw::reduce_aminmax_lastdim(x);
+    auto [wmn, wmx] = at::aminmax(x, -1, true);
+    CHECK(at::equal(gmn, wmn));
+    CHECK(at::equal(gmx, wmx));
+    CHECK(std::isnan(wmn[2][0].item<double>()));
+    CHECK(std::isnan(wmx[2][0].item<double>()));
+  }
+  // nonzero: value-dependent size + the D2H sync, 1-D bool CUDA (dense,
+  // sparse, all-true, empty), CPU bool, output shape {n, 1} like ATen's.
+  {
+    auto bopts = at::TensorOptions().dtype(at::kBool).device(at::kCUDA);
+    for (const auto &mask :
+         {at::ones({64}, bopts), at::tensor({0, 1, 0, 1, 1, 0}, bopts),
+          at::zeros({33}, bopts)}) {
+      at::Tensor got = draw::nonzero(mask);
+      at::Tensor want = at::nonzero(mask);
+      CHECK(sizes(got) == sizes(want));
+      CHECK(at::equal(got, want));
+    }
+    const at::Tensor cpu_mask = at::tensor({true, false, true, false},
+                                           at::TensorOptions().dtype(at::kBool));
+    CHECK(at::equal(draw::nonzero(cpu_mask), at::nonzero(cpu_mask)));
+    // Outside the claim: 2-D and non-bool throw.
+    CHECK_THROWS_AS(draw::nonzero(at::ones({4, 4}, bopts)), std::runtime_error);
+    CHECK_THROWS_AS(draw::nonzero(at::randn({16}, at::TensorOptions().dtype(at::kFloat)
+                                                       .device(at::kCUDA))),
+                    std::runtime_error);
+  }
 }
 
 TEST_CASE("the copy family is bitwise the ATen walk") {

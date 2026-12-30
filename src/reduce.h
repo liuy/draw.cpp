@@ -30,5 +30,8 @@ Tensor reduce_mean_strided(const Tensor &x, int64_t C, int64_t M, int64_t row_st
  *  first-min argmin (the TE slot counts and the flux3 flow_map lookup). */
 Tensor reduce_sum(const Tensor &x);
 Tensor reduce_argmin(const Tensor &x);
+/** aminmax over the last dim: CUDA fp32/bf16 contiguous, keepdim shapes, fp32
+ *  outputs (the values are order-free, one sequential per-row walk). */
+std::pair<Tensor, Tensor> reduce_aminmax_lastdim(const Tensor &x);
 
 }  // namespace draw

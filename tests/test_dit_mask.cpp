@@ -13,7 +13,6 @@
 using namespace drawtest;
 
 #include "qwen_dit.h"
-#include "ops.h"
 #include "safetensors.h"
 
 namespace {

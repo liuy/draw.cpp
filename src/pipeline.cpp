@@ -19,7 +19,6 @@
 #include <utility>
 #include <vector>
 
-#include <c10/cuda/CUDACachingAllocator.h>
 
 #define STB_IMAGE_WRITE_IMPLEMENTATION
 #include <stb_image_write.h>
@@ -95,11 +94,10 @@ void Pipeline::enter(Stage stage) {
   flux3_dit_.reset();
   flux2_vae_.reset();
   o1_dit_.reset();
-  // Both pools (the vendored one and ATen's) hold free blocks at a phase
-  // boundary; dropping the components' tensors only feeds the caches.
+  // The pool holds free blocks at a phase boundary; dropping the components'
+  // tensors only feeds the cache.
   if (device_.is_cuda()) {
     draw::allocator_empty_cache();
-    c10::cuda::CUDACachingAllocator::emptyCache();
   }
   const bool flux3 = model_ == "flux3-klein" || model_ == "flux3-klein-base";
   switch (stage) {
@@ -142,11 +140,10 @@ void Pipeline::release_all() {
   flux3_dit_.reset();
   flux2_vae_.reset();
   o1_dit_.reset();
-  // Both pools (the vendored one and ATen's) hold free blocks at a phase
-  // boundary; dropping the components' tensors only feeds the caches.
+  // The pool holds free blocks at a phase boundary; dropping the components'
+  // tensors only feeds the cache.
   if (device_.is_cuda()) {
     draw::allocator_empty_cache();
-    c10::cuda::CUDACachingAllocator::emptyCache();
   }
 }
 

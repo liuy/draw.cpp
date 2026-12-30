@@ -13,8 +13,7 @@
 // per-thread cuBLASLt workspaces, which the caching allocator keeps alive per thread
 // (~8.5 MB each on this box — measured: memory grows 8.5 MB per distinct worker).
 #define CPPHTTPLIB_THREAD_POOL_COUNT 4
-#include <ATen/cuda/CUDAContext.h>
-#include <c10/cuda/CUDACachingAllocator.h>
+#include <cuda_runtime_api.h>
 #include <httplib.h>
 #include <nlohmann/json.hpp>
 
@@ -89,9 +88,8 @@ nlohmann::json error_json(const std::string &message, const std::string &type) {
 }
 
 int64_t allocated_bytes() {
-  if (!at::cuda::is_available()) return 0;
-  return static_cast<int64_t>(
-      c10::cuda::CUDACachingAllocator::getDeviceStats(0).allocated_bytes[static_cast<size_t>(c10::CachingAllocator::StatType::AGGREGATE)].current);
+  // The vendored pool's live byte count (the serve /stats surface).
+  return draw::pool_allocated_bytes(0);
 }
 
 struct GenRequest {

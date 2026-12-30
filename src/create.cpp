@@ -1,15 +1,19 @@
-// Host side of the creation/layout C family: guards, the escape hatch, routing
-// counters, the layout walk, and the ATen fallbacks. The walk mirrors the ATen
-// v2.14.0 sources listed in create.h line for line - the output layout
+// Host side of the creation/layout C family: guards, routing counters, the
+// layout walk, and the claim gates. The walk mirrors the ATen v2.14.0 sources
+// listed in create.h line for line - the output layout
 // (cat_compute_output_memory_format), the legacy skip/wrap rules, the arange/
 // linspace generation formulas, the PadNd empty+fill+narrow-copy composite and
 // the index_select row gather - because every kernel arm on the ATen side is a
-// deterministic byte move, so layout + gather order carry all the bits.
+// deterministic byte move, so layout + gather order carry all the bits. The
+// closing round removed the ATen fallback arms: each gate throws with the
+// shape detail instead, and the two production-reachable ATen arms (pad's
+// all-non-positive clone walk, empty_like's contiguous fallback for a
+// non-dense input) are implemented in place over the own copy family.
 #include "create.h"
-#include "compat.h"
 
-#include <ATen/cuda/CUDAContext.h>
-#include <c10/cuda/CUDAException.h>
+#include <cuda_runtime_api.h>
+
+#include <c10/cuda/CUDAStream.h>
 
 #include <algorithm>
 #include <chrono>
@@ -22,21 +26,31 @@
 #include <map>
 #include <numeric>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
+#include "copy.h"
 #include "kernels.h"
 #include "tensor.h"
 
 namespace draw {
 namespace {
 
-bool create_enabled() {
-  // Per-call read (the DRAW_* convention): the escape hatch must be flippable
-  // mid-process, which is how the A/B tests exercise both routes.
-  const char *flag = std::getenv("DRAW_OPS_CREATE");
-  return !(flag && *flag == '0');
+// The shim's stream layer (c10 headers, shim symbols): allocation and kernel
+// launches share one current-stream source of truth with the vendored pool.
+cudaStream_t cur_stream(int dev) {
+  return c10::cuda::getCurrentCUDAStream(static_cast<c10::DeviceIndex>(dev));
 }
+
+#define DRAW_CUDA_CHECK(expr)                                                    \
+  do {                                                                           \
+    const cudaError_t draw_err_ = (expr);                                        \
+    if (draw_err_ != cudaSuccess) {                                              \
+      throw std::runtime_error(std::string("CUDA error: ") +                     \
+                               cudaGetErrorString(draw_err_));                   \
+    }                                                                            \
+  } while (0)
 
 CreateRouteStats &stats() {
   static CreateRouteStats s;
@@ -55,7 +69,7 @@ struct CreateProfile {
     int shape = -1;  // index into shape_names, cat-only
   };
   struct Op {
-    int64_t calls = 0, fallbacks = 0;
+    int64_t calls = 0;
     int64_t memcpy_ops = 0, kernel_ops = 0, cpu_ops = 0;
     double host_ms = 0;
     int64_t bytes = 0;
@@ -145,10 +159,10 @@ struct CreateProfile {
         cudaEventDestroy(rec.b);
       }
       op->spans.clear();
-      std::fprintf(stderr, "[create-profile] %-13s calls=%" PRId64 " fallback=%" PRId64
+      std::fprintf(stderr, "[create-profile] %-13s calls=%" PRId64
                            " host=%.1fms gpu=%.1fms bytes=%.2fGB memcpy=%" PRId64
                            " kernel=%" PRId64 " cpu=%" PRId64 "\n",
-                   name(op), op->calls, op->fallbacks, op->host_ms, gpu,
+                   name(op), op->calls, op->host_ms, gpu,
                    static_cast<double>(op->bytes) / 1e9, op->memcpy_ops, op->kernel_ops,
                    op->cpu_ops);
     }
@@ -171,21 +185,28 @@ CreateProfile &profile() {
   return p;
 }
 
-bool claim_dtype(at::ScalarType t) {
-  return t == at::kBFloat16 || t == at::kHalf || t == at::kFloat ||
-         t == at::kInt || t == at::kLong || t == at::kBool || t == at::kByte;
+[[noreturn]] void claim_fail(const std::string &op, const std::string &why) {
+  throw std::runtime_error("create::" + op + ": unsupported form - " + why);
 }
 
-int64_t elem_bytes(at::ScalarType t) {
+bool claim_dtype(DType t) {
+  // Double rides the creation family: the fp64 rope tables (rope_pos's
+  // linspace/pow/omega chain) cat/stack/pad through the same byte-move walks.
+  return t == DType::BFloat16 || t == DType::Half || t == DType::Float ||
+         t == DType::Double || t == DType::Int || t == DType::Long ||
+         t == DType::Bool || t == DType::Byte || t == DType::Char;
+}
+
+int64_t elem_bytes(DType t) {
   switch (t) {
-    case at::kLong:
-    case at::kDouble:
+    case DType::Long:
+    case DType::Double:
       return 8;
-    case at::kFloat:
-    case at::kInt:
+    case DType::Float:
+    case DType::Int:
       return 4;
-    case at::kBFloat16:
-    case at::kHalf:
+    case DType::BFloat16:
+    case DType::Half:
       return 2;
     default:
       return 1;
@@ -194,7 +215,7 @@ int64_t elem_bytes(at::ScalarType t) {
 
 /** c10 TensorImpl::compute_contiguous on (sizes, strides) - the dense test the
  *  memcpy fast path needs. */
-bool contig_like(at::IntArrayRef sizes, at::IntArrayRef strides) {
+bool contig_like(const IntArrayRef &sizes, const IntArrayRef &strides) {
   int64_t numel = 1;
   for (int64_t s : sizes) numel *= s;
   if (numel == 0 || sizes.empty()) return true;
@@ -208,18 +229,22 @@ bool contig_like(at::IntArrayRef sizes, at::IntArrayRef strides) {
   return true;
 }
 
-/** c10 maybe_wrap_dim; nullopt where ATen would raise. */
-std::optional<int64_t> wrap_dim(int64_t dim, int64_t dim_post_expr) {
-  if (dim_post_expr <= 0) return std::nullopt;
+/** c10 maybe_wrap_dim; throws where ATen would raise. */
+int64_t wrap_dim(int64_t dim, int64_t dim_post_expr) {
+  if (dim_post_expr <= 0) {
+    claim_fail("dim", "expected a tensor with 1 or more dimensions");
+  }
   if (dim >= 0 && dim < dim_post_expr) return dim;
   if (dim < 0 && dim >= -dim_post_expr) return dim + dim_post_expr;
-  return std::nullopt;
+  claim_fail("dim", "dimension out of range (expected " + std::to_string(dim) +
+                        " in [-" + std::to_string(dim_post_expr) + ", " +
+                        std::to_string(dim_post_expr) + "))");
 }
 
 /** legacy_cat_wrap_dim (WrapDimUtils.h): 1-D empty tensors do not anchor the
  *  wrap. */
-std::optional<int64_t> legacy_cat_wrap_dim(int64_t dim, at::TensorList tensors) {
-  for (const at::Tensor &t : tensors) {
+int64_t legacy_cat_wrap_dim(int64_t dim, const std::vector<Tensor> &tensors) {
+  for (const Tensor &t : tensors) {
     if (t.dim() == 1 && t.size(0) == 0) continue;
     return wrap_dim(dim, t.dim());
   }
@@ -228,25 +253,22 @@ std::optional<int64_t> legacy_cat_wrap_dim(int64_t dim, at::TensorList tensors) 
 
 /** cat_compute_output_memory_format (TensorShape.cpp): Contiguous wins on the
  *  first contiguous suggest or on diverging suggestions. */
-at::MemoryFormat cat_out_mf(at::TensorList tensors) {
-  std::optional<at::MemoryFormat> format;
-  for (const at::Tensor &t : tensors) {
-    const at::MemoryFormat f = t.suggest_memory_format();
-    if (f == at::MemoryFormat::Contiguous) return f;
-    if (format.has_value() && format.value() != f) return at::MemoryFormat::Contiguous;
+MemoryFormat cat_out_mf(const std::vector<Tensor> &tensors) {
+  std::optional<MemoryFormat> format;
+  for (const Tensor &t : tensors) {
+    const MemoryFormat f = t.suggest_memory_format();
+    if (f == MemoryFormat::Contiguous) return f;
+    if (format.has_value() && format.value() != f) return MemoryFormat::Contiguous;
     format = f;
   }
-  TORCH_CHECK(format.has_value(), "cat_out_mf: no suggestion");
   return format.value();
 }
 
-bool cat_should_skip(const at::Tensor &t) { return t.numel() == 0 && t.dim() == 1; }
+bool cat_should_skip(const Tensor &t) { return t.numel() == 0 && t.dim() == 1; }
 
-std::vector<int64_t> out_strides_for(at::IntArrayRef sizes, at::MemoryFormat mf) {
-  // draw::IntArrayRef takes the plain span; .vec() keeps the old call shape.
-  return mf == at::MemoryFormat::ChannelsLast
-             ? draw::channels_last_strides(draw::IntArrayRef(sizes.data(), sizes.size()))
-             : draw::contiguous_strides(draw::IntArrayRef(sizes.data(), sizes.size()));
+std::vector<int64_t> out_strides_for(const IntArrayRef &sizes, MemoryFormat mf) {
+  return mf == MemoryFormat::ChannelsLast ? channels_last_strides(sizes)
+                                          : contiguous_strides(sizes);
 }
 
 /** The copy engine: one strided view into another of identical logical shape.
@@ -255,11 +277,11 @@ std::vector<int64_t> out_strides_for(at::IntArrayRef sizes, at::MemoryFormat mf)
  *  narrow+copy_ fallback arm). dst_base locates the destination region in the
  *  output storage; dst strides come from the destination's own layout. `prof`
  *  attributes the dispatch and byte counts to the owning op's profile row. */
-void copy_block(const at::Tensor &src, char *dst_base, at::IntArrayRef dst_strides,
+void copy_block(const Tensor &src, char *dst_base, const IntArrayRef &dst_strides,
                 int64_t elem, cudaStream_t stream, CreateProfile::Op *prof = nullptr) {
   const int ndim = static_cast<int>(src.dim());
   if (src.numel() == 0) return;
-  const at::IntArrayRef sizes = src.sizes();
+  const IntArrayRef sizes = src.sizes();
   const int64_t bytes = src.numel() * elem;
   if (prof != nullptr) prof->bytes += bytes;
   if (src.is_contiguous() && contig_like(sizes, dst_strides)) {
@@ -267,8 +289,8 @@ void copy_block(const at::Tensor &src, char *dst_base, at::IntArrayRef dst_strid
       if (src.is_cuda()) prof->memcpy_ops++; else prof->cpu_ops++;
     }
     if (src.is_cuda()) {
-      C10_CUDA_CHECK(cudaMemcpyAsync(dst_base, src.const_data_ptr(), bytes,
-                                     cudaMemcpyDeviceToDevice, stream));
+      DRAW_CUDA_CHECK(cudaMemcpyAsync(dst_base, src.const_data_ptr(), bytes,
+                                      cudaMemcpyDeviceToDevice, stream));
     } else {
       std::memcpy(dst_base, src.const_data_ptr(), bytes);
     }
@@ -278,7 +300,7 @@ void copy_block(const at::Tensor &src, char *dst_base, at::IntArrayRef dst_strid
     if (src.is_cuda()) prof->kernel_ops++; else prof->cpu_ops++;
   }
   CreateArr8 s_arr{}, d_arr{}, sz{};
-  const at::IntArrayRef src_strides = src.strides();
+  const IntArrayRef src_strides = src.strides();
   for (int d = 0; d < ndim; d++) {
     s_arr.v[d] = src_strides[d] * elem;
     d_arr.v[d] = dst_strides[d] * elem;
@@ -310,7 +332,7 @@ void fill_dense(char *base, uint64_t pattern, int64_t total, int elem,
                 bool cuda, cudaStream_t stream) {
   if (pattern == 0) {
     if (cuda) {
-      C10_CUDA_CHECK(cudaMemsetAsync(base, 0, total * elem, stream));
+      DRAW_CUDA_CHECK(cudaMemsetAsync(base, 0, total * elem, stream));
     } else {
       std::memset(base, 0, total * elem);
     }
@@ -323,142 +345,116 @@ void fill_dense(char *base, uint64_t pattern, int64_t total, int elem,
   for (int64_t i = 0; i < total; i++) std::memcpy(base + i * elem, &pattern, elem);
 }
 
-/** The fill bit pattern for a claimed dtype, ATen fill_'s value.to<scalar_t>. */
-uint64_t fill_pattern(const at::Scalar &value, at::ScalarType dtype) {
-  uint64_t pattern = 0;
-  switch (dtype) {
-    case at::kFloat: {
-      const float f = value.to<float>();
-      std::memcpy(&pattern, &f, 4);
-      break;
-    }
-    case at::kLong: {
-      const int64_t v = value.to<int64_t>();
-      std::memcpy(&pattern, &v, 8);
-      break;
-    }
-    case at::kDouble: {
-      const double v = value.to<double>();
-      std::memcpy(&pattern, &v, 8);
-      break;
-    }
-    case at::kChar: {
-      const int8_t v = value.to<int8_t>();
-      std::memcpy(&pattern, &v, 1);
-      break;
-    }
-    case at::kBFloat16: {
-      const at::BFloat16 b = value.to<at::BFloat16>();
-      std::memcpy(&pattern, &b, 2);
-      break;
-    }
-    case at::kHalf: {
-      const at::Half h = value.to<at::Half>();
-      std::memcpy(&pattern, &h, 2);
-      break;
-    }
-    case at::kBool: {
-      const bool b = value.to<bool>();
-      std::memcpy(&pattern, &b, 1);
-      break;
-    }
-    default: {
-      const uint8_t b = value.to<uint8_t>();
-      std::memcpy(&pattern, &b, 1);
-    }
-  }
-  return pattern;
+Tensor make_out(Storage storage, const IntArrayRef &sizes, const IntArrayRef &strides,
+                DType dtype) {
+  return Tensor::make(std::move(storage), sizes.vec(), strides.vec(), dtype);
+}
+
+int dev_index_of(const Tensor &t) {
+  return t.is_cuda() ? (t.device().index >= 0 ? t.device().index : 0) : -1;
+}
+
+// alloc_storage maps -1 to CPU; a CUDA Device's -1 is ATen's unresolved
+// current device, so the family alloc sites resolve it to the caller's
+// current device first.
+int alloc_dev_index(const Device &device) {
+  if (!device.is_cuda()) return -1;
+  if (device.index >= 0) return device.index;
+  int cur = 0;
+  cudaGetDevice(&cur);
+  return cur;
 }
 
 }  // namespace
 
-at::Tensor create_cat(at::TensorList tensors, int64_t dim) {
-  const bool enabled = create_enabled();
-  if (enabled && !tensors.empty()) {
+Tensor create_cat(const std::vector<Tensor> &tensors, int64_t dim) {
+  if (!tensors.empty()) {
     bool claim = true;
-    const at::ScalarType dtype = tensors[0].scalar_type();
-    for (const at::Tensor &t : tensors) {
-      if (t.dim() == 0 || t.is_sparse() || t.is_quantized() || !claim_dtype(t.scalar_type()) ||
+    const DType dtype = tensors[0].scalar_type();
+    for (const Tensor &t : tensors) {
+      // Char rides the cat: the int8 convrot pack_qkv concatenation is a pure
+      // byte move (the copy kernel is dtype-agnostic).
+      if (t.dim() == 0 ||
+          !(claim_dtype(t.scalar_type()) || t.scalar_type() == DType::Char) ||
           t.scalar_type() != dtype || t.dim() > 8) {
         claim = false;
         break;
       }
     }
     int64_t wrapped = 0, valid = -1;
-    at::MemoryFormat mf = at::MemoryFormat::Contiguous;
+    MemoryFormat mf = MemoryFormat::Contiguous;
     std::vector<int64_t> out_sizes;
     if (claim) {
-      const std::optional<int64_t> wrap = legacy_cat_wrap_dim(dim, tensors);
-      if (!wrap.has_value()) {
+      wrapped = legacy_cat_wrap_dim(dim, tensors);
+      for (int64_t i = 0; i < static_cast<int64_t>(tensors.size()); i++) {
+        if (!cat_should_skip(tensors[static_cast<size_t>(i)])) {
+          valid = i;
+          break;
+        }
+      }
+      if (valid < 0) {
+        // Legacy all-skipped case: a {0}-sized 1-D output in tensor 0's
+        // options (meta::cat's DimVector sizes{0} fallback).
+        out_sizes = {0};
+      } else if (wrapped >= tensors[static_cast<size_t>(valid)].dim()) {
         claim = false;
-      } else {
-        wrapped = wrap.value();
-        for (int64_t i = 0; std::cmp_less(i, tensors.size()); i++) {
-          if (!cat_should_skip(tensors[i])) {
-            valid = i;
-            break;
-          }
-        }
-        if (valid < 0) {
-          // Legacy all-skipped case: a {0}-sized 1-D output in tensor 0's
-          // options (meta::cat's DimVector sizes{0} fallback).
-          out_sizes = {0};
-        } else if (wrapped >= tensors[valid].dim()) {
-          claim = false;
-        }
       }
     }
     if (claim && valid >= 0) {
       mf = cat_out_mf(tensors);
-      if (mf != at::MemoryFormat::Contiguous &&
-          (mf != at::MemoryFormat::ChannelsLast || tensors[valid].dim() != 4)) {
+      if (mf != MemoryFormat::Contiguous &&
+          (mf != MemoryFormat::ChannelsLast || tensors[static_cast<size_t>(valid)].dim() != 4)) {
         claim = false;
       }
-      at::IntArrayRef base_sizes = tensors[valid].sizes();
+      const IntArrayRef base_sizes = tensors[static_cast<size_t>(valid)].sizes();
       out_sizes.assign(base_sizes.begin(), base_sizes.end());
       int64_t size_at_dim = 0;
-      for (const at::Tensor &t : tensors) {
+      for (const Tensor &t : tensors) {
         if (cat_should_skip(t)) continue;
         if (t.dim() != static_cast<int64_t>(base_sizes.size())) {
           claim = false;
           break;
         }
-        for (int64_t d = 0; std::cmp_less(d, base_sizes.size()) && claim; d++) {
+        for (int64_t d = 0; d < static_cast<int64_t>(base_sizes.size()) && claim; d++) {
           if (d != wrapped && t.size(d) != base_sizes[d]) claim = false;
         }
         if (!claim) break;
         size_at_dim += t.size(wrapped);
       }
-      if (claim) out_sizes[wrapped] = size_at_dim;
+      if (claim) out_sizes[static_cast<size_t>(wrapped)] = size_at_dim;
     }
     int dev = 0;
     if (claim) {
       // get_device() is a signed 8-bit DeviceIndex; -1 (CPU) must stay -1, so the
-      // widening is sign-guarded instead of the checker's unsigned hop.
-      const auto raw_dev = tensors[valid < 0 ? 0 : valid].get_device();
-      dev = raw_dev < 0 ? -1 : static_cast<int>(raw_dev);
-      for (const at::Tensor &t : tensors) {
-        if (t.get_device() != dev) {
+      // widening is sign-guarded.
+      const Tensor &anchor = tensors[static_cast<size_t>(valid < 0 ? 0 : valid)];
+      dev = dev_index_of(anchor);
+      for (const Tensor &t : tensors) {
+        if (dev_index_of(t) != dev) {
           claim = false;
           break;
         }
       }
     }
     if (!claim) {
-      stats().fallback++;
-      profile().cat.fallbacks++;
-      return at::cat(tensors, dim);
+      std::string why = "dtype/dim/layout/device claim failed; inputs";
+      for (const Tensor &t : tensors) {
+        why += " [";
+        for (int64_t s : t.sizes()) why += std::to_string(s) + ",";
+        why += "]" + std::to_string(static_cast<int>(t.scalar_type())) + "/dev" +
+               std::to_string(dev_index_of(t)) + (t.is_contiguous() ? "/cont" : "/strided");
+      }
+      claim_fail("cat", why);
     }
     stats().cat++;
     profile().cat.calls++;
     const std::vector<int64_t> strides = out_strides_for(out_sizes, mf);
     int64_t numel = 1;
     for (int64_t s : out_sizes) numel *= s;
-    const Storage storage = alloc_storage(numel * elem_bytes(dtype), static_cast<int>(dev));
-    const at::Tensor out = compat::to_aten(storage, out_sizes, strides, dtype);
+    const Storage storage = alloc_storage(numel * elem_bytes(dtype), dev);
+    Tensor out = make_out(storage, out_sizes, strides, dtype);
     char *out_base = static_cast<char *>(storage->data);
-    cudaStream_t stream =
-        dev >= 0 ? at::cuda::getCurrentCUDAStream(static_cast<c10::DeviceIndex>(dev)).stream() : static_cast<cudaStream_t>(nullptr);
+    cudaStream_t stream = dev >= 0 ? cur_stream(dev) : static_cast<cudaStream_t>(nullptr);
     // Profile shape key: out sizes, wrapped dim, input count and per-input
     // contiguity - contiguity decides the memcpy-vs-kernel arm, so the key is
     // what makes the hot shapes' route visible next to their cost.
@@ -467,23 +463,23 @@ at::Tensor create_cat(at::TensorList tensors, int64_t dim) {
       std::string key;
       for (int64_t s : out_sizes) key += std::to_string(s) + "x";
       key += " d" + std::to_string(wrapped) + " n" + std::to_string(tensors.size()) + " [";
-      for (const at::Tensor &t : tensors) {
+      for (const Tensor &t : tensors) {
         key += cat_should_skip(t) ? "s" : t.is_contiguous() ? "c" : "n";
       }
       key += ']';
       shape_id = profile().shape_id(key);
       CreateProfile::ShapeAgg &agg = profile().shape_aggs[static_cast<size_t>(shape_id)];
       agg.count++;
-      for (const at::Tensor &t : tensors) {
+      for (const Tensor &t : tensors) {
         if (!cat_should_skip(t)) agg.bytes += t.numel() * elem_bytes(dtype);
       }
     }
     const auto host0 = std::chrono::steady_clock::now();
     profile().begin(profile().cat, dev >= 0, stream, shape_id);
     int64_t offset = 0;
-    for (const at::Tensor &t : tensors) {
+    for (const Tensor &t : tensors) {
       if (cat_should_skip(t)) continue;
-      const int64_t base_elems = offset * strides[wrapped];
+      const int64_t base_elems = offset * strides[static_cast<size_t>(wrapped)];
       copy_block(t, out_base + base_elems * elem_bytes(dtype), strides, elem_bytes(dtype),
                  stream, profile().on ? &profile().cat : nullptr);
       offset += t.size(wrapped);
@@ -496,22 +492,19 @@ at::Tensor create_cat(at::TensorList tensors, int64_t dim) {
     }
     return out;
   }
-  stats().fallback++;
-  profile().cat.fallbacks++;
-  return at::cat(tensors, dim);
+  claim_fail("cat", "expected a non-empty list of Tensors");
 }
 
-at::Tensor create_stack(at::TensorList tensors, int64_t dim) {
-  const bool enabled = create_enabled();
-  if (enabled && !tensors.empty() && !tensors[0].is_sparse()) {
-    const std::optional<int64_t> wrapped = wrap_dim(dim, tensors[0].dim() + 1);
-    bool equal = wrapped.has_value();
-    if (equal) {
-      const at::IntArrayRef entry = tensors[0].sizes();
-      for (const at::Tensor &t : tensors) {
-        if (t.sizes() != entry || t.is_sparse() || t.dim() > 8 ||
+Tensor create_stack(const std::vector<Tensor> &tensors, int64_t dim) {
+  if (!tensors.empty()) {
+    const int64_t wrapped = wrap_dim(dim, tensors[0].dim() + 1);
+    bool equal = true;
+    {
+      const IntArrayRef entry = tensors[0].sizes();
+      for (const Tensor &t : tensors) {
+        if (t.sizes() != entry || t.dim() > 8 ||
             !claim_dtype(t.scalar_type()) || t.scalar_type() != tensors[0].scalar_type() ||
-            t.get_device() != tensors[0].get_device()) {
+            dev_index_of(t) != dev_index_of(tensors[0])) {
           equal = false;
           break;
         }
@@ -523,15 +516,15 @@ at::Tensor create_stack(at::TensorList tensors, int64_t dim) {
       prof.stack.calls++;
       const auto host0 = prof.on ? std::chrono::steady_clock::now()
                                  : std::chrono::steady_clock::time_point{};
-      if (wrapped.value() < tensors[0].dim()) {
+      if (wrapped < tensors[0].dim()) {
         // TensorShape.cpp stack(): cat the raw tensors along wrapped_dim and
         // view to the stacked shape - one can always split a dimension.
-        at::Tensor out = create_cat(tensors, wrapped.value());
+        Tensor out = create_cat(tensors, wrapped);
         std::vector<int64_t> result_sizes(tensors[0].sizes().begin(),
                                           tensors[0].sizes().end());
-        result_sizes.insert(result_sizes.begin() + wrapped.value(),
+        result_sizes.insert(result_sizes.begin() + static_cast<size_t>(wrapped),
                             static_cast<int64_t>(tensors.size()));
-        at::Tensor viewed = out.view(result_sizes);
+        Tensor viewed = out.view(result_sizes);
         if (prof.on) {
           prof.stack.host_ms += std::chrono::duration<double, std::milli>(
                                     std::chrono::steady_clock::now() - host0)
@@ -541,10 +534,10 @@ at::Tensor create_stack(at::TensorList tensors, int64_t dim) {
       }
       // dim == tensors[0].dim(): view cannot express it - unsqueeze then cat
       // (get_stack_inputs unsqueezes at the RAW dim, cat wraps internally).
-      std::vector<at::Tensor> unsqueezed;
+      std::vector<Tensor> unsqueezed;
       unsqueezed.reserve(tensors.size());
-      for (const at::Tensor &t : tensors) unsqueezed.push_back(t.unsqueeze(dim));
-      at::Tensor out = create_cat(unsqueezed, dim);
+      for (const Tensor &t : tensors) unsqueezed.push_back(t.unsqueeze(dim));
+      Tensor out = create_cat(unsqueezed, dim);
       if (prof.on) {
         prof.stack.host_ms +=
             std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - host0)
@@ -553,76 +546,84 @@ at::Tensor create_stack(at::TensorList tensors, int64_t dim) {
       return out;
     }
   }
-  stats().fallback++;
-  profile().stack.fallbacks++;
-  return at::stack(tensors, dim);
+  std::string why = "size/layout claim failed on the input list;";
+  for (const Tensor &t : tensors) {
+    why += " [";
+    for (int64_t s : t.sizes()) why += std::to_string(s) + ",";
+    why += "]" + std::to_string(static_cast<int>(t.scalar_type())) + "/dev" +
+           std::to_string(dev_index_of(t));
+  }
+  claim_fail("stack", why);
 }
 
 namespace {
 /** compute_arange_size (RangeUtils.h) - double-precision ceil on the float
  *  branches; the int64 all-integral fast path mirrors the source branch. */
-int64_t arange_size(const at::Scalar &start, const at::Scalar &end,
-                    const at::Scalar &step, bool is_long) {
-  if (is_long && start.isIntegral(false) && end.isIntegral(false) && step.isIntegral(false)) {
-    const int64_t xstart = start.to<int64_t>(), xend = end.to<int64_t>(),
-                   xstep = step.to<int64_t>();
+int64_t arange_size(const CScalar &start, const CScalar &end,
+                    const CScalar &step, bool is_long) {
+  if (is_long && start.integral && end.integral && step.integral) {
+    const int64_t xstart = static_cast<int64_t>(start.v),
+                   xend = static_cast<int64_t>(end.v),
+                   xstep = static_cast<int64_t>(step.v);
     const int64_t sgn = (xstep > 0) - (xstep < 0);
     // The source divides int64 operands (truncating) BEFORE the ceil - the
     // double division would round 129/2 up to 65 where ATen says 64.
-    const double size_d = std::ceil((xend - xstart + xstep - sgn) / xstep);
+    const double size_d = std::ceil(static_cast<double>(xend - xstart + xstep - sgn) /
+                                    static_cast<double>(xstep));
     return static_cast<int64_t>(size_d);
   }
   return static_cast<int64_t>(
-      std::ceil((end.to<double>() - start.to<double>()) / step.to<double>()));
+      std::ceil((end.v - start.v) / step.v));
 }
 
-/** arange_check_bounds (RangeUtils.h); false where ATen would raise. */
-bool arange_bounds_ok(const at::Scalar &start, const at::Scalar &end,
-                      const at::Scalar &step) {
-  const double dstart = start.to<double>(), dend = end.to<double>(),
-               dstep = step.to<double>();
-  if (!(dstep > 0) && !(dstep < 0)) return false;
-  if (!std::isfinite(dstart) || !std::isfinite(dend)) return false;
-  return (dstep > 0 && dend >= dstart) || (dstep < 0 && dend <= dstart);
-}
-
-at::Tensor arange_out(const at::Scalar &start, const at::Scalar &end,
-                      const at::Scalar &step, const at::TensorOptions &options) {
-  const bool enabled = create_enabled();
-  const bool has_dtype = options.has_dtype();
-  const bool dtype_ok =
-      has_dtype ? options.dtype() == at::kFloat || options.dtype() == at::kLong
-                : start.isIntegral(false) && end.isIntegral(false) && step.isIntegral(false);
-  const at::Device device = options.has_device() ? options.device() : at::Device(at::kCPU);
-  const bool device_ok = device.type() == at::kCPU ||
-                         (device.type() == at::kCUDA && device.index() >= 0);
-  const bool is_long = has_dtype ? options.dtype() == at::kLong : true;
-  const bool cuda = device_ok && device.type() == at::kCUDA;
-  const int dev_index = cuda ? static_cast<int>(device.index()) : -1;
-  if (!enabled || !dtype_ok || !device_ok || !arange_bounds_ok(start, end, step)) {
-    stats().fallback++;
-    return at::arange(start, end, step, options);
+/** arange_check_bounds (RangeUtils.h); throws where ATen would raise. */
+void arange_check_bounds(const CScalar &start, const CScalar &end,
+                         const CScalar &step) {
+  const double dstart = start.v, dend = end.v, dstep = step.v;
+  if (!(dstep > 0) && !(dstep < 0)) {
+    claim_fail("arange", "step must be nonzero");
   }
+  if (!std::isfinite(dstart) || !std::isfinite(dend)) {
+    claim_fail("arange", "unsupported range: start/end must be finite");
+  }
+  if (!((dstep > 0 && dend >= dstart) || (dstep < 0 && dend <= dstart))) {
+    claim_fail("arange", "upper bound and lower bound inconsistent with step sign: " +
+                             std::to_string(dstart) + " " + std::to_string(dend) + " " +
+                             std::to_string(dstep));
+  }
+}
+
+Tensor arange_out(const CScalar &start, const CScalar &end,
+                  const CScalar &step, DType dtype, Device device) {
+  const bool dtype_ok = dtype == DType::Float || dtype == DType::Long;
+  // A CUDA index of -1 is ATen's unresolved current device (the kCUDA
+  // constant) - dev_index_of resolves it at allocation, so it claims.
+  const bool device_ok = device.is_cpu() || device.is_cuda();
+  arange_check_bounds(start, end, step);
+  if (!dtype_ok || !device_ok) {
+    claim_fail("arange", "dtype must be float32/long and device CPU/CUDA, got dtype " +
+                             std::to_string(static_cast<int>(dtype)));
+  }
+  const bool is_long = dtype == DType::Long;
+  const bool cuda = device.is_cuda();
+  const int dev_index = alloc_dev_index(device);
   // fp32 CPU claims only integral start/step (the ATen CPU kernel mixes a
   // vectorized fill whose lanes re-round (float(start+step*idx) + k*step),
-  // bit-equal to the double walkway only for exact values) - decided before
-  // the route counter so an unclaimed regime counts fallback only.
-  if (is_long || cuda ||
-      (start.isIntegral(false) && step.isIntegral(false))) {
+  // bit-equal to the double walkway only for exact values).
+  if (is_long || cuda || (start.integral && step.integral)) {
     const int64_t n = arange_size(start, end, step, is_long);
     const Storage storage = alloc_storage(n * (is_long ? 8 : 4), dev_index);
     stats().arange++;
     CreateProfile &prof = profile();
     prof.arange.calls++;
-    const at::Tensor out =
-        compat::to_aten(storage, {n}, {1}, is_long ? at::kLong : at::kFloat);
+    Tensor out = make_out(storage, {n}, {1}, dtype);
     if (n == 0) return out;
-    const cudaStream_t stream =
-        cuda ? at::cuda::getCurrentCUDAStream(static_cast<c10::DeviceIndex>(dev_index)).stream()
-             : static_cast<cudaStream_t>(nullptr);
+    const cudaStream_t stream = cuda ? cur_stream(dev_index)
+                                     : static_cast<cudaStream_t>(nullptr);
     prof.begin(prof.arange, cuda, stream);
     if (is_long) {
-      const int64_t xstart = start.to<int64_t>(), xstep = step.to<int64_t>();
+      const int64_t xstart = static_cast<int64_t>(start.v),
+                     xstep = static_cast<int64_t>(step.v);
       if (cuda) {
         draw_create_arange_i64(storage->data, xstart, xstep, n, stream);
       } else {
@@ -634,12 +635,13 @@ at::Tensor arange_out(const at::Scalar &start, const at::Scalar &end,
       return out;
     }
     if (cuda) {
-      draw_create_arange_f32(storage->data, start.to<float>(), step.to<float>(), n, stream);
+      draw_create_arange_f32(storage->data, static_cast<float>(start.v),
+                             static_cast<float>(step.v), n, stream);
       prof.end(prof.arange);
       return out;
     }
     prof.arange.cpu_ops++;
-    const double xstart = start.to<double>(), xstep = step.to<double>();
+    const double xstart = start.v, xstep = step.v;
     float *p = static_cast<float *>(storage->data);
     for (int64_t i = 0; i < n; i++) {
       p[i] = static_cast<float>(xstart + xstep * static_cast<double>(i));
@@ -647,62 +649,92 @@ at::Tensor arange_out(const at::Scalar &start, const at::Scalar &end,
     prof.end(prof.arange);
     return out;
   }
-  stats().fallback++;
-  return at::arange(start, end, step, options);
+  claim_fail("arange", "fp32 CPU arange is claimed only for integral start/step");
 }
 }  // namespace
 
-at::Tensor create_arange(const at::Scalar &end, const at::TensorOptions &options) {
-  return arange_out(at::Scalar(static_cast<int64_t>(0)), end, at::Scalar(static_cast<int64_t>(1)), options);
+Tensor create_arange(CScalar end, DType dtype, Device device) {
+  return arange_out(CScalar(static_cast<int64_t>(0)), end, CScalar(static_cast<int64_t>(1)),
+                    dtype, device);
 }
 
-at::Tensor create_arange(const at::Scalar &start, const at::Scalar &end,
-                         const at::TensorOptions &options) {
-  return arange_out(start, end, at::Scalar(static_cast<int64_t>(1)), options);
+Tensor create_arange(CScalar start, CScalar end, DType dtype, Device device) {
+  return arange_out(start, end, CScalar(static_cast<int64_t>(1)), dtype, device);
 }
 
-at::Tensor create_arange(const at::Scalar &start, const at::Scalar &end,
-                         const at::Scalar &step, const at::TensorOptions &options) {
-  return arange_out(start, end, step, options);
+Tensor create_arange(CScalar start, CScalar end, CScalar step, DType dtype,
+                     Device device) {
+  return arange_out(start, end, step, dtype, device);
 }
 
-at::Tensor create_linspace(const at::Tensor &start, const at::Tensor &end, int64_t steps,
-                           const at::TensorOptions &options) {
+Tensor create_linspace(const Tensor &start, const Tensor &end, int64_t steps,
+                       DType dtype, Device device) {
   // RangeFactories.cpp: the tensor overload checks 0-dim and delegates via
   // .item() to the scalar overload.
-  TORCH_CHECK(start.dim() == 0 && end.dim() == 0,
-              "linspace only supports 0-dimensional start and end tensors");
-  return create_linspace(start.item(), end.item(), steps, options);
+  if (start.dim() != 0 || end.dim() != 0) {
+    claim_fail("linspace", "only supports 0-dimensional start and end tensors");
+  }
+  return create_linspace(start.item<double>(), end.item<double>(), steps, dtype, device);
 }
 
-at::Tensor create_linspace(const at::Scalar &start, const at::Scalar &end, int64_t steps,
-                           const at::TensorOptions &options) {
-  const bool enabled = create_enabled();
-  const bool dtype_ok = options.has_dtype() && options.dtype() == at::kFloat;
-  const at::Device device = options.has_device() ? options.device() : at::Device(at::kCPU);
-  const bool device_ok = device.type() == at::kCPU ||
-                         (device.type() == at::kCUDA && device.index() >= 0);
-  if (!enabled || steps < 0 || !dtype_ok || !device_ok) {
-    stats().fallback++;
-    return at::linspace(start, end, steps, options);
+Tensor create_linspace(CScalar start, CScalar end, int64_t steps, DType dtype,
+                       Device device) {
+  // fp32 everywhere, plus the fp64 form (rope_pos's interpolation table walks
+  // in double on the ids' device - ATen's linspace double is start + step*i in
+  // double, exactly what the host loop below computes; the CUDA result rides a
+  // same-stream H2D copy).
+  const bool dtype_ok = dtype == DType::Float || dtype == DType::Double;
+  // -1 = ATen's unresolved current device, resolved at allocation.
+  const bool device_ok = device.is_cpu() || device.is_cuda();
+  if (steps < 0 || !dtype_ok || !device_ok) {
+    claim_fail("linspace", "dtype must be float32 (device CPU/CUDA), got dtype " +
+                               std::to_string(static_cast<int>(dtype)) + " steps " +
+                               std::to_string(steps));
   }
   stats().linspace++;
   CreateProfile &prof = profile();
   prof.linspace.calls++;
-  const bool cuda = device.type() == at::kCUDA;
-  const int dev_index = cuda ? static_cast<int>(device.index()) : -1;
+  const bool cuda = device.is_cuda();
+  const int dev_index = alloc_dev_index(device);
+  if (dtype == DType::Double) {
+    // The fp64 walk: ATen's linspace double = start + step*i in double
+    // (start/end/step narrowed at the entry, like scalar.to<double>). The CUDA
+    // form stages on the host and copies on the current stream - double
+    // arithmetic is device-independent, so the bits are the device kernel's.
+    const Storage store_d = alloc_storage(steps * 8, dev_index);
+    Tensor out = make_out(store_d, {steps}, {1}, DType::Double);
+    if (steps == 0) return out;
+    const double dstart = start.v, dend = end.v;
+    if (steps == 1) {
+      static_cast<double *>(store_d->data)[0] = dstart;
+      return out;
+    }
+    const double dstep = (dend - dstart) / static_cast<double>(steps - 1);
+    std::vector<double> staged(static_cast<size_t>(steps));
+    for (int64_t i = 0; i < steps; i++) {
+      staged[static_cast<size_t>(i)] = dstart + dstep * static_cast<double>(i);
+    }
+    if (dev_index >= 0) {
+      DRAW_CUDA_CHECK(cudaMemcpyAsync(store_d->data, staged.data(),
+                                      static_cast<size_t>(steps) * 8, cudaMemcpyHostToDevice,
+                                      cur_stream(dev_index)));
+    } else {
+      std::memcpy(store_d->data, staged.data(), static_cast<size_t>(steps) * 8);
+      prof.linspace.cpu_ops++;
+    }
+    return out;
+  }
   const Storage storage = alloc_storage(steps * 4, dev_index);
-  const at::Tensor out = compat::to_aten(storage, {steps}, {1}, at::kFloat);
+  Tensor out = make_out(storage, {steps}, {1}, DType::Float);
   if (steps == 0) return out;
-  const float fstart = start.to<float>(), fend = end.to<float>();
+  const float fstart = static_cast<float>(start.v), fend = static_cast<float>(end.v);
   if (steps == 1) {
     // ATen's fill_(start) arm: one element = start.to<scalar_t>().
     static_cast<float *>(storage->data)[0] = fstart;
     return out;
   }
   const cudaStream_t stream =
-      cuda ? at::cuda::getCurrentCUDAStream(static_cast<c10::DeviceIndex>(dev_index)).stream()
-           : static_cast<cudaStream_t>(nullptr);
+      cuda ? cur_stream(dev_index) : static_cast<cudaStream_t>(nullptr);
   prof.begin(prof.linspace, cuda, stream);
   if (cuda) {
     draw_create_linspace_f32(storage->data, fstart, fend, steps, stream);
@@ -722,20 +754,18 @@ at::Tensor create_linspace(const at::Scalar &start, const at::Scalar &end, int64
   return out;
 }
 
-at::Tensor create_pad(const at::Tensor &self, at::IntArrayRef pad,
-                      const at::Scalar &value) {
-  const bool enabled = create_enabled();
-  if (enabled && pad.size() % 2 == 0 && !self.is_quantized() && !self.is_sparse() &&
+Tensor create_pad(const Tensor &self, const IntArrayRef &pad, double value) {
+  if (pad.size() % 2 == 0 && self.defined() &&
       static_cast<int64_t>(pad.size()) / 2 <= self.dim() && claim_dtype(self.scalar_type()) &&
       (self.is_cuda() || self.is_cpu()) && self.dim() <= 8) {
-    // PadNd::constant_pad_nd verbatim: narrow negative pads off the input, the
-    // all-non-positive shortcut stays on ATen (clone arm), positive pads grow
-    // new_shape; output = empty(new_shape, suggest_memory_format) + fill_(value)
-    // + narrowed-view copy of the input.
+    // PadNd::constant_pad_nd verbatim: narrow negative pads off the input,
+    // positive pads grow new_shape; output = empty(new_shape, mf) +
+    // fill_(value) + narrowed-view copy of the input. The all-non-positive
+    // arm is ATen's clone shortcut, rebuilt over the own copy family.
     const int64_t l_inp = self.dim();
     const int64_t l_pad = static_cast<int64_t>(pad.size()) / 2;
     const int64_t l_diff = l_inp - l_pad;
-    at::Tensor c_input = self;
+    Tensor c_input = self;
     bool all_pads_non_positive = true;
     bool claim = true;
     for (int64_t i = l_diff; i < l_inp; i++) {
@@ -753,49 +783,71 @@ at::Tensor create_pad(const at::Tensor &self, at::IntArrayRef pad,
     }
     std::vector<int64_t> new_shape;
     if (!all_pads_non_positive) {
-      new_shape.reserve(l_diff + l_pad);
+      new_shape.reserve(static_cast<size_t>(l_diff + l_pad));
       for (int64_t i = 0; i < l_diff; i++) new_shape.push_back(self.size(i));
       for (int64_t i = 0; i < l_pad; i++) {
         const int64_t pad_idx = static_cast<int64_t>(pad.size()) - ((i + 1) * 2);
         const int64_t new_dim = self.size(l_diff + i) + pad[pad_idx] + pad[pad_idx + 1];
         if (new_dim < 0) {
-          claim = false;
-          break;
+          claim_fail("pad", "new shape dimension " + std::to_string(new_dim) +
+                                " at index " + std::to_string(l_diff + i) +
+                                " is negative");
         }
         new_shape.push_back(new_dim);
       }
     }
-    const at::MemoryFormat mf = self.suggest_memory_format();
-    if (claim && !all_pads_non_positive && mf != at::MemoryFormat::Contiguous &&
-        (mf != at::MemoryFormat::ChannelsLast || self.dim() != 4)) {
+    const MemoryFormat mf = self.suggest_memory_format();
+    if (claim && !all_pads_non_positive && mf != MemoryFormat::Contiguous &&
+        (mf != MemoryFormat::ChannelsLast && mf != MemoryFormat::ChannelsLast3d)) {
       claim = false;
     }
-    if (!claim || all_pads_non_positive) {
-      stats().fallback++;
-      profile().pad.fallbacks++;
-      return at::constant_pad_nd(self, pad, value);
+    if (!claim) {
+      claim_fail("pad", "memory format/layout claim failed (mf " +
+                            std::to_string(static_cast<int>(mf)) + " dim " +
+                            std::to_string(self.dim()) + ")");
     }
     stats().pad++;
     CreateProfile &prof = profile();
     prof.pad.calls++;
     const auto host0 = prof.on ? std::chrono::steady_clock::now()
                                : std::chrono::steady_clock::time_point{};
-    const at::ScalarType dtype = self.scalar_type();
-    const int dev = self.is_cuda() ? static_cast<int>(self.get_device()) : -1;
+    const DType dtype = self.scalar_type();
+    const int dev = dev_index_of(self);
+    if (all_pads_non_positive) {
+      // PadNd's clone shortcut: out = self.clone(); the narrowed output views
+      // copy the narrowed input views (identical byte walk, own family).
+      Tensor output = self.clone();
+      Tensor c_output = output;
+      for (int64_t i = l_diff; i < l_inp; i++) {
+        const int64_t pad_idx = 2 * (l_inp - i - 1);
+        if (pad[pad_idx] < 0) {
+          c_output = c_output.narrow(i, -pad[pad_idx], c_output.size(i) + pad[pad_idx]);
+        }
+        if (pad[pad_idx + 1] < 0) {
+          c_output = c_output.narrow(i, 0, c_output.size(i) + pad[pad_idx + 1]);
+        }
+      }
+      cudaStream_t stream =
+          self.is_cuda() ? cur_stream(dev) : static_cast<cudaStream_t>(nullptr);
+      prof.begin(prof.pad, self.is_cuda(), stream);
+      copy_block(c_input, static_cast<char *>(c_output.data_ptr()), c_output.strides(),
+                 elem_bytes(dtype), stream, prof.on ? &prof.pad : nullptr);
+      prof.end(prof.pad);
+      return output;
+    }
     const std::vector<int64_t> strides = out_strides_for(new_shape, mf);
     const int64_t fill_numel = std::accumulate(new_shape.begin(), new_shape.end(),
                                                int64_t{1}, std::multiplies<>());
     const Storage storage = alloc_storage(fill_numel * elem_bytes(dtype), dev);
-    const at::Tensor output = compat::to_aten(storage, new_shape, strides, dtype);
-    cudaStream_t stream = self.is_cuda()
-                              ? at::cuda::getCurrentCUDAStream(static_cast<c10::DeviceIndex>(dev)).stream()
-                              : static_cast<cudaStream_t>(nullptr);
+    Tensor output = make_out(storage, new_shape, strides, dtype);
+    cudaStream_t stream =
+        self.is_cuda() ? cur_stream(dev) : static_cast<cudaStream_t>(nullptr);
     prof.begin(prof.pad, self.is_cuda(), stream);
-    fill_dense(static_cast<char *>(storage->data), fill_pattern(value, dtype), fill_numel,
-               static_cast<int>(elem_bytes(dtype)), self.is_cuda(), stream);
+    fill_dense(static_cast<char *>(storage->data), fill_pattern(dtype, value),
+               fill_numel, static_cast<int>(elem_bytes(dtype)), self.is_cuda(), stream);
     // The narrowed-view copy: carve the positive pads out of the output, then
     // copy the narrowed input in (ATen's c_output.copy_(c_input)).
-    at::Tensor c_output = output;
+    Tensor c_output = output;
     for (int64_t i = l_diff; i < l_inp; i++) {
       const int64_t pad_idx = 2 * (l_inp - i - 1);
       if (pad[pad_idx] > 0) {
@@ -815,39 +867,43 @@ at::Tensor create_pad(const at::Tensor &self, at::IntArrayRef pad,
     }
     return output;
   }
-  stats().fallback++;
-  profile().pad.fallbacks++;
-  return at::constant_pad_nd(self, pad, value);
+  claim_fail("pad", "pad size/dtype/dim claim failed (pad len " +
+                        std::to_string(pad.size()) + " dim " +
+                        std::to_string(self.dim()) + " dtype " +
+                        std::to_string(static_cast<int>(self.scalar_type())) + ")");
 }
 
-at::Tensor create_index_select(const at::Tensor &self, int64_t dim,
-                               const at::Tensor &index) {
-  const bool enabled = create_enabled();
-  const bool claimable = enabled && self.is_cuda() && self.is_contiguous() &&
-                         self.dim() >= 1 && index.is_cuda() && index.is_contiguous() &&
-                         index.dim() <= 1 && index.scalar_type() == at::kLong &&
-                         claim_dtype(self.scalar_type()) && self.dim() <= 8;
+Tensor create_index_select(const Tensor &self_in, int64_t dim, const Tensor &index) {
+  // A strided CUDA self (the packed int8 embedding tables ride slice views
+  // with inter-row gaps) materializes first: contiguous() is layout-only, so
+  // the gather result is bitwise the ATen walk on the original strides.
+  const Tensor self = self_in.is_cuda() && !self_in.is_contiguous() ? self_in.contiguous()
+                                                                    : self_in;
+  const bool claimable = self.is_cuda() && self.is_contiguous() && self.dim() >= 1 &&
+                         index.is_cuda() && index.is_contiguous() &&
+                         index.dim() <= 1 && index.scalar_type() == DType::Long &&
+                         (claim_dtype(self.scalar_type()) ||
+                          self.scalar_type() == DType::Char) &&
+                         self.dim() <= 8;
   if (claimable) {
-    const std::optional<int64_t> wrapped = wrap_dim(dim, self.dim());
-    if (wrapped.has_value() && wrapped.value() < self.dim()) {
+    const int64_t wrapped = wrap_dim(dim, self.dim());
+    if (wrapped < self.dim()) {
       const int64_t num_indices = index.numel();
       std::vector<int64_t> sizes(self.sizes().begin(), self.sizes().end());
-      sizes[wrapped.value()] = num_indices;
+      sizes[static_cast<size_t>(wrapped)] = num_indices;
       int64_t out_total = 1;
       for (int64_t s : sizes) out_total *= s;
       stats().index_select++;
       CreateProfile &prof = profile();
       prof.index_select.calls++;
       const int64_t slice_elems =
-          out_total == 0 ? 0 : self.numel() / self.size(wrapped.value());
+          out_total == 0 ? 0 : self.numel() / self.size(wrapped);
       const Storage storage = alloc_storage(out_total * elem_bytes(self.scalar_type()),
-                                            static_cast<int>(self.get_device()));
-      const at::Tensor out =
-          compat::to_aten(storage, sizes, draw::contiguous_strides(
-              draw::IntArrayRef(sizes.data(), sizes.size())), self.scalar_type());
+                                            dev_index_of(self));
+      Tensor out = make_out(storage, sizes, contiguous_strides(sizes),
+                            self.scalar_type());
       if (out_total > 0) {
-        const cudaStream_t stream =
-            at::cuda::getCurrentCUDAStream(self.get_device()).stream();
+        const cudaStream_t stream = cur_stream(dev_index_of(self));
         prof.begin(prof.index_select, true, stream);
         draw_create_index_select(storage->data, self.const_data_ptr(),
                                  index.const_data_ptr(), num_indices, slice_elems,
@@ -860,241 +916,187 @@ at::Tensor create_index_select(const at::Tensor &self, int64_t dim,
       return out;
     }
   }
-  stats().fallback++;
-  profile().index_select.fallbacks++;
-  return at::index_select(self, dim, index);
+  std::string strides_desc;
+  for (int64_t s : self.strides().vec()) {
+    strides_desc += (strides_desc.empty() ? "" : ",") + std::to_string(s);
+  }
+  claim_fail("index_select",
+             "self must be CUDA contiguous (dim " +
+                 std::to_string(self.dim()) + ", device " +
+                 std::to_string(self.is_cuda() ? dev_index_of(self) : -1) + ", strides " +
+                 strides_desc + ", self_dt " +
+                 std::to_string(static_cast<int>(self.scalar_type())) + ", idx cuda " +
+                 std::to_string(index.is_cuda()) + " cont " +
+                 std::to_string(index.is_contiguous()) + " dim " +
+                 std::to_string(index.dim()) + " dt " +
+                 std::to_string(static_cast<int>(index.scalar_type())) + ")");
 }
 
 // ---------------------------------------------------------------------------
-// The creation base plane (round 11). The empty walk resolves options exactly
-// like ATen's TensorOptions merge: unset dtype = float (the process default is
-// never changed anywhere), unset device = CPU; anything outside the claim
-// routes to ATen so its errors surface.
+// The creation base plane (round 11). The empty walk resolves the request
+// exactly like ATen's TensorOptions merge: unset dtype = float (the process
+// default is never changed anywhere), unset device = CPU; anything outside the
+// claim throws.
 
 namespace {
-bool alloc_dtype_ok(at::ScalarType t) { return claim_dtype(t) || t == at::kChar; }
+bool alloc_dtype_ok(DType t) { return claim_dtype(t) || t == DType::Char || t == DType::Double; }
 
-at::Device options_device(const at::TensorOptions &options) {
-  return options.has_device() ? options.device() : at::Device(at::kCPU);
-}
-
-std::optional<std::vector<int64_t>> mf_strides(at::IntArrayRef sizes,
-                                               std::optional<at::MemoryFormat> mf) {
-  if (!mf.has_value() || mf.value() == at::MemoryFormat::Contiguous) {
-    return draw::contiguous_strides(draw::IntArrayRef(sizes.data(), sizes.size()));
+std::optional<std::vector<int64_t>> mf_strides(const IntArrayRef &sizes,
+                                               std::optional<MemoryFormat> mf) {
+  if (!mf.has_value() || mf.value() == MemoryFormat::Contiguous) {
+    return contiguous_strides(sizes);
   }
-  if (mf.value() == at::MemoryFormat::ChannelsLast && sizes.size() == 4) {
-    return draw::channels_last_strides(draw::IntArrayRef(sizes.data(), sizes.size()));
+  if (mf.value() == MemoryFormat::ChannelsLast && sizes.size() == 4) {
+    return channels_last_strides(sizes);
+  }
+  if (mf.value() == MemoryFormat::ChannelsLast3d && sizes.size() == 5) {
+    // ATen's compute_strides for the 5-D CL3d shape: the spatial dims wrap
+    // [W, H, D] innermost after the channel, batch outermost.
+    const int64_t D = sizes[2], H = sizes[3], W = sizes[4], C = sizes[1];
+    std::vector<int64_t> s(5);
+    s[0] = C * D * H * W;
+    s[1] = 1;
+    s[2] = C * H * W;
+    s[3] = C * W;
+    s[4] = C;
+    return s;
   }
   return std::nullopt;
 }
 
-/** Shared allocation arm: throws nothing, returns nullopt outside the claim. */
-std::optional<at::Tensor> empty_walk(at::IntArrayRef sizes, at::IntArrayRef strides,
-                                     const at::TensorOptions &options) {
-  const bool enabled = create_enabled();
-  const bool dtype_ok = options.has_dtype() ? alloc_dtype_ok(options.dtype().toScalarType()) : true;
-  const at::Device device = options_device(options);
-  const bool device_ok = device.type() == at::kCPU ||
-                         (device.type() == at::kCUDA && device.index() >= 0);
-  if (!enabled || !dtype_ok || !device_ok) return std::nullopt;
-  const at::ScalarType dtype = options.has_dtype() ? options.dtype().toScalarType() : at::kFloat;
+/** Shared allocation arm: throws outside the claim. */
+Tensor empty_walk(const IntArrayRef &sizes, const IntArrayRef &strides, DType dtype,
+                  Device device) {
+  const bool dtype_ok = alloc_dtype_ok(dtype);
+  // -1 = ATen's unresolved current device, resolved at allocation.
+  const bool device_ok = device.is_cpu() || device.is_cuda();
+  if (!dtype_ok || !device_ok) {
+    claim_fail("empty", "dtype " + std::to_string(static_cast<int>(dtype)) +
+                            " device " + (device.is_cuda() ? "cuda" : "cpu") +
+                            " outside the claim set");
+  }
   int64_t numel = 1;
   for (int64_t s : sizes) numel *= s;
-  const int dev = device.type() == at::kCUDA ? static_cast<int>(device.index()) : -1;
+  const int dev = alloc_dev_index(device);
   const Storage storage = alloc_storage(numel * elem_bytes(dtype), dev);
-  return compat::to_aten(storage, sizes, strides, dtype);
-}
-
-at::Tensor empty_or_fallback(at::IntArrayRef sizes,
-                             std::optional<at::MemoryFormat> mf,
-                             const at::TensorOptions &options) {
-  const std::optional<std::vector<int64_t>> strides = mf_strides(sizes, mf);
-  if (!strides.has_value()) {
-    stats().fallback++;
-    profile().empty.fallbacks++;
-    return mf.has_value() ? at::empty(sizes, options.memory_format(mf))
-                          : at::empty(sizes, options);
-  }
-  std::optional<at::Tensor> out = empty_walk(sizes, strides.value(), options);
-  if (!out.has_value()) {
-    stats().fallback++;
-    profile().empty.fallbacks++;
-    return mf.has_value() ? at::empty(sizes, options.memory_format(mf))
-                          : at::empty(sizes, options);
-  }
-  stats().empty++;
-  profile().empty.calls++;
-  return out.value();
-}
-
-/** TensorFactories.cpp infer_full_options: the fill value picks the dtype when
- *  options carries none (get_default_dtype() is float in this process). */
-at::TensorOptions infer_full_options(const at::Scalar &value,
-                                     const at::TensorOptions &options) {
-  if (!options.has_dtype()) {
-    if (value.isBoolean()) return options.dtype(at::kBool);
-    if (value.isIntegral(false)) return options.dtype(at::kLong);
-    return options.dtype(at::kFloat);
-  }
-  return options;
-}
-
-/** empty_like's Preserve walk (TensorFactories.cpp empty_like): dense
- *  non-overlapping inputs keep their own strides; the infer_dense_strides arm
- *  and the unsupported-format requests stay on ATen. */
-at::Tensor empty_like_or_fallback(const at::Tensor &self,
-                                  std::optional<at::MemoryFormat> mf) {
-  const bool enabled = create_enabled();
-  if (!enabled || !(self.is_cpu() || self.is_cuda()) || self.is_sparse() ||
-      self.is_quantized()) {
-    stats().fallback++;
-    profile().empty.fallbacks++;
-    return mf.has_value() ? at::empty_like(self, mf.value()) : at::empty_like(self);
-  }
-  if (mf.has_value()) {
-    return empty_or_fallback(self.sizes(), mf, self.options());
-  }
-  if (!self.is_non_overlapping_and_dense()) {
-    stats().fallback++;
-    profile().empty.fallbacks++;
-    return at::empty_like(self);
-  }
-  std::optional<at::Tensor> out = empty_walk(self.sizes(), self.strides(), self.options());
-  if (!out.has_value()) {
-    stats().fallback++;
-    profile().empty.fallbacks++;
-    return at::empty_like(self);
-  }
-  stats().empty++;
-  profile().empty.calls++;
-  return out.value();
-}
-
-/** The fill after any empty walk: one constant bit pattern over the whole
- *  storage (permutation-safe: every slot receives the same value). */
-void fill_out(const at::Tensor &out, const at::Scalar &value) {
-  const int64_t numel = out.numel();
-  if (numel == 0) return;
-  const bool cuda = out.is_cuda();
-  const cudaStream_t stream =
-      cuda ? at::cuda::getCurrentCUDAStream(out.get_device()).stream()
-           : static_cast<cudaStream_t>(nullptr);
-  profile().begin(profile().fill, cuda, stream);
-  fill_dense(static_cast<char *>(out.mutable_data_ptr()),
-             fill_pattern(value, out.scalar_type()), numel,
-             static_cast<int>(elem_bytes(out.scalar_type())), cuda, stream);
-  profile().end(profile().fill);
+  return make_out(storage, sizes, strides, dtype);
 }
 }  // namespace
 
-at::Tensor create_empty(at::IntArrayRef sizes, const at::TensorOptions &options,
-                        std::optional<at::MemoryFormat> memory_format) {
-  // The format rides the explicit argument or the options themselves (callers
-  // write options().memory_format(mf) like they did for at::empty).
-  std::optional<at::MemoryFormat> mf = memory_format;
-  if (!mf.has_value() && options.has_memory_format()) mf = options.memory_format_opt();
-  const bool dtype_ok =
-      options.has_dtype() ? alloc_dtype_ok(options.dtype().toScalarType()) : true;
-  if (!dtype_ok || !mf_strides(sizes, mf).has_value()) {
-    stats().fallback++;
-    profile().empty.fallbacks++;
-    return mf.has_value() ? at::empty(sizes, options.memory_format(mf))
-                          : at::empty(sizes, options);
-  }
-  return empty_or_fallback(sizes, mf, options);
-}
-
-at::Tensor create_empty_strided(at::IntArrayRef sizes, at::IntArrayRef strides,
-                                const at::TensorOptions &options) {
-  std::optional<at::Tensor> out = empty_walk(sizes, strides, options);
-  if (!out.has_value()) {
-    stats().fallback++;
-    profile().empty.fallbacks++;
-    return at::empty_strided(sizes, strides, options);
+Tensor create_empty(const IntArrayRef &sizes, DType dtype, Device device,
+                    std::optional<MemoryFormat> memory_format) {
+  const std::optional<std::vector<int64_t>> strides = mf_strides(sizes, memory_format);
+  if (!strides.has_value()) {
+    claim_fail("empty", "memory format must be Contiguous or ChannelsLast(4-D)");
   }
   stats().empty++;
   profile().empty.calls++;
-  return out.value();
+  return empty_walk(sizes, strides.value(), dtype, device);
 }
 
-at::Tensor create_empty_like(const at::Tensor &self,
-                             std::optional<at::MemoryFormat> memory_format) {
-  return empty_like_or_fallback(self, memory_format);
+Tensor create_empty_strided(const IntArrayRef &sizes, const IntArrayRef &strides,
+                            DType dtype, Device device) {
+  stats().empty++;
+  profile().empty.calls++;
+  return empty_walk(sizes, strides, dtype, device);
 }
 
-at::Tensor create_zeros(at::IntArrayRef sizes, const at::TensorOptions &options) {
-  at::Tensor out = create_empty(sizes, options);
+Tensor create_empty_like(const Tensor &self, std::optional<MemoryFormat> memory_format) {
+  if (!self.is_cpu() && !self.is_cuda()) {
+    claim_fail("empty_like", "unsupported device");
+  }
+  if (memory_format.has_value()) {
+    stats().empty++;
+    profile().empty.calls++;
+    return empty_walk(self.sizes(), mf_strides(self.sizes(), memory_format).value(),
+                      self.scalar_type(), self.device());
+  }
+  if (!self.is_non_overlapping_and_dense()) {
+    // ATen's infer_dense_strides arm: a non-dense input gets a contiguous
+    // output - the same walk, own allocator.
+    stats().empty++;
+    profile().empty.calls++;
+    return empty_walk(self.sizes(), contiguous_strides(self.sizes()), self.scalar_type(),
+                      self.device());
+  }
+  stats().empty++;
+  profile().empty.calls++;
+  return empty_walk(self.sizes(), self.strides(), self.scalar_type(), self.device());
+}
+
+Tensor create_zeros(const IntArrayRef &sizes, DType dtype, Device device) {
+  Tensor out = create_empty(sizes, dtype, device);
   stats().fill++;
   profile().fill.calls++;
-  fill_out(out, at::Scalar(0.0));
+  out.zero_();
   return out;
 }
 
-at::Tensor create_ones(at::IntArrayRef sizes, const at::TensorOptions &options) {
-  // TensorFactories.cpp ones = full(size, 1.): the fill value rides the same
-  // dtype inference as full's.
-  return create_full(sizes, at::Scalar(1.0), options);
+Tensor create_ones(const IntArrayRef &sizes, DType dtype, Device device) {
+  // TensorFactories.cpp ones = full(size, 1.).
+  return create_full(sizes, 1.0, dtype, device);
 }
 
-at::Tensor create_full(at::IntArrayRef sizes, const at::Scalar &value,
-                       const at::TensorOptions &options) {
-  const at::TensorOptions resolved = infer_full_options(value, options);
-  at::Tensor out = create_empty(sizes, resolved);
+Tensor create_full(const IntArrayRef &sizes, double value, DType dtype, Device device) {
+  Tensor out = create_empty(sizes, dtype, device);
   stats().fill++;
   profile().fill.calls++;
-  fill_out(out, value);
+  if (out.numel() == 0) return out;
+  const bool cuda = out.is_cuda();
+  const cudaStream_t stream =
+      cuda ? cur_stream(dev_index_of(out)) : static_cast<cudaStream_t>(nullptr);
+  profile().begin(profile().fill, cuda, stream);
+  fill_dense(static_cast<char *>(out.data_ptr()), fill_pattern(dtype, value),
+             out.numel(), static_cast<int>(element_size(dtype)), cuda, stream);
+  profile().end(profile().fill);
   return out;
 }
 
-at::Tensor create_zeros_like(const at::Tensor &self) {
-  at::Tensor out = empty_like_or_fallback(self, std::nullopt);
+Tensor create_zeros_like(const Tensor &self) {
+  Tensor out = create_empty_like(self);
   stats().fill++;
   profile().fill.calls++;
-  fill_out(out, at::Scalar(0.0));
+  out.zero_();
   return out;
 }
 
-at::Tensor create_ones_like(const at::Tensor &self) {
-  at::Tensor out = empty_like_or_fallback(self, std::nullopt);
+Tensor create_ones_like(const Tensor &self) {
+  Tensor out = create_empty_like(self);
   stats().fill++;
   profile().fill.calls++;
-  fill_out(out, at::Scalar(1.0));
+  fill_dense(static_cast<char *>(out.data_ptr()), fill_pattern(out.scalar_type(), 1.0),
+             out.numel(), static_cast<int>(out.element_size()), out.is_cuda(),
+             out.is_cuda() ? cur_stream(dev_index_of(out))
+                           : static_cast<cudaStream_t>(nullptr));
   return out;
 }
 
-at::Tensor create_full_like(const at::Tensor &self, const at::Scalar &value) {
+Tensor create_full_like(const Tensor &self, double value) {
   // full_like infers the dtype from the value only when self.options carries
   // none - it always does, so the value rides self's dtype here.
-  at::Tensor out = empty_like_or_fallback(self, std::nullopt);
+  Tensor out = create_empty_like(self);
   stats().fill++;
   profile().fill.calls++;
-  fill_out(out, value);
+  if (out.numel() == 0) return out;
+  fill_dense(static_cast<char *>(out.data_ptr()), fill_pattern(out.scalar_type(), value),
+             out.numel(), static_cast<int>(out.element_size()), out.is_cuda(),
+             out.is_cuda() ? cur_stream(dev_index_of(out))
+                           : static_cast<cudaStream_t>(nullptr));
   return out;
 }
 
 namespace {
-/** tensor_walk resolves the device index itself (ATen resolves an indexless
- *  CUDA device to the current device at execution time), so an indexless
- *  request falls back instead of landing dev -1 in the CUDA allocation path. */
-bool tensor_device_ok(const at::TensorOptions &options) {
-  const at::Device device = options_device(options);
-  return device.type() == at::kCPU ||
-         (device.type() == at::kCUDA && device.index() >= 0);
-}
-/** tensor_cpu (Utils.cpp) + the .to(device) leg of tensor_backend: empty +
- *  std::copy semantics, i.e. one static_cast per element. The CUDA leg copies
- *  the staged CPU bytes H2D on the current stream (ATen's non_blocking=false
- *  sync is a host-timing detail, not a bit-level one). */
+/** tensor_walk: tensor_cpu (Utils.cpp) = empty + std::copy semantics, i.e.
+ *  one static_cast per element. The CUDA leg copies the staged CPU bytes H2D
+ *  on the current stream (ATen's non_blocking=false sync is a host-timing
+ *  detail, not a bit-level one). */
 template <typename T, typename scalar_t>
-at::Tensor tensor_walk(at::ArrayRef<T> values, const at::TensorOptions &options,
-                       at::ScalarType dtype) {
-  const at::Device device = options_device(options);
-  const bool cuda = device.type() == at::kCUDA;
-  const int dev = cuda ? static_cast<int>(device.index()) : -1;
+Tensor tensor_walk(const std::vector<T> &values, DType dtype, Device device) {
+  const bool cuda = device.is_cuda();
+  const int dev = alloc_dev_index(device);
   const int64_t n = static_cast<int64_t>(values.size());
   const Storage storage = alloc_storage(n * elem_bytes(dtype), dev);
-  const at::Tensor out = compat::to_aten(storage, {n}, {1}, dtype);
+  Tensor out = make_out(storage, {n}, {1}, dtype);
   if (n == 0) return out;
   stats().tensor++;
   profile().tensor.calls++;
@@ -1102,157 +1104,130 @@ at::Tensor tensor_walk(at::ArrayRef<T> values, const at::TensorOptions &options,
   if (cuda) {
     const Storage host = alloc_storage(n * elem_bytes(dtype), -1);
     scalar_t *stage = static_cast<scalar_t *>(host->data);
-    for (int64_t i = 0; i < n; i++) stage[i] = static_cast<scalar_t>(values[i]);
-    const cudaStream_t stream =
-        at::cuda::getCurrentCUDAStream(static_cast<c10::DeviceIndex>(dev)).stream();
+    for (int64_t i = 0; i < n; i++) stage[i] = static_cast<scalar_t>(values[static_cast<size_t>(i)]);
+    const cudaStream_t stream = cur_stream(dev);
     prof.begin(prof.tensor, true, stream);
-    C10_CUDA_CHECK(cudaMemcpyAsync(storage->data, stage, n * elem_bytes(dtype),
-                                   cudaMemcpyHostToDevice, stream));
+    DRAW_CUDA_CHECK(cudaMemcpyAsync(storage->data, stage, n * elem_bytes(dtype),
+                                    cudaMemcpyHostToDevice, stream));
     prof.end(prof.tensor);
   } else {
     scalar_t *dst = static_cast<scalar_t *>(storage->data);
     prof.tensor.cpu_ops++;
-    for (int64_t i = 0; i < n; i++) dst[i] = static_cast<scalar_t>(values[i]);
+    for (int64_t i = 0; i < n; i++) dst[i] = static_cast<scalar_t>(values[static_cast<size_t>(i)]);
   }
   return out;
 }
 }  // namespace
 
-at::Tensor create_tensor(at::ArrayRef<int32_t> values, const at::TensorOptions &options) {
-  const at::ScalarType dtype = options.has_dtype() ? options.dtype().toScalarType() : at::kInt;
-  if (!create_enabled() || (dtype != at::kInt && dtype != at::kLong && dtype != at::kFloat) ||
-      !tensor_device_ok(options)) {
-    stats().fallback++;
-    return at::tensor(values, options);
-  }
-  if (dtype == at::kLong) return tensor_walk<int32_t, int64_t>(values, options, dtype);
-  if (dtype == at::kFloat) return tensor_walk<int32_t, float>(values, options, dtype);
-  return tensor_walk<int32_t, int32_t>(values, options, dtype);
+Tensor create_tensor(const std::vector<int32_t> &values, DType dtype, Device device) {
+  if (dtype == DType::Long) return tensor_walk<int32_t, int64_t>(values, dtype, device);
+  if (dtype == DType::Float) return tensor_walk<int32_t, float>(values, dtype, device);
+  if (dtype == DType::Int) return tensor_walk<int32_t, int32_t>(values, dtype, device);
+  claim_fail("tensor", "int32 source claims int/long/float dtypes, got " +
+                           std::to_string(static_cast<int>(dtype)));
 }
 
-at::Tensor create_tensor(at::ArrayRef<int64_t> values, const at::TensorOptions &options) {
-  const at::ScalarType dtype = options.has_dtype() ? options.dtype().toScalarType() : at::kLong;
-  if (!create_enabled() || (dtype != at::kInt && dtype != at::kLong && dtype != at::kFloat) ||
-      !tensor_device_ok(options)) {
-    stats().fallback++;
-    return at::tensor(values, options);
-  }
-  if (dtype == at::kInt) return tensor_walk<int64_t, int32_t>(values, options, dtype);
-  if (dtype == at::kFloat) return tensor_walk<int64_t, float>(values, options, dtype);
-  return tensor_walk<int64_t, int64_t>(values, options, dtype);
+Tensor create_tensor(const std::vector<int64_t> &values, DType dtype, Device device) {
+  if (dtype == DType::Int) return tensor_walk<int64_t, int32_t>(values, dtype, device);
+  if (dtype == DType::Float) return tensor_walk<int64_t, float>(values, dtype, device);
+  if (dtype == DType::Long) return tensor_walk<int64_t, int64_t>(values, dtype, device);
+  if (dtype == DType::Double) return tensor_walk<int64_t, double>(values, dtype, device);
+  claim_fail("tensor", "int64 source claims int/long/float/double dtypes, got " +
+                           std::to_string(static_cast<int>(dtype)));
 }
 
-at::Tensor create_tensor(at::ArrayRef<float> values, const at::TensorOptions &options) {
-  const at::ScalarType dtype = options.has_dtype() ? options.dtype().toScalarType() : at::kFloat;
-  if (!create_enabled() || dtype != at::kFloat || !tensor_device_ok(options)) {
-    stats().fallback++;
-    return at::tensor(values, options);
-  }
-  return tensor_walk<float, float>(values, options, dtype);
+Tensor create_tensor(const std::vector<float> &values, DType dtype, Device device) {
+  if (dtype == DType::Float) return tensor_walk<float, float>(values, dtype, device);
+  claim_fail("tensor", "float source claims float dtype, got " +
+                           std::to_string(static_cast<int>(dtype)));
 }
 
-at::Tensor create_tensor(at::ArrayRef<double> values, const at::TensorOptions &options) {
-  const at::ScalarType dtype = options.has_dtype() ? options.dtype().toScalarType() : at::kDouble;
-  if (!create_enabled() || (dtype != at::kFloat && dtype != at::kDouble) ||
-      !tensor_device_ok(options)) {
-    stats().fallback++;
-    return at::tensor(values, options);
-  }
-  if (dtype == at::kFloat) return tensor_walk<double, float>(values, options, dtype);
-  return tensor_walk<double, double>(values, options, dtype);
+Tensor create_tensor(const std::vector<double> &values, DType dtype, Device device) {
+  if (dtype == DType::Float) return tensor_walk<double, float>(values, dtype, device);
+  if (dtype == DType::Double) return tensor_walk<double, double>(values, dtype, device);
+  claim_fail("tensor", "double source claims float/double dtypes, got " +
+                           std::to_string(static_cast<int>(dtype)));
 }
 
-std::vector<at::Tensor> create_chunk(const at::Tensor &self, int64_t chunks, int64_t dim) {
-  if (create_enabled() && !self.is_sparse() && !self.is_quantized() && self.dim() > 0 &&
-      chunks > 0) {
-    const std::optional<int64_t> wrapped = wrap_dim(dim, self.dim());
-    if (wrapped.has_value()) {
-      stats().chunk++;
-      profile().chunk.calls++;
-      const int64_t n = self.size(wrapped.value());
-      const int64_t split = (n + chunks - 1) / chunks;
-      std::vector<int64_t> sizes;
-      if (split == 0 && n == 0) {
-        // The all-zero walk keeps an explicit chunk count (TensorShape.cpp
-        // chunk's split_with_sizes branch).
-        sizes.assign(static_cast<size_t>(chunks), 0);
-      } else {
-        const int64_t num = (n + split - 1) / split;
-        const int64_t last = split - (split * num - n);
-        sizes.assign(static_cast<size_t>(num - 1), split);
-        sizes.push_back(last);
-      }
-      std::vector<at::Tensor> out;
-      out.reserve(sizes.size());
-      int64_t start = 0;
-      for (int64_t len : sizes) {
-        out.push_back(self.narrow(wrapped.value(), start, len));
-        start += len;
-      }
-      return out;
+std::vector<Tensor> create_chunk(const Tensor &self, int64_t chunks, int64_t dim) {
+  if (self.dim() > 0 && chunks > 0) {
+    const int64_t wrapped = wrap_dim(dim, self.dim());
+    stats().chunk++;
+    profile().chunk.calls++;
+    const int64_t n = self.size(wrapped);
+    const int64_t split = (n + chunks - 1) / chunks;
+    std::vector<int64_t> sizes;
+    if (split == 0 && n == 0) {
+      // The all-zero walk keeps an explicit chunk count (TensorShape.cpp
+      // chunk's split_with_sizes branch).
+      sizes.assign(static_cast<size_t>(chunks), 0);
+    } else {
+      const int64_t num = (n + split - 1) / split;
+      const int64_t last = split - (split * num - n);
+      sizes.assign(static_cast<size_t>(num - 1), split);
+      sizes.push_back(last);
     }
+    std::vector<Tensor> out;
+    out.reserve(sizes.size());
+    int64_t start = 0;
+    for (int64_t len : sizes) {
+      out.push_back(self.narrow(wrapped, start, len));
+      start += len;
+    }
+    return out;
   }
-  stats().fallback++;
-  profile().chunk.fallbacks++;
-  return at::chunk(self, chunks, dim);
+  claim_fail("chunk", "chunks must be positive, dim count " +
+                          std::to_string(self.dim()));
 }
 
-at::Tensor create_embedding(const at::Tensor &weight, const at::Tensor &indices) {
+Tensor create_embedding(const Tensor &weight, const Tensor &indices) {
   // Embedding.cpp embedding_symint: 1-D indices ride index_select(0, indices);
   // n-D indices reshape(-1) first, then view back.
-  if (create_enabled() && weight.dim() == 2 && indices.dim() >= 1 &&
-      indices.scalar_type() == at::kLong) {
+  if (weight.dim() == 2 && indices.dim() >= 1 && indices.scalar_type() == DType::Long) {
     stats().embedding++;
     profile().embedding.calls++;
-    at::Tensor flat =
-        indices.dim() == 1 ? indices : indices.reshape(-1);
-    at::Tensor out = create_index_select(weight, 0, flat);
+    Tensor flat = indices.dim() == 1 ? indices : indices.reshape({-1});
+    Tensor out = create_index_select(weight, 0, flat);
     if (indices.dim() == 1) return out;
     std::vector<int64_t> size(indices.sizes().begin(), indices.sizes().end());
     for (int64_t d = 1; d < weight.dim(); d++) size.push_back(weight.size(d));
     return out.view(size);
   }
-  stats().fallback++;
-  profile().embedding.fallbacks++;
-  return at::embedding(weight, indices);
+  claim_fail("embedding", "weight must be 2-D and indices int64 >= 1-D (weight dim " +
+                              std::to_string(weight.dim()) + ", indices dim " +
+                              std::to_string(indices.dim()) + ")");
 }
 
 namespace {
-at::Tensor tril_triu_walk(const at::Tensor &self, int64_t k, bool upper) {
-  const bool claimable = create_enabled() && self.dim() >= 2 && self.is_contiguous() &&
+Tensor tril_triu_walk(const Tensor &self, int64_t k, bool upper) {
+  const bool claimable = self.dim() >= 2 && self.is_contiguous() &&
                          (self.is_cuda() || self.is_cpu()) &&
-                         (claim_dtype(self.scalar_type()) || self.scalar_type() == at::kChar);
+                         (claim_dtype(self.scalar_type()) || self.scalar_type() == DType::Char);
   if (!claimable) {
-    stats().fallback++;
-    profile().tril.fallbacks++;
-    return upper ? at::triu(self, k) : at::tril(self, k);
+    claim_fail(upper ? "triu" : "tril",
+               "self must be CUDA/CPU contiguous >= 2-D, got dim " +
+                   std::to_string(self.dim()) + " dtype " +
+                   std::to_string(static_cast<int>(self.scalar_type())));
   }
-  const at::ScalarType dtype = self.scalar_type();
+  const DType dtype = self.scalar_type();
   const int64_t total = self.numel();
-  std::optional<at::Tensor> out =
-      empty_walk(self.sizes(), draw::contiguous_strides(draw::IntArrayRef(self.sizes().data(), self.sizes().size())), self.options());
-  if (!out.has_value()) {
-    stats().fallback++;
-    profile().tril.fallbacks++;
-    return upper ? at::triu(self, k) : at::tril(self, k);
-  }
+  Tensor out = create_empty(self.sizes(), dtype, self.device());
   stats().tril++;
   profile().tril.calls++;
-  if (total == 0) return out.value();
+  if (total == 0) return out;
   const bool cuda = self.is_cuda();
   const int64_t w = self.size(-1);
   const int64_t h = self.size(-2);
   if (cuda) {
-    const cudaStream_t stream =
-        at::cuda::getCurrentCUDAStream(self.get_device()).stream();
+    const cudaStream_t stream = cur_stream(dev_index_of(self));
     profile().begin(profile().tril, true, stream);
-    draw_create_tril_triu(out.value().mutable_data_ptr(), self.const_data_ptr(), total, h, w, k,
+    draw_create_tril_triu(out.data_ptr(), self.const_data_ptr(), total, h, w, k,
                           upper ? 1 : 0, static_cast<int>(elem_bytes(dtype)), stream);
     profile().end(profile().tril);
   } else {
     profile().tril.cpu_ops++;
     const char *in = static_cast<const char *>(self.const_data_ptr());
-    char *dst = static_cast<char *>(out.value().mutable_data_ptr());
+    char *dst = static_cast<char *>(out.data_ptr());
     const int elem = static_cast<int>(elem_bytes(dtype));
     for (int64_t i = 0; i < total; i++) {
       const int64_t col = i % w;
@@ -1265,15 +1240,15 @@ at::Tensor tril_triu_walk(const at::Tensor &self, int64_t k, bool upper) {
       }
     }
   }
-  return out.value();
+  return out;
 }
 }  // namespace
 
-at::Tensor create_tril(const at::Tensor &self, int64_t diagonal) {
+Tensor create_tril(const Tensor &self, int64_t diagonal) {
   return tril_triu_walk(self, diagonal, /*upper=*/false);
 }
 
-at::Tensor create_triu(const at::Tensor &self, int64_t diagonal) {
+Tensor create_triu(const Tensor &self, int64_t diagonal) {
   return tril_triu_walk(self, diagonal, /*upper=*/true);
 }
 

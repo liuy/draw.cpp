@@ -15,8 +15,7 @@
 #include <nlohmann/json.hpp>
 #include <stb_image_write.h>
 
-#include <ATen/cuda/CUDAContext.h>
-#include <torch/torch.h>
+#include <cuda_runtime_api.h>
 
 #include "cli.h"
 #include "image.h"
@@ -92,7 +91,10 @@ void usage() {
 
 void cmd_info(const std::string &models) {
   std::printf("draw %s\n", draw::kVersion);
-  std::printf("cuda available: %d\n", static_cast<int>(at::cuda::is_available()));
+  int dev_count = 0;
+  cudaError_t dev_err = cudaGetDeviceCount(&dev_count);
+  std::printf("cuda available: %d\n",
+              static_cast<int>(dev_err == cudaSuccess && dev_count > 0));
   const std::string root = draw::weights_root(models);
   const char *files[] = {"diffusion_models/qwen_image_2.1_int8_convrot.safetensors",
                          "text_encoders/qwen3vl_8b_int8_convrot.safetensors",

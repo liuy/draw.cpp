@@ -20,6 +20,9 @@
 #include "copy.h"
 #include "elt.h"
 #include "quant.h"
+#include "sdpa_flash.h"
+#include "cudnn_sdpa.h"
+#include "sdpa_memeff.h"
 #include "safetensors.h"
 #include "tensor.h"
 

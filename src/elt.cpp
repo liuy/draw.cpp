@@ -22,8 +22,12 @@ EltRouteStats &stats() {
 std::string form_of(const Tensor &t) {
   std::string d = t.is_cuda() ? "cuda" : "cpu";
   int dt = static_cast<int>(t.scalar_type());
+  std::string sizes;
+  for (int64_t s : t.sizes().vec()) {
+    sizes += (sizes.empty() ? "" : "x") + std::to_string(s);
+  }
   return d + " dt" + std::to_string(dt) + (t.is_contiguous() ? " cont" : " strided") + " n" +
-         std::to_string(t.numel());
+         std::to_string(t.numel()) + "[" + sizes + "]";
 }
 
 bool dense_bf16(const Tensor &t) {
@@ -40,16 +44,6 @@ bool dense_f16(const Tensor &t) {
 
 int elem_bytes(DType t) { return static_cast<int>(element_size(t)); }
 
-// The generic-kernel dtype code (4=f32, 6=f64, 8=bf16, 9=f16).
-int dtype_code(DType t) {
-  switch (t) {
-    case DType::Float: return 4;
-    case DType::Double: return 6;
-    case DType::BFloat16: return 8;
-    case DType::Half: return 9;
-    default: return -1;
-  }
-}
 
 bool dense_any(const Tensor &t) { return dense_f32(t) || dense_bf16(t) || dense_f16(t); }
 
@@ -99,15 +93,58 @@ void cpu_scalar_strided(Tensor &x, double s, SOp op) {
 }
 
 }  // namespace
+// The generic-kernel dtype code (4=f32, 6=f64, 8=bf16, 9=f16).
+int dtype_code(DType t) {
+  switch (t) {
+    case DType::Float: return 4;
+    case DType::Double: return 6;
+    case DType::BFloat16: return 8;
+    case DType::Half: return 9;
+    case DType::Long: return 3;
+    case DType::Int: return 2;
+    default: return -1;
+  }
+}
 
 // The addcmul t2 operand form: 1 = dense same-shape, 2 = the (B,mid,1) ones_like
 // tail, 0 = the (B,1,d) gate; -1 = not a claimed form.
 int addcmul_t2_form(const Tensor &self, const Tensor &t2) {
-  if (!t2.is_cuda() || t2.scalar_type() != DType::BFloat16 || self.dim() != 3) return -1;
-  const int64_t b = self.size(0), mid = self.size(1), d = self.size(2);
+  // The kernel contract flattens self to (b, mid, d); the te rope injection
+  // calls it on a 4-D selected view (b, heads, m, d) whose tail collapses the
+  // same way.
+  // The bf16 walk pins bf16 t2; the fp32 promoted walk (the vision rope
+  // injection) pins fp32 t2 - the dtype follows the self side's form.
+  if (!t2.is_cuda() || (self.dim() != 3 && self.dim() != 4)) {
+    return -1;
+  }
+  const bool bf16_walk = self.scalar_type() == DType::BFloat16 && t2.scalar_type() == DType::BFloat16;
+  const bool f32_walk = self.scalar_type() == DType::Float && t2.scalar_type() == DType::Float;
+  if (!bf16_walk && !f32_walk) {
+    return -1;
+  }
+  const int64_t b = self.size(0);
+  const int64_t mid = self.dim() == 3 ? self.size(1) : self.size(1);
+  const int64_t d = self.numel() / (b * mid);
   if (t2.dim() == 3 && t2.size(0) == b && t2.size(1) == mid && t2.size(2) == d) return 1;
   if (t2.dim() == 3 && t2.size(0) == b && t2.size(1) == mid && t2.size(2) == 1) return 2;
   if (t2.dim() == 3 && t2.size(0) == b && t2.size(1) == 1 && t2.size(2) == d) return 0;
+  // the vision rope's (T, 1) matrix column select: a 2-D (b, 1) full-tail
+  // broadcast (the ATen addcmul_ broadcasts it to (b, mid, d) the same way).
+  if (self.dim() == 3 && t2.dim() == 2 && t2.size(0) == b && t2.size(1) == 1) return 3;
+  if (self.dim() == 3 && t2.dim() == 3 && t2.size(0) == b && t2.size(1) == 1 &&
+      t2.size(2) == 1) {
+    return 3;
+  }
+  // The leading-1 forms: t2 broadcast over the whole flattened (b, mid, d)
+  // tail with period d - the te injection's (b, m, d) 3-D and the vision
+  // injection's (b, 1, m, d) 4-D alike (gi = i % d). Form 1 (dense) wins the
+  // check order when t2 carries the mid axis itself.
+  // The batch dim may ride the broadcast too (flux3's t2 (1, m, d) against
+  // (2, mid, m, d)): i % d cycles correctly whether t2 carries the batch or
+  // the broadcast supplies it.
+  if (t2.dim() >= 3 && t2.numel() == d) {
+    return 4;
+  }
   return -1;
 }
 
@@ -118,13 +155,18 @@ Tensor addcmul(const Tensor &self, const Tensor &tensor1, const Tensor &tensor2)
   // forms - the gate [., 1, d], the dense same-shape, the ones_like (B, mid, 1) tail;
   // a non-contiguous gate (the mod3 chunk views) rides a contiguous copy.
   const int t2_form = addcmul_t2_form(self, tensor2);
-  if (t2_form >= 0 && dense_bf16(self) && dense_bf16(tensor1) && self.dim() == 3 &&
-      self.numel() > 0) {
+  if (t2_form >= 0 && dense_bf16(self) && dense_bf16(tensor1) &&
+      (self.dim() == 3 || self.dim() == 4) && self.numel() > 0) {
     ++stats().addcmul;
     const Tensor t2c = tensor2.is_contiguous() ? tensor2 : tensor2.contiguous();
+    // The kernel contract flattens the leading axes into (b, mid, d) - the
+    // 3-D forms keep their literal dims, the 4-D te form collapses the tail.
+    const int64_t kb = self.size(0);
+    const int64_t kmid = self.dim() == 3 ? self.size(1) : self.size(1);
+    const int64_t kd = self.numel() / (kb * kmid);
     Tensor out = empty_like(self, std::nullopt);
     draw_elt_addcmul_bf16(self.const_data_ptr(), tensor1.const_data_ptr(), t2c.const_data_ptr(),
-                          out.data_ptr(), self.size(0), self.size(1), self.size(2), t2_form,
+                          out.data_ptr(), kb, kmid, kd, t2_form,
                           stream());
     return out;
   }
@@ -134,14 +176,17 @@ Tensor addcmul(const Tensor &self, const Tensor &tensor1, const Tensor &tensor2)
 void addcmul_into(Tensor &self, const Tensor &tensor1, const Tensor &tensor2) {
   const int t2_form = addcmul_t2_form(self, tensor2);
   const bool t1_ok = tensor1.is_cuda() && tensor1.scalar_type() == DType::BFloat16;
-  if (t1_ok && t2_form >= 0 && self.dim() == 3 &&
+  if (t1_ok && t2_form >= 0 && (self.dim() == 3 || self.dim() == 4) &&
       self.scalar_type() == DType::BFloat16 && self.numel() > 0) {
     ++stats().addcmul;
     const Tensor t2c = tensor2.is_contiguous() ? tensor2 : tensor2.contiguous();
+    const int64_t kb = self.size(0);
+    const int64_t kmid = self.size(1);
+    const int64_t kd = self.numel() / (kb * kmid);
     if (self.is_contiguous()) {
       const Tensor t1c = tensor1.is_contiguous() ? tensor1 : tensor1.contiguous();
       draw_elt_addcmul_bf16(self.const_data_ptr(), t1c.const_data_ptr(), t2c.const_data_ptr(),
-                            self.data_ptr(), self.size(0), self.size(1), self.size(2), t2_form,
+                            self.data_ptr(), kb, kmid, kd, t2_form,
                             stream());
       return;
     }
@@ -154,10 +199,59 @@ void addcmul_into(Tensor &self, const Tensor &tensor1, const Tensor &tensor2) {
     copy_into(dst, self);
     const Tensor t1c = tensor1.is_contiguous() ? tensor1 : tensor1.contiguous();
     draw_elt_addcmul_bf16(stage.const_data_ptr(), t1c.const_data_ptr(), t2c.const_data_ptr(),
-                          stage.data_ptr(), self.size(0), self.size(1), self.size(2), t2_form,
+                          stage.data_ptr(), kb, kmid, kd, t2_form,
                           stream());
     Tensor alias = self;
     copy_into(alias, stage);
+    return;
+  }
+  // The fp32 promoted form (the vision rope injection: result_type(bf16,
+  // fp32) = fp32 - self fp32 (the tt*diag product), t1 the bf16 hidden slice,
+  // t2 the fp32 matrix column): t1 widens exactly, the product rounds, then
+  // the add rounds - ATen's two-rounding fp32 walk. The same t2 forms as the
+  // bf16 walk (0/1/2/4); strided self rides the stage/scatter pair.
+  const int t2_form_f = addcmul_t2_form(self, tensor2);
+  const bool f32_ok = self.is_cuda() && self.scalar_type() == DType::Float &&
+                      self.dim() >= 3 && self.numel() > 0 && tensor1.is_cuda() &&
+                      tensor2.is_cuda() && tensor2.scalar_type() == DType::Float &&
+                      (tensor1.scalar_type() == DType::BFloat16 ||
+                       tensor1.scalar_type() == DType::Float);
+  if (f32_ok) {
+    ++stats().addcmul;
+    // The general fp32 walk: self's broadcast shape, t1/t2 materialized into
+    // it (pure placement byte moves for the strided views), then a flattened
+    // form-1 fma pass - elementwise, so the staging is bitwise the ATen
+    // TensorIterator walk for every dimensionality.
+    // bcast_shape takes Tensors, so the pair-of-pairs walk is inline here.
+    const int64_t nd = std::max(std::max(self.dim(), tensor1.dim()), tensor2.dim());
+    std::vector<int64_t> shape(static_cast<size_t>(nd), 1);
+    for (int64_t d = 1; d <= nd; d++) {
+      const int64_t ss[3] = {d <= self.dim() ? self.size(self.dim() - d) : 1,
+                             d <= tensor1.dim() ? tensor1.size(tensor1.dim() - d) : 1,
+                             d <= tensor2.dim() ? tensor2.size(tensor2.dim() - d) : 1};
+      const int64_t m = std::max(ss[0], std::max(ss[1], ss[2]));
+      if (ss[0] != m && ss[0] != 1) throw std::runtime_error("addcmul_: shape mismatch");
+      if (ss[1] != m && ss[1] != 1) throw std::runtime_error("addcmul_: shape mismatch");
+      if (ss[2] != m && ss[2] != 1) throw std::runtime_error("addcmul_: shape mismatch");
+      shape[static_cast<size_t>(nd - static_cast<size_t>(d))] = m;
+    }
+    Tensor sc = self.is_contiguous() ? self : self.contiguous();
+    Tensor t1c = tensor1.contiguous().to(DType::Float);
+    Tensor t2c = tensor2.contiguous();
+    Tensor aa = sc.sizes() == IntArrayRef(shape) ? sc : fam::bcast_materialize(sc, shape);
+    Tensor bb1 = t1c.sizes() == IntArrayRef(shape) ? t1c : fam::bcast_materialize(t1c, shape);
+    Tensor bb2 = t2c.sizes() == IntArrayRef(shape) ? t2c : fam::bcast_materialize(t2c, shape);
+    const int64_t total = aa.numel();
+    if (self.is_contiguous() && aa.sizes() == self.sizes()) {
+      draw_elt_addcmul_f32(aa.const_data_ptr(), bb1.const_data_ptr(), bb2.const_data_ptr(),
+                           self.data_ptr(), 1, 1, total, 1, stream());
+      return;
+    }
+    Tensor lin = empty(aa.sizes(), aa.options());
+    draw_elt_addcmul_f32(aa.const_data_ptr(), bb1.const_data_ptr(), bb2.const_data_ptr(),
+                         lin.data_ptr(), 1, 1, total, 1, stream());
+    Tensor alias = self;
+    copy_into(alias, lin);
     return;
   }
   throw std::runtime_error("addcmul_: unsupported form (claimed: dense bf16 CUDA [B,mid,d]), got " + form_of(self) + " / " + form_of(tensor1) + " / " + form_of(tensor2));
@@ -227,14 +321,25 @@ Tensor gelu_tanh(const Tensor &x) {
 }
 
 Tensor tanh(const Tensor &x) {
-  if (dense_any(x) && x.numel() > 0) {
+  // A strided input rides the contiguous staging line (a value-neutral byte
+  // move for an elementwise walk); the output propagates a dense
+  // non-overlapping input's layout through ew_out_like.
+  if (x.numel() > 0 && x.is_cuda() &&
+      (x.scalar_type() == DType::BFloat16 || x.scalar_type() == DType::Float ||
+       x.scalar_type() == DType::Half)) {
     ++stats().tanh;
-    Tensor out = empty_like(x, std::nullopt);
-    draw_ew_unary(x.const_data_ptr(), out.data_ptr(), x.numel(), 12,
-                  dtype_code(x.scalar_type()), stream());
+    const Tensor xc = x.is_contiguous() ? x : x.contiguous();
+    Tensor lin = empty_like(xc, std::nullopt);
+    draw_ew_unary(xc.const_data_ptr(), lin.data_ptr(), xc.numel(), 12,
+                  dtype_code(xc.scalar_type()), stream());
+    if (x.is_contiguous()) return lin;
+    Tensor out = ew_out_like(x);
+    Tensor dst = out;
+    copy_into(dst, lin);
     return out;
   }
-  throw std::runtime_error("tanh: unsupported form (claimed: dense bf16/fp32/f16 CUDA)");
+  throw std::runtime_error("tanh: unsupported form (claimed: dense bf16/fp32/f16 CUDA), got " +
+                           form_of(x));
 }
 
 
@@ -308,6 +413,20 @@ void add_into(Tensor &self, const Tensor &other) {
                             self.numel(), dtype_code(self.scalar_type()), stream());
           return;
         }
+        // A strided self (the conv's channels-last output bias add): stage to
+        // a contiguous line, run the same kernel, scatter back - every
+        // element reads/writes exactly once, bitwise the direct walk.
+        if (self.is_cuda() && dense_any(full_other)) {
+          ++stats().add;
+          Tensor stage = empty(self.sizes(), self.options());
+          Tensor dst = stage;
+          copy_into(dst, self);
+          draw_elt_add_code(stage.const_data_ptr(), full_other.const_data_ptr(), stage.data_ptr(),
+                            stage.numel(), dtype_code(self.scalar_type()), stream());
+          Tensor alias = self;
+          copy_into(alias, stage);
+          return;
+        }
       }
     }
   }
@@ -370,9 +489,28 @@ void add_into(Tensor &self, const Tensor &other) {
 
 Tensor sub_t(const Tensor &a, const Tensor &b) {
   // A non-contiguous operand rides a contiguous copy (a value-neutral byte
-  // move - elementwise sub is stride-free in value).
+  // move - elementwise sub is stride-free in value). The CPU fp32 broadcast
+  // form (the sampler's CPU probes): dense_any covers CUDA only, so the CPU
+  // pair gets its own exact host walk below.
   Tensor ac = a.is_contiguous() ? a : a.contiguous();
   Tensor bc2 = b.is_contiguous() ? b : b.contiguous();
+  if (a.is_cpu() && b.is_cpu() && a.scalar_type() == DType::Float &&
+      b.scalar_type() == DType::Float && ac.numel() > 0 && bc2.numel() > 0) {
+    ++stats().sub;
+    const auto shape = ac.numel() == bc2.numel() ? std::nullopt : bcast_shape(ac, bc2);
+    Tensor aa = ac, bb = bc2;
+    if (shape.has_value()) {
+      aa = bcast_materialize(ac, *shape);
+      bb = bcast_materialize(bc2, *shape);
+    }
+    Tensor lin = empty(aa.sizes(), aa.options());
+    const float *ap = aa.const_data_ptr<float>();
+    const float *bp = bb.const_data_ptr<float>();
+    float *op = lin.data_ptr<float>();
+    const int64_t db = bb.numel();
+    for (int64_t i = 0; i < aa.numel(); i++) op[i] = ap[i] - bp[db == 1 ? 0 : i];
+    return lin;
+  }
   const bool bc = bc2.numel() == 1 || bc2.numel() == ac.numel();
   const auto shape = bc ? std::nullopt : bcast_shape(ac, bc2);
   if (dense_any(ac) && dense_any(bc2) && ac.numel() > 0 &&
@@ -436,6 +574,24 @@ Tensor mul_t(const Tensor &a, const Tensor &b) {
   if (!claim) {
     throw std::runtime_error("mul: unsupported form (claimed: dense same-dtype fp32/bf16/f16 CUDA), got " + form_of(ac) + " / " + form_of(bc2));
   }
+  // The production CPU form (the tiled decode's ps * mask feather weighting):
+  // one IEEE mul per element, so the host loop is bitwise the ATen walk in any
+  // order; a strided side rides the contiguous staging line both ways.
+  if (a.is_cpu() && b.is_cpu() && a.scalar_type() == DType::Float &&
+      b.scalar_type() == DType::Float && ac.numel() > 0 && bc2.numel() > 0 &&
+      (same2 || bc_shape.has_value() || (broadcast && (ac.numel() == 1 || bc2.numel() == 1)))) {
+    ++stats().mul;
+    Tensor aa = bcast_materialize(ac, bc_shape.has_value() ? *bc_shape
+                                                           : (bc2.numel() == 1 ? ac.sizes().vec()
+                                                                               : bc2.sizes().vec()));
+    Tensor bb = bcast_materialize(bc2, aa.sizes().vec());
+    Tensor out = empty(aa.sizes(), TensorOptions().dtype_(DType::Float).device_(kCPU));
+    const float *ap = aa.const_data_ptr<float>();
+    const float *bp = bb.const_data_ptr<float>();
+    float *op = out.data_ptr<float>();
+    for (int64_t i = 0; i < aa.numel(); i++) op[i] = ap[i] * bp[i];
+    return out;
+  }
   ++stats().mul;
   if (bc_shape.has_value()) {
     const Tensor aa = bcast_materialize(ac, *bc_shape);
@@ -494,6 +650,75 @@ Tensor div_t(const Tensor &a, const Tensor &b) {
                    ac.numel(), db, 3, dtype_code(ac.scalar_type()), stream());
     return out;
   }
+  // The production CPU form (the tiled decode's out.div_(out_div) and the
+  // sampler's CPU probes): one IEEE true division per element, staged through
+  // contiguous lines when strided.
+
+  const auto cpu_bc = bc_.numel() == 1 || bc_.numel() == ac.numel()
+                          ? std::nullopt
+                          : bcast_shape(ac, bc_);
+  // The CPU bf16 broadcast (the quant probes' x.div(s_math) on bf16): the
+  // widening walk, exact per element.
+  if (a.is_cpu() && b.is_cpu() && a.scalar_type() == DType::BFloat16 &&
+      b.scalar_type() == DType::BFloat16 && ac.numel() > 0 && bc_.numel() > 0 &&
+      (bc_.numel() == 1 || bc_.numel() == ac.numel() || cpu_bc.has_value())) {
+    ++stats().div;
+    Tensor aa = bcast_materialize(ac, cpu_bc.has_value() ? *cpu_bc : ac.sizes().vec());
+    Tensor bb = bcast_materialize(bc_, cpu_bc.has_value() ? *cpu_bc : bc_.sizes().vec());
+    Tensor out = empty(aa.sizes(), TensorOptions().dtype_(DType::BFloat16).device_(kCPU));
+    const uint16_t *ap = reinterpret_cast<const uint16_t *>(aa.const_data_ptr());
+    const uint16_t *bp = reinterpret_cast<const uint16_t *>(bb.const_data_ptr());
+    uint16_t *op = reinterpret_cast<uint16_t *>(out.data_ptr());
+    const int64_t db = bb.numel();
+    for (int64_t i = 0; i < aa.numel(); i++) {
+      op[i] = host_f32_to_bf16(host_bf16_to_f32(ap[i]) / host_bf16_to_f32(bp[db == 1 ? 0 : i]));
+    }
+    return out;
+  }
+  if (a.is_cpu() && b.is_cpu() && ac.scalar_type() == DType::Float &&
+      bc_.scalar_type() == DType::Float && ac.numel() > 0 &&
+      (bc_.numel() == 1 || bc_.numel() == ac.numel() || cpu_bc.has_value())) {
+    ++stats().div;
+    Tensor aa = ac.is_contiguous() ? ac : [&] {
+      Tensor t = empty(ac.sizes(), ac.options());
+      Tensor d = t;
+      copy_into(d, ac);
+      return t;
+    }();
+    Tensor bb = bc_.is_contiguous() ? bc_ : [&] {
+      Tensor t = empty(bc_.sizes(), bc_.options());
+      Tensor d = t;
+      copy_into(d, bc_);
+      return t;
+    }();
+    if (cpu_bc.has_value()) {
+      // The general CPU broadcast (the sampler's sigma divisor probe):
+      // bcast_materialize is a pure placement byte move and the IEEE divide
+      // is exact per element, so the host loop is bitwise the ATen walk.
+      Tensor aa = bcast_materialize(ac, *cpu_bc);
+      Tensor bb = bcast_materialize(bc_, *cpu_bc);
+      Tensor out = empty(aa.sizes(), TensorOptions().dtype_(DType::Float).device_(kCPU));
+      const float *ap2 = aa.const_data_ptr<float>();
+      const float *bp2 = bb.const_data_ptr<float>();
+      float *op2 = out.data_ptr<float>();
+      for (int64_t i = 0; i < aa.numel(); i++) op2[i] = ap2[i] / bp2[i];
+      return out;
+    }
+    Tensor out = empty(ac.sizes(), TensorOptions().dtype_(DType::Float).device_(kCPU));
+    const float *ap = aa.const_data_ptr<float>();
+    const float *bp = bb.const_data_ptr<float>();
+    float *op = out.data_ptr<float>();
+    const int64_t db = bb.numel();
+    for (int64_t i = 0; i < ac.numel(); i++) op[i] = ap[i] / bp[db == 1 ? 0 : i];
+    if (!a.is_contiguous() || !std::equal(a.sizes().begin(), a.sizes().end(),
+                                          out.sizes().begin()) || !out.is_contiguous()) {
+      Tensor staged = ew_out_like(a);
+      Tensor d = staged;
+      copy_into(d, out);
+      return staged;
+    }
+    return out;
+  }
   throw std::runtime_error("div: unsupported form (claimed: dense fp32/bf16/f16 CUDA, [1]/ch bc), got " + form_of(a) + " / " + form_of(b));
 }
 
@@ -540,22 +765,77 @@ Tensor mul_outer(const Tensor &a, const Tensor &b) {
 }
 
 Tensor clamp_t(const Tensor &x, const Tensor &lo, const Tensor &hi) {
+  // The CPU fp32 form (the quant probes build the bounds host-side): one
+  // fminf/fmaxf per element - exact, any walk order. The bounds ride either
+  // the [1] scalar form or the same-shape elementwise form (quant_rowwise's
+  // per-row clamp(amn, amax, +inf)).
+  if (x.is_cpu() && lo.is_cpu() && hi.is_cpu() && x.scalar_type() == DType::Float &&
+      lo.scalar_type() == DType::Float && hi.scalar_type() == DType::Float &&
+      x.numel() > 0 && x.is_contiguous() &&
+      (lo.numel() == 1 || lo.sizes() == x.sizes()) &&
+      (hi.numel() == 1 || hi.sizes() == x.sizes())) {
+    ++stats().clamp;
+    Tensor lin = empty(x.sizes(), x.options());
+    const float *xp = x.const_data_ptr<float>();
+    const float *lp = lo.const_data_ptr<float>();
+    const float *hp = hi.const_data_ptr<float>();
+    float *op = lin.data_ptr<float>();
+    for (int64_t i = 0; i < x.numel(); i++) {
+      float v = xp[i];
+      v = v < lp[lo.numel() == 1 ? 0 : i] ? lp[lo.numel() == 1 ? 0 : i] : v;
+      op[i] = v > hp[hi.numel() == 1 ? 0 : i] ? hp[hi.numel() == 1 ? 0 : i] : v;
+    }
+    return lin;
+  }
   Tensor xc = x.is_contiguous() ? x : x.contiguous();
   Tensor loc = lo.is_contiguous() ? lo : lo.contiguous();
   Tensor hic = hi.is_contiguous() ? hi : hi.contiguous();
-  if (dense_f32(xc) && dense_f32(loc) && dense_f32(hic) && loc.numel() == 1 && hic.numel() == 1 &&
-      xc.numel() > 0) {
+  // The elementwise-bounds CUDA form (quant_rowwise's clamp(amn, amax, +inf)):
+  // the elementwise clamp kernel reads lo[i], hi[i] per element - fminf/fmaxf
+  // per element is exact, so the result is bitwise the ATen broadcast.
+  if (x.is_cuda() && dense_f32(xc) && dense_f32(loc) && dense_f32(hic) && xc.numel() > 0 &&
+      (loc.numel() == 1 || loc.sizes() == xc.sizes()) &&
+      (hic.numel() == 1 || hic.sizes() == xc.sizes())) {
     ++stats().clamp;
     Tensor lin = empty_like(xc, std::nullopt);
-    draw_elt_clamp_f32(xc.const_data_ptr(), loc.const_data_ptr(), hic.const_data_ptr(),
-                       lin.data_ptr(), xc.numel(), stream());
+    if (loc.numel() == 1 && hic.numel() == 1) {
+      draw_elt_clamp_f32(xc.const_data_ptr(), loc.const_data_ptr(), hic.const_data_ptr(),
+                         lin.data_ptr(), xc.numel(), stream());
+    } else {
+      draw_elt_clamp_ew_f32(xc.const_data_ptr(), loc.contiguous().const_data_ptr(),
+                            hic.contiguous().const_data_ptr(), lin.data_ptr(), xc.numel(),
+                            stream());
+    }
     if (x.is_contiguous()) return lin;
     Tensor out = ew_out_like(x);
     Tensor dst = out;
     copy_into(dst, lin);
     return out;
   }
-  throw std::runtime_error("clamp: unsupported form (claimed: dense fp32 CUDA, [1] bounds), got " + form_of(x));
+  // The CPU fp32 form (the quant probes build the bounds host-side): one
+  // fminf/fmaxf per element - exact, any walk order.
+  if (x.is_cpu() && lo.is_cpu() && hi.is_cpu() && x.scalar_type() == DType::Float &&
+      lo.scalar_type() == DType::Float && hi.scalar_type() == DType::Float &&
+      x.numel() > 0 && x.is_contiguous() &&
+      (lo.numel() == 1 || lo.sizes() == x.sizes()) &&
+      (hi.numel() == 1 || hi.sizes() == x.sizes())) {
+    ++stats().clamp;
+    Tensor lin = empty(x.sizes(), x.options());
+    const float *xp = x.const_data_ptr<float>();
+    const float *lp = lo.const_data_ptr<float>();
+    const float *hp = hi.const_data_ptr<float>();
+    float *op = lin.data_ptr<float>();
+    for (int64_t i = 0; i < x.numel(); i++) {
+      float v = xp[i];
+      const float l = lp[lo.numel() == 1 ? 0 : i];
+      const float h = hp[hi.numel() == 1 ? 0 : i];
+      v = v < l ? l : v;
+      op[i] = v > h ? h : v;
+    }
+    return lin;
+  }
+  throw std::runtime_error("clamp: unsupported form (claimed: dense fp32 CUDA, [1] bounds), got " +
+                           form_of(x) + " / " + form_of(lo) + " / " + form_of(hi));
 }
 
 Tensor where(const Tensor &mask, const Tensor &broadcast_a, const Tensor &b) {
@@ -588,10 +868,37 @@ Tensor unary(const Tensor &x, UOp op) {
   const bool cuda_ok = x.is_cuda() &&
                        (x.scalar_type() == DType::Float || x.scalar_type() == DType::BFloat16 ||
                         x.scalar_type() == DType::Half || x.scalar_type() == DType::Double);
+  const bool cpu_bf16_ok =
+      x.is_cpu() && x.is_contiguous() && x.scalar_type() == DType::BFloat16;
   const bool cpu_ok =
       x.is_cpu() && x.is_contiguous() && x.scalar_type() == DType::Float;
-  if (!cuda_ok && !cpu_ok) {
+  if (!cuda_ok && !cpu_ok && !cpu_bf16_ok) {
     throw std::runtime_error("unary: unsupported form (claimed: dense fp32/bf16/f16/f64 CUDA or fp32 CPU), got " + form_of(x));
+  }
+  if (cpu_bf16_ok) {
+    // The quant probes' t.round_() on bf16: widen fp32, apply, round back -
+    // ATen's CPU bf16 unary walk.
+    ++stats().unary;
+    Tensor out = empty_like(x, std::nullopt);
+    const uint16_t *ip = reinterpret_cast<const uint16_t *>(x.const_data_ptr());
+    uint16_t *obp = reinterpret_cast<uint16_t *>(out.data_ptr());
+    for (int64_t i = 0; i < x.numel(); i++) {
+      const float a = host_bf16_to_f32(ip[i]);
+      float r;
+      switch (op) {
+        case UOp::Round: r = std::nearbyint(a); break;
+        case UOp::Floor: r = std::floor(a); break;
+        case UOp::Abs: r = std::fabs(a); break;
+        case UOp::Neg: r = -a; break;
+        case UOp::Cos: r = std::cos(a); break;
+        case UOp::Sin: r = std::sin(a); break;
+        case UOp::Exp: r = std::exp(a); break;
+        case UOp::Sqrt: r = std::sqrt(a); break;
+        case UOp::Rsqrt: r = 1.0f / std::sqrt(a); break;
+      }
+      obp[i] = host_f32_to_bf16(r);
+    }
+    return out;
   }
   if (cpu_ok) {
     ++stats().cpu;
@@ -615,17 +922,16 @@ Tensor unary(const Tensor &x, UOp op) {
     }
     return out;
   }
-  const Tensor xc = x.is_contiguous() ? x : x.contiguous();
   if (x.is_contiguous()) {
     ++stats().unary;
-    Tensor out = empty_like(xc, std::nullopt);
-    draw_ew_unary(xc.const_data_ptr(), out.data_ptr(), xc.numel(), static_cast<int>(op),
-                  dtype_code(xc.scalar_type()), stream());
+    Tensor out = empty_like(x, std::nullopt);
+    draw_ew_unary(x.const_data_ptr(), out.data_ptr(), x.numel(), static_cast<int>(op),
+                  dtype_code(x.scalar_type()), stream());
     return out;
   }
-  Tensor lin = empty(xc.sizes(), TensorOptions().dtype_(xc.scalar_type()).device_(xc.device()));
-  draw_ew_unary(xc.const_data_ptr(), lin.data_ptr(), xc.numel(), static_cast<int>(op),
-                dtype_code(xc.scalar_type()), stream());
+  Tensor lin = empty(x.sizes(), TensorOptions().dtype_(x.scalar_type()).device_(x.device()));
+  draw_ew_unary(x.const_data_ptr(), lin.data_ptr(), x.numel(), static_cast<int>(op),
+                dtype_code(x.scalar_type()), stream());
   Tensor out = ew_out_like(x);
   Tensor dst = out;
   copy_into(dst, lin);
@@ -636,7 +942,56 @@ Tensor scalar_op(const Tensor &x, double s, SOp op) {
   // The production CPU forms (sigma tables, the encode *2-1, the tiled decode's
   // process_output chain) are fp32 IEEE per-element walks; the CUDA forms ride
   // the kernel. eq returns bool. A strided CPU view rides a contiguous line
-  // both ways.
+  // both ways. The CPU bf16 form (the quant probes' bf16 scale arithmetic)
+  // widens to fp32 per element - ATen's CPU bf16 unary/binary walks compute in
+  // fp32 the same way.
+  if (x.is_cpu() && x.scalar_type() == DType::BFloat16 && x.is_contiguous() && x.numel() > 0) {
+    ++stats().cpu;
+    const DType out_dtype = op == SOp::Eq ? DType::Bool : x.scalar_type();
+    Tensor out = empty(x.sizes(), TensorOptions().dtype_(out_dtype).device_(kCPU));
+    const uint16_t *ip = reinterpret_cast<const uint16_t *>(x.const_data_ptr());
+    float sv = static_cast<float>(s);
+    if (out_dtype == DType::Bool) {
+      uint8_t *obp = out.data_ptr<uint8_t>();
+      for (int64_t i = 0; i < x.numel(); i++) {
+        const float a = host_bf16_to_f32(ip[i]);
+        float r;
+        switch (op) {
+          case SOp::Add: r = a + sv; break;
+          case SOp::Sub: r = a - sv; break;
+          case SOp::Mul: r = a * sv; break;
+          case SOp::Div: r = a / sv; break;
+          case SOp::Rsub: r = sv - a; break;
+          case SOp::Rdiv: r = sv / a; break;
+          case SOp::ClampMin: r = std::max(a, sv); break;
+          case SOp::ClampMax: r = std::min(a, sv); break;
+          default: r = a == sv ? 1.0f : 0.0f; break;
+        }
+        obp[i] = r != 0.0f ? 1 : 0;
+      }
+      return out;
+    }
+    uint16_t *obp = reinterpret_cast<uint16_t *>(out.data_ptr());
+    for (int64_t i = 0; i < x.numel(); i++) {
+      const float a = host_bf16_to_f32(ip[i]);
+      float r;
+      switch (op) {
+        case SOp::Add: r = a + sv; break;
+        case SOp::Sub: r = a - sv; break;
+        case SOp::Mul: r = a * sv; break;
+        case SOp::Div: r = a / sv; break;
+        case SOp::Rsub: r = sv - a; break;
+        case SOp::Rdiv: r = sv / a; break;
+        case SOp::ClampMin: r = std::max(a, sv); break;
+        case SOp::ClampMax: r = std::min(a, sv); break;
+        case SOp::Pow: r = std::pow(a, sv); break;
+        case SOp::PowSB: r = std::pow(sv, a); break;
+        default: r = a; break;
+      }
+      obp[i] = host_f32_to_bf16(r);
+    }
+    return out;
+  }
   if (x.is_cpu() && x.scalar_type() == DType::Float && x.numel() > 0) {
     ++stats().cpu;
     const DType out_dtype = op == SOp::Eq ? DType::Bool : x.scalar_type();
@@ -658,6 +1013,26 @@ Tensor scalar_op(const Tensor &x, double s, SOp op) {
     copy_into(dst, tmp);
     return out;
   }
+  // The integer arms (Long + Int): ATen's add/eq/clamp.Scalar on an int
+  // tensor casts the host scalar to the tensor's width and computes in it -
+  // exact for the production forms (the mrope slot offsets, the token-id
+  // comparisons, the ViT pos-embed floor grid's +1/clamp_max); the other int
+  // ops stay unclaimed.
+  const DType dt = x.scalar_type();
+  const bool int_claimed = x.numel() > 0 && x.is_cuda() && x.is_contiguous() &&
+                           (dt == DType::Long || dt == DType::Int) &&
+                           (op == SOp::Add || op == SOp::Eq ||
+                            (dt == DType::Int &&
+                             (op == SOp::ClampMax || op == SOp::ClampMin)));
+  if (int_claimed) {
+    ++stats().scalar;
+    Tensor out = empty(x.sizes(),
+                       TensorOptions().dtype_(op == SOp::Eq ? DType::Bool : dt)
+                           .device_(x.device()));
+    draw_ew_scalar(x.const_data_ptr(), out.data_ptr(), x.numel(), s, static_cast<int>(op),
+                   dtype_code(dt), stream());
+    return out;
+  }
   if (x.numel() > 0 && x.is_cuda() &&
       (x.scalar_type() == DType::Float || x.scalar_type() == DType::BFloat16 ||
        x.scalar_type() == DType::Half || x.scalar_type() == DType::Double)) {
@@ -669,6 +1044,17 @@ Tensor scalar_op(const Tensor &x, double s, SOp op) {
     }
     if (x.is_contiguous()) {
       Tensor out = empty(x.sizes(), TensorOptions().dtype_(out_dtype).device_(x.device()));
+      // div.Scalar's CUDA fold (BinaryDivTrueKernel.cu): a cpu-scalar divisor
+      // becomes a reciprocal multiply - fp32 (opmath float) and fp64 fold,
+      // bf16/fp16 ride the binary kernel with a true division (probed bitwise
+      // against the wheel). Eq returns bool through the same scalar kernel.
+      if (op == SOp::Div &&
+          (x.scalar_type() == DType::Float || x.scalar_type() == DType::Double)) {
+        const double recip = 1.0 / s;
+        draw_ew_scalar(x.const_data_ptr(), out.data_ptr(), x.numel(), recip,
+                       static_cast<int>(SOp::Mul), dtype_code(x.scalar_type()), stream());
+        return out;
+      }
       draw_ew_scalar(x.const_data_ptr(), out.data_ptr(), x.numel(), s, static_cast<int>(op),
                      dtype_code(x.scalar_type()), stream());
       return out;
@@ -680,8 +1066,15 @@ Tensor scalar_op(const Tensor &x, double s, SOp op) {
     Tensor dst_lin = lin;
     copy_into(dst_lin, x);
     Tensor tmp = empty(x.sizes(), TensorOptions().dtype_(out_dtype).device_(x.device()));
-    draw_ew_scalar(lin.const_data_ptr(), tmp.data_ptr(), x.numel(), s, static_cast<int>(op),
-                   dtype_code(x.scalar_type()), stream());
+    if (op == SOp::Div &&
+        (x.scalar_type() == DType::Float || x.scalar_type() == DType::Double)) {
+      const double recip = 1.0 / s;  // the cpu-scalar divisor fold (see above)
+      draw_ew_scalar(lin.const_data_ptr(), tmp.data_ptr(), x.numel(), recip,
+                     static_cast<int>(SOp::Mul), dtype_code(x.scalar_type()), stream());
+    } else {
+      draw_ew_scalar(lin.const_data_ptr(), tmp.data_ptr(), x.numel(), s, static_cast<int>(op),
+                     dtype_code(x.scalar_type()), stream());
+    }
     Tensor out = ew_out_like(x);
     Tensor dst = out;
     copy_into(dst, tmp);

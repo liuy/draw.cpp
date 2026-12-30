@@ -10,7 +10,7 @@
 #include <memory>
 #include <string>
 
-#include <torch/torch.h>
+#include "tensor.h"
 
 #include "safetensors.h"
 

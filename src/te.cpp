@@ -2,7 +2,6 @@
 // body point at that file unless noted otherwise.
 #include "te.h"
 
-#include <ATen/cuda/CUDAContext.h>
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -12,6 +11,7 @@
 #include <utility>
 
 #include "quant.h"
+#include "sdpa_memeff.h"
 #include "text_encode.h"
 #include "vision.h"
 
@@ -31,6 +31,16 @@ Tensor te_apply_rope_split_half1(const Tensor &x, const Tensor &m) {
   Tensor diagonal = m.diagonal(/*offset=*/0, /*dim1=*/-2, /*dim2=*/-1).movedim(-1, -2);  // (..., 2, half)
   Tensor out = x.unflatten(-1, {2, half}) * diagonal;
   // out[..., 0, :] += x[..., half:] * m[..., 0, 1];  out[..., 1, :] += x[..., :half] * m[..., 1, 0]
+  if (const char *bd = std::getenv("DRAW_TE_BISECT")) {
+    static int dumped = 0;
+    if (dumped < 2) {
+      const std::string dir = bd;
+      draw::save_safetensors(dir + "/te_x.safetensors", {{"x", x.contiguous()}});
+      draw::save_safetensors(dir + "/te_mul.safetensors", {{"mul", out.contiguous()}});
+      draw::save_safetensors(dir + "/te_m.safetensors", {{"m", m.contiguous()}});
+      dumped++;
+    }
+  }
   out.select(-2, 0).addcmul_(x.slice(-1, half, x.size(-1)), m.select(-2, 0).select(-1, 1));
   out.select(-2, 1).addcmul_(x.slice(-1, 0, half), m.select(-2, 1).select(-1, 0));
   return out.reshape(x.sizes());

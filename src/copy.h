@@ -43,6 +43,20 @@ Tensor repeat_tile(const Tensor &x, const IntArrayRef &sizes);
 /** at::fill_(x, v) / at::zero_(x). */
 void fill_copy(Tensor &x, double v);
 void zero_copy(Tensor &x);
+/** The fill bit pattern for one value per dtype (the create family's fills
+ *  share it): the ATen fill_'s value.to<scalar_t> byte image. */
+uint64_t fill_pattern(DType t, double v);
+/** The ATen-exact host converters (the anon-namespace originals in copy.cpp):
+ *  f32 -> f16 via F16C RNE, f32 -> bf16 via the upper-half RNE, and the
+ *  f32 -> f16 -> f32 round trip norm's eps pin needs. */
+uint16_t host_f32_to_f16(float v);
+uint16_t host_f32_to_bf16(float v);
+float host_bf16_to_f32(uint16_t bits);
+uint16_t host_f32_to_f16(float v);
+float host_f16_to_f32(uint16_t bits);
+inline float host_f16_round_trip(float v) {
+  return host_f16_to_f32(host_f32_to_f16(v));
+}
 
 /** item reads: one-element device fetch + the ATen conversion to the target. */
 double item_as_double(const Tensor &x);

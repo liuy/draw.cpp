@@ -10,7 +10,7 @@
 
 #include <optional>
 
-#include <torch/torch.h>
+#include "tensor.h"
 
 namespace draw {
 
@@ -21,7 +21,7 @@ bool kitchen_int8_attention_is_available();
 /** comfy_kitchen.int8_attention for the unmasked path: q/k/v [B, heads, seq, head_dim]
  *  bf16 (last dim contiguous, other strides free), output [B, heads, seq, head_dim] bf16.
  *  scale mirrors the python default (head_dim**-0.5) when nullopt. */
-at::Tensor kitchen_int8_attention(const at::Tensor &q, const at::Tensor &k, const at::Tensor &v,
-                                  std::optional<double> scale = std::nullopt);
+Tensor kitchen_int8_attention(const Tensor &q, const Tensor &k, const Tensor &v,
+                              std::optional<double> scale = std::nullopt);
 
 }  // namespace draw

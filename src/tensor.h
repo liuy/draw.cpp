@@ -239,19 +239,6 @@ class TensorBackend {
   virtual Tensor linear(const Tensor &x, const Tensor &w, const Tensor &bias) = 0;
   virtual Tensor matmul(const Tensor &a, const Tensor &b) = 0;
 
-  // SDPA family (the wrapper owns the comfy.ops branch and the claim gate).
-  virtual Tensor sdpa_flash(const Tensor &q, const Tensor &k, const Tensor &v, double dropout_p,
-                            bool is_causal, std::optional<double> scale, bool enable_gqa) = 0;
-  virtual Tensor sdpa_memeff(const Tensor &q, const Tensor &k, const Tensor &v,
-                             const Tensor &attn_mask, bool has_mask, double dropout_p,
-                             bool is_causal, std::optional<double> scale, bool enable_gqa) = 0;
-  virtual Tensor sdpa_cudnn(const Tensor &q, const Tensor &k, const Tensor &v,
-                            const Tensor &attn_mask, bool has_mask, double dropout_p,
-                            bool is_causal, std::optional<double> scale, bool enable_gqa) = 0;
-  virtual bool kitchen_available() = 0;
-  virtual Tensor kitchen_int8_attention(const Tensor &q, const Tensor &k, const Tensor &v,
-                                        std::optional<double> scale) = 0;
-
   // Norm family.
   virtual Tensor rms_norm(const Tensor &x, const IntArrayRef& shape, const Tensor &weight,
                           double eps) = 0;
@@ -262,14 +249,6 @@ class TensorBackend {
   virtual Tensor batch_norm_eval(const Tensor &x, const Tensor &mean, const Tensor &var,
                                  double eps) = 0;
 
-  // Conv family.
-  virtual Tensor conv2d(const Tensor &x, const Tensor &w, const Tensor &bias, bool has_bias,
-                        const IntArrayRef& stride, const IntArrayRef& padding, const IntArrayRef& dilation,
-                        int64_t groups) = 0;
-  virtual Tensor conv3d(const Tensor &x, const Tensor &w, const Tensor &bias, bool has_bias,
-                        const IntArrayRef& stride, const IntArrayRef& padding, const IntArrayRef& dilation,
-                        int64_t groups) = 0;
-
   // Upsample / pool family.
   virtual Tensor up_nearest_exact2d(const Tensor &x, const IntArrayRef& out_size) = 0;
   virtual Tensor up_nearest2d(const Tensor &x, const IntArrayRef& out_size) = 0;
@@ -279,8 +258,8 @@ class TensorBackend {
   virtual Tensor pool_adaptive_avg2d(const Tensor &x, const IntArrayRef& out_size) = 0;
   virtual Tensor pool_avg2d(const Tensor &x, const IntArrayRef& kernel, const IntArrayRef& stride) = 0;
 
-  // RNG family (generator state rides the backend until the closing round
-  // swaps ATen's generators for own MT19937/Philox state).
+  // RNG family (the generator state lives in draw-gen behind the void*
+  // handles the backend mints).
   virtual void manual_seed(uint64_t seed) = 0;
   virtual Tensor randn_cpu(const IntArrayRef& shape) = 0;
   virtual Tensor randn_cuda(const IntArrayRef& shape, void *generator, Device device) = 0;
@@ -303,9 +282,13 @@ class TensorBackend {
   virtual void empty_cache() = 0;
 };
 
-/** The process backend, created by backend_cuda.cpp on first use (draw_core
- *  never sees the concrete type; there is no second backend in this build). */
+/** The process backend. draw_base owns only the registration slot: the CUDA
+ *  implementation lives in draw_ops and registers at static-init time, so a
+ *  CPU-only consumer (tokenizer, safetensors, CLI) links and runs without any
+ *  draw_ops object extracted; tb() throws until a backend registered. draw_core
+ *  never sees the concrete type; there is no second backend in this build. */
 TensorBackend &tb();
+void register_backend(TensorBackend *backend);
 
 /** Storage: the platform handle (a pool block, an mmap span or an allocation)
  *  plus the backend the owning tensors dispatch through. */
@@ -443,6 +426,14 @@ class Tensor {
   /** at::contiguous: a view when the layout already matches, else a copy. */
   Tensor contiguous(std::optional<MemoryFormat> mf = std::nullopt) const;
   bool is_contiguous(std::optional<MemoryFormat> mf = std::nullopt) const;
+  /** c10 TensorImpl::suggest_memory_format (TensorImpl.cpp): Contiguous wins
+   *  unless the layout exactly matches ChannelsLast/3d on a dense
+   *  non-overlapping tensor - the layout chooser the copy-producing ops
+   *  (cat/pad/empty_like) branch on. */
+  MemoryFormat suggest_memory_format() const;
+  /** c10 TensorImpl::is_non_overlapping_and_dense (Contiguity.h): strides
+   *  sorted ascending cover [0, numel) without overlap. */
+  bool is_non_overlapping_and_dense() const;
 
   // -- data ops (dispatch to the backend) -----------------------------------
   Tensor to(Device device) const { return be().to(*this, device, std::nullopt); }
@@ -721,32 +712,10 @@ std::pair<Tensor, Tensor> var_mean(const Tensor &x, const IntArrayRef& dims, boo
 Tensor linear(const Tensor &x, const Tensor &w, const Tensor &bias = Tensor());
 Tensor matmul(const Tensor &a, const Tensor &b);
 
-// SDPA (the wrappers inside the backend own the claim gates and the comfy.ops
-// branch - callers pick the backend the reference census picks per segment).
-inline Tensor sdpa_flash(const Tensor &q, const Tensor &k, const Tensor &v, double dropout_p,
-                         bool is_causal, std::optional<double> scale, bool enable_gqa) {
-  return tb().sdpa_flash(q, k, v, dropout_p, is_causal, scale, enable_gqa);
-}
-inline Tensor sdpa_memeff(const Tensor &q, const Tensor &k, const Tensor &v,
-                          const std::optional<Tensor> &attn_mask, double dropout_p,
-                          bool is_causal, std::optional<double> scale, bool enable_gqa) {
-  return tb().sdpa_memeff(q, k, v, attn_mask.value_or(Tensor()), attn_mask.has_value(),
-                          dropout_p, is_causal, scale, enable_gqa);
-}
-inline Tensor sdpa_cudnn(const Tensor &q, const Tensor &k, const Tensor &v,
-                         const std::optional<Tensor> &attn_mask, double dropout_p,
-                         bool is_causal, std::optional<double> scale, bool enable_gqa) {
-  return tb().sdpa_cudnn(q, k, v, attn_mask.value_or(Tensor()), attn_mask.has_value(),
-                         dropout_p, is_causal, scale, enable_gqa);
-}
-// The SAGE INT8 attention availability (the Tensor-taking call wrapper below is
-// a distinct signature from kitchen_attn.h's ATen one - no ODR collision; the
-// bool() form collided exactly and lives only in kitchen_attn.h).
-inline bool kitchen_attention_available() { return tb().kitchen_available(); }
-inline Tensor kitchen_int8_attention(const Tensor &q, const Tensor &k, const Tensor &v,
-                                     std::optional<double> scale = std::nullopt) {
-  return tb().kitchen_int8_attention(q, k, v, scale);
-}
+// SDPA and the SAGE INT8 attention are family functions (sdpa_flash.h /
+// sdpa_memeff.h / cudnn_sdpa.h / kitchen_attn.h): each wrapper owns its claim
+// gate and the comfy.ops branch, so the family header IS the platform face -
+// no tb() indirection, and no same-signature inline here to collide with.
 
 // Norm.
 Tensor rms_norm(const Tensor &x, const IntArrayRef& normalized_shape, const Tensor &weight,
@@ -758,16 +727,7 @@ Tensor group_norm(const Tensor &x, int64_t groups, const Tensor &weight, const T
 Tensor batch_norm_eval(const Tensor &x, const Tensor &running_mean, const Tensor &running_var,
                        double eps);
 
-// Conv.
-Tensor conv2d(const Tensor &x, const Tensor &w, const std::optional<Tensor> &bias,
-              const IntArrayRef& stride = IntArrayRef(std::vector<int64_t>{1}),
-              const IntArrayRef& padding = IntArrayRef(std::vector<int64_t>{0}),
-              const IntArrayRef& dilation = IntArrayRef(std::vector<int64_t>{1}), int64_t groups = 1);
-Tensor conv3d(const Tensor &x, const Tensor &w, const std::optional<Tensor> &bias,
-              const IntArrayRef& stride = IntArrayRef(std::vector<int64_t>{1}),
-              const IntArrayRef& padding = IntArrayRef(std::vector<int64_t>{0}),
-              const IntArrayRef& dilation = IntArrayRef(std::vector<int64_t>{1}), int64_t groups = 1);
-
+// Conv is conv.h's family face (same reasoning as SDPA above).
 // Upsample / pool.
 inline Tensor up_nearest_exact2d(const Tensor &x, const IntArrayRef& out_size) {
   return tb().up_nearest_exact2d(x, out_size);
@@ -834,6 +794,9 @@ void graph_pool_release(Device device, const MempoolId &pool);
 // Streams / pool (the fence protocol and the phase-boundary drain; opaque
 // handles, the CUDA interpretation lives in the backend).
 inline void *current_stream() { return tb().current_stream(); }
+/** The vendored pool's live allocated-byte count for a device (the serve
+ *  /stats surface; the c10 stat tuple's AGGREGATE current slot). */
+int64_t pool_allocated_bytes(int device);
 inline void record_stream(const Tensor &x, void *stream) { tb().record_stream(x, stream); }
 inline void allocator_empty_cache() { tb().empty_cache(); }
 

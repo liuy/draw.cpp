@@ -1,11 +1,9 @@
-// Host side of the RNG C family: guards, the escape hatch, routing counters,
-// the ATen fallbacks, the CPU normal_fill replication, and the CUDA launch
-// geometry (calc_execution_policy + philox_cuda_state counter_offset).
+// Host side of the RNG C family: routing counters, the CPU normal_fill
+// replication, and the CUDA launch geometry (calc_execution_policy + the
+// philox counter_offset advance). The generator states live in draw-gen.
 #include "rng.h"
-#include <ATen/CPUGeneratorImpl.h>
-#include <ATen/cuda/CUDAContext.h>
-#include <ATen/cuda/CUDAGeneratorImpl.h>
-#include <ATen/cuda/CUDAGraphsUtils.cuh>
+#include <cuda_runtime_api.h>
+#include <c10/cuda/CUDAStream.h>
 #if defined(__x86_64__) || defined(_M_X64)
 #include <immintrin.h>
 #define DRAW_RNG_X86 1
@@ -13,18 +11,12 @@
 #endif
 #include <cmath>
 #include <cstdlib>
-#include <mutex>
 #include <numbers>
+#include "generator.h"
 #include "kernels.h"
 #include "create.h"
 namespace draw {
 namespace {
-bool rng_enabled() {
-  // Per-call read (the DRAW_* convention): the escape hatch must be flippable
-  // mid-process, which is how the A/B tests exercise both routes.
-  const char *flag = std::getenv("DRAW_OPS_RNG");
-  return !(flag && *flag == '0');
-}
 RngRouteStats &stats() {
   static RngRouteStats s;
   return s;
@@ -51,7 +43,7 @@ void normal_fill16_generic(float *data) {
 }
 #if defined(DRAW_RNG_X86)
 /** NormalFill16<float, true> under CPU_CAPABILITY_AVX2 (the path this machine's
- *  libtorch dispatches to): log256_ps/sincos256_ps polynomial approximations,
+ *  ATen dispatches to): log256_ps/sincos256_ps polynomial approximations,
  *  fmadd epilogue. Identical intrinsics sequence to DistributionTemplates.h. */
 void normal_fill16_avx2(float *data) {
   const __m256 one = _mm256_set1_ps(1.0f);
@@ -85,7 +77,7 @@ void normal_fill16(float *data_block) {
 #endif
   normal_fill16_generic(data_block);
 }
-void normal_fill_f32(float *data, int64_t size, at::CPUGeneratorImpl *gen) {
+void normal_fill_f32(float *data, int64_t size, CPUGenerator *gen) {
   for (int64_t i = 0; i < size; i++) {
     data[i] = uniform_real_f32(gen->random());
   }
@@ -101,44 +93,42 @@ void normal_fill_f32(float *data, int64_t size, at::CPUGeneratorImpl *gen) {
   }
 }
 }  // namespace
-at::Tensor rng_randn_cpu(at::IntArrayRef shape) {
-  at::Tensor out = draw::create_empty(shape, at::TensorOptions().dtype(at::kFloat));
+Tensor rng_randn_cpu(IntArrayRef shape) {
+  Tensor out = create_empty(shape, DType::Float, kCPU);
   const int64_t numel = out.numel();
-  // normal_kernel CPU's dispatch: size >= 16 and contiguous take normal_fill,
-  // the small/non-contiguous rest takes the serial Box-Muller-with-cache path -
-  // not claimed, so ATen runs it unchanged.
-  if (!rng_enabled() || numel < 16 || !out.is_contiguous()) {
-    stats().fallback++;
-    return at::randn(shape, at::TensorOptions().dtype(at::kFloat));
+  // normal_kernel CPU's dispatch: size >= 16 and contiguous take normal_fill;
+  // the small/non-contiguous rest would take ATen's serial Box-Muller-with-cache
+  // path - outside the claim (production noise is >= 16 elements, contiguous).
+  if (numel < 16 || !out.is_contiguous()) {
+    throw std::runtime_error("rng_randn_cpu: unsupported form (<16 elements or strided)");
   }
-  at::CPUGeneratorImpl *gen = at::check_generator<at::CPUGeneratorImpl>(
-      at::detail::getDefaultCPUGenerator());
-  float *data = out.mutable_data_ptr<float>();
+  const std::shared_ptr<CPUGenerator> &gen = default_cpu_generator();
+  float *data = out.data_ptr<float>();
   const std::scoped_lock lock(gen->mutex_);
-  normal_fill_f32(data, numel, gen);
+  normal_fill_f32(data, numel, gen.get());
   stats().cpu++;
   return out;
 }
-at::Tensor rng_randn_cuda(at::IntArrayRef shape, const at::Generator &generator,
-                          at::Device device) {
-  at::Tensor out =
-      draw::create_empty(shape, at::TensorOptions().dtype(at::kFloat).device(device));
+Tensor rng_randn_cuda(IntArrayRef shape, void *generator, Device device) {
+  Tensor out = create_empty(shape, DType::Float, device);
   const int64_t numel = out.numel();
-  if (!rng_enabled() || !out.is_cuda() || numel <= 0 || numel >= int64_t{1} << 31 ||
-      !out.is_contiguous() ||
-      at::cuda::currentStreamCaptureStatus() != at::cuda::CaptureStatus::None) {
-    stats().fallback++;
-    return at::randn(shape, c10::optional<at::Generator>(generator), at::kFloat, std::nullopt,
-                     device, std::nullopt);
+  if (!out.is_cuda() || numel <= 0 || numel >= int64_t{1} << 31 || !out.is_contiguous()) {
+    throw std::runtime_error("rng_randn_cuda: unsupported form (claimed CUDA fp32 < 2^31)");
   }
-  at::CUDAGeneratorImpl *gen = at::check_generator<at::CUDAGeneratorImpl>(generator);
+  // The capture branch is claimed out entirely: the census's only CUDA draw (the
+  // o1 per-step noise) never runs inside a capture, and draw-gen carries no
+  // graph-capture philox state.
+  auto *gen = static_cast<CUDAGenerator *>(generator);
   // calc_execution_policy (DistributionTemplates.h v2.14.0), unroll 4 for the
   // float4 curand_normal4 batch.
   const uint32_t block_size = 256;
-  const auto *props = at::cuda::getCurrentDeviceProperties();
-  const uint32_t blocks_per_sm = props->maxThreadsPerMultiProcessor / block_size;
+  cudaDeviceProp props{};
+  int cur_dev = 0;
+  cudaGetDevice(&cur_dev);
+  cudaGetDeviceProperties(&props, device.index >= 0 ? device.index : cur_dev);
+  const uint32_t blocks_per_sm = props.maxThreadsPerMultiProcessor / block_size;
   dim3 grid(static_cast<uint32_t>((numel + block_size - 1) / block_size));
-  grid.x = std::min(static_cast<uint32_t>(props->multiProcessorCount) * blocks_per_sm, grid.x);
+  grid.x = std::min(static_cast<uint32_t>(props.multiProcessorCount) * blocks_per_sm, grid.x);
   // uint32 product exactly like ATen's calc_execution_policy (no overflow: the
   // claimed grid is SM-bound), the widening to uint64 explicit for the division.
   const uint64_t counter_offset =
@@ -150,14 +140,12 @@ at::Tensor rng_randn_cuda(at::IntArrayRef shape, const at::Generator &generator,
   {
     // See Note [Acquire lock when using random generators] (ATen's own comment).
     const std::scoped_lock lock(gen->mutex_);
-    const at::PhiloxCudaState state = gen->philox_cuda_state(counter_offset);
-    // The capture-free state carries plain values (the capture branch is claimed
-    // out above); the public payload union is what at::cuda::philox::unpack reads.
-    seed = state.seed_.val;
-    offset = state.offset_.val;
+    auto [s, o] = gen->philox_cuda_state(counter_offset);
+    seed = s;
+    offset = o;
   }
-  draw_rng_normal_f32(out.mutable_data_ptr<float>(), numel, seed, offset, grid.x, block_size,
-                      at::cuda::getCurrentCUDAStream());
+  draw_rng_normal_f32(out.data_ptr<float>(), numel, seed, offset, grid.x, block_size,
+                      c10::cuda::getCurrentCUDAStream().stream());
   stats().cuda++;
   return out;
 }

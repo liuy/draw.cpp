@@ -21,11 +21,13 @@
 // exact flags - verified SASS-identical to libtorch_cuda.so's sm_86 flash
 // cubins (sm_89 runs those via binary compatibility, same as the reference).
 #include "sdpa_flash.h"
+#include "sdpa_claims.h"
 
-#include <ATen/cuda/CUDAContext.h>
+#include <cuda_runtime_api.h>
+
+#include <c10/cuda/CUDAStream.h>
 #include <c10/cuda/CUDAGuard.h>
 
-#include "ops.h"
 #include "create.h"
 
 #include <cutlass/numeric_types.h>
@@ -38,6 +40,17 @@
 
 namespace draw {
 namespace {
+
+int dev_index_of(const Tensor &t) {
+  return t.is_cuda() ? (t.device().index >= 0 ? t.device().index : 0) : -1;
+}
+/** The device guard role (ATen's CUDAGuard): save/set/restore the current
+ *  device around the launch. */
+struct Cudaguard {
+  int prev = -1;
+  explicit Cudaguard(int dev) { cudaGetDevice(&prev); cudaSetDevice(dev); }
+  ~Cudaguard() { cudaSetDevice(prev); }
+};
 
 // The three vendored instantiations (flash_fwd_launch_template.h's sm8x
 // branches): hdim128 non-causal <128,128,32,4>, hdim128 causal <128,64,64,4>,
@@ -61,81 +74,108 @@ SdpaFlashRouteStats &route_stats() {
   return stats;
 }
 
-bool flash_sdpa_enabled() {
-  const char *flag = std::getenv("DRAW_SDPA_FLASH");
-  return !(flag && *flag == '0');
+
+// ---- can_use_flash_attention (sdp_utils.cpp:1047), the FULL claim the chooser
+// sees. The vendor scope narrows further at the launch (the flash_fwd_kernel_for /
+// splitkv / seqlen_q gates below).
+
+// check_dtypes_flash_attention -> check_dtypes_low_precision (sm89 has no FA3,
+// userEnabledFA3SDP only matters on sm90+): fp16/bf16.
+bool check_dtypes_flash(const Tensor &q) {
+  return q.scalar_type() == DType::BFloat16 || q.scalar_type() == DType::Half;
 }
 
-// ---- can_use_flash_attention (sdp_utils.cpp:1047), dense non-nested regime.
-
-bool check_dtypes_flash(const at::Tensor &q) {
-  // sm89 has no FA3 (userEnabledFA3SDP only matters on sm90+), so the walk is
-  // check_dtypes_low_precision: fp16/bf16. The vendored files are bf16 only.
-  return q.scalar_type() == at::kBFloat16;
+const cudaDeviceProp *device_props() {
+  static const cudaDeviceProp *props = [] {
+    cudaDeviceProp *p = new cudaDeviceProp;
+    cudaGetDeviceProperties(p, 0);
+    return p;
+  }();
+  return props;
 }
 
+// check_flash_attention_hardware_support: sm80 <= sm <= sm121.
 bool check_flash_hardware() {
-  const auto *dprops = at::cuda::getCurrentDeviceProperties();
-  // check_flash_attention_hardware_support: sm80 <= sm <= sm121.
-  if (dprops->major < 8 || dprops->major > 12) return false;
-  if (dprops->major == 12 && dprops->minor > 1) return false;
-  // Vendor scope: the sm8x traits branches are what the vendored files hold
-  // (sm80 would take the <128,128,64,4> non-sm8x branch, not vendored).
-  return dprops->major == 8 && dprops->minor > 0;
+  const auto *dprops = device_props();
+  return !(dprops->major < 8 || dprops->major > 12 ||
+           (dprops->major == 12 && dprops->minor > 1));
 }
 
-bool check_tensor_shapes(const at::Tensor &q, const at::Tensor &k, const at::Tensor &v) {
+bool check_tensor_shapes(const Tensor &q, const Tensor &k, const Tensor &v) {
   return q.dim() == 4 && k.dim() == 4 && v.dim() == 4;
 }
 
-bool check_head_dim_size_flash(const at::Tensor &q, const at::Tensor &k, const at::Tensor &v) {
+// check_head_dim_size_flash<caller_is_meff=false>: same last dim, <= 256. No
+// multiple-of-8 gate at this level - attention.cpp's flash branch pads the head
+// dim afterwards (pad_last_dim); the vendored kernels skip that padding, so the
+// launch claim re-adds the gate.
+bool check_head_dim_size_flash(const Tensor &q, const Tensor &k, const Tensor &v) {
   const auto qd = q.size(-1), kd = k.size(-1), vd = v.size(-1);
-  if (!(qd == kd && qd == vd && qd <= 256)) return false;
-  // attention.cpp pads non-multiple-of-8 head dims before flash sees them;
-  // the vendored path does not, so it stands down and lets ATen pad.
-  return qd % 8 == 0;
+  return qd == kd && qd == vd && qd <= 256;
 }
 
-bool check_batch_and_heads(const at::Tensor &q, const at::Tensor &k, const at::Tensor &v,
+bool check_batch_and_heads(const Tensor &q, const Tensor &k, const Tensor &v,
                            bool enable_gqa) {
+  // check_batch_size_and_num_heads_dense<supports_gqa=true, requires_same=true,
+  // supports_mqa=true>: GQA divides (k==v heads), non-GQA wants equal heads with
+  // an MQA escape.
   if (!(q.size(0) == k.size(0) && q.size(0) == v.size(0))) return false;
   const int64_t q_heads = q.size(-3), k_heads = k.size(-3), v_heads = v.size(-3);
+  if (q_heads == k_heads && q_heads == v_heads) return true;
   if (enable_gqa) {
-    // check_grouped_query_attention<requires_same_num_heads=true>: k==v heads
-    // and q_heads % k_heads == 0.
     return k_heads == v_heads && q_heads % k_heads == 0;
   }
-  if (q_heads == k_heads && q_heads == v_heads) return true;
   // supports_mqa: q_heads > 0 with k == v == 1.
   return q_heads > 0 && k_heads == 1 && v_heads == 1;
 }
 
-bool can_use_flash(const at::Tensor &query, const at::Tensor &key, const at::Tensor &value,
-                   bool is_causal, bool enable_gqa) {
-  if (!at::globalContext().userEnabledFlashSDP()) return false;
-  if (query.device().type() != at::DeviceType::CUDA) return false;
-  if (query.is_nested() || key.is_nested() || value.is_nested()) return false;
+}  // namespace
+
+bool sdpaclaims::can_use_flash(const SdpParams &p) {
+  const Tensor &query = p.query;
+  const Tensor &key = p.key;
+  const Tensor &value = p.value;
+  // check_runtime_disabled_flash: the process default (comfy never turns flash off).
+  // check_all_tensors_on_device + check_for_attn_mask: flash rejects any mask.
+  if (!query.is_cuda() || p.attn_mask.has_value()) return false;
   if (!check_tensor_shapes(query, key, value)) return false;
-  if (!check_dtypes_flash(query)) return false;
-  if (query.scalar_type() != key.scalar_type() || key.scalar_type() != value.scalar_type()) {
-    return false;
-  }
   if (!check_head_dim_size_flash(query, key, value)) return false;
   if (!check_flash_hardware()) return false;
-  if (query.requires_grad() || key.requires_grad() || value.requires_grad()) return false;
+  // check_requires_grad_and_head_dim_gt192...: inference-only tensors (no
+  // autograd), the gate folds away.
   // check_flash_causal_non_square_seqlens: causal is lower-right aligned in
   // FAV2, non-square is rejected.
-  if (is_causal && query.size(-2) != key.size(-2)) return false;
-  if (!check_batch_and_heads(query, key, value, enable_gqa)) return false;
+  if (p.is_causal && query.size(-2) != key.size(-2)) return false;
+  if (!check_dtypes_flash(query)) return false;
+  if (!check_batch_and_heads(query, key, value, p.enable_gqa)) return false;
+  // check_nonzero_sequence_lengths_dense.
   if (query.size(-2) == 0 || key.size(-2) == 0) return false;
   // check_last_dim_stride_equals_1_dense<ignore_singleton_dim=true>.
   if (!(query.stride(-1) == 1 && key.stride(-1) == 1 && value.stride(-1) == 1)) {
     if (query.size(-1) != 1) return false;
   }
-  if (query.size(0) == 0) return false;
+  return true;
+}
+
+namespace {
+
+// The vendor-scope launch claim: what the vendored kernel set can actually run
+// beyond can_use_flash (which is ATen-exact and must stay that way - the chooser
+// rides on it).
+bool vendor_can_launch_flash(const Tensor &query, bool is_causal) {
+  // The vendored instantiations are bf16 only.
+  if (query.scalar_type() != DType::BFloat16) return false;
+  // check_flash_hardware's vendor half: the sm8x traits branches are what the
+  // vendored files hold (sm80 would take the <128,128,64,4> non-sm8x branch).
+  const auto *dprops = device_props();
+  if (!(dprops->major == 8 && dprops->minor > 0)) return false;
+  // attention.cpp pads non-multiple-of-8 head dims before flash sees them; the
+  // vendored path does not replicate pad_last_dim.
+  if (query.size(-1) % 8 != 0) return false;
   // mha_fwd's seqlenq_ngroups_swapped reshaping (seqlen_q == 1) is not
-  // transcribed; stand down and let ATen run that form.
+  // transcribed.
   if (query.size(-2) == 1) return false;
+  (void)is_causal;
   return true;
 }
 
@@ -147,12 +187,12 @@ auto round_multiple(int x, int m) { return (x + m - 1) / m * m; }
 
 void set_params_fprop(pytorch_flash::Flash_fwd_params &params, size_t b, size_t seqlen_q,
                       size_t seqlen_k, size_t seqlen_q_rounded, size_t seqlen_k_rounded, size_t h,
-                      size_t h_k, size_t d, size_t d_rounded, const at::Tensor &q,
-                      const at::Tensor &k, const at::Tensor &v, const at::Tensor &out,
+                      size_t h_k, size_t d, size_t d_rounded, const Tensor &q,
+                      const Tensor &k, const Tensor &v, const Tensor &out,
                       void *softmax_lse_d, float softmax_scale, int window_size_left,
                       int window_size_right) {
   params = {};
-  params.is_bf16 = q.dtype() == at::kBFloat16;
+  params.is_bf16 = q.dtype() == DType::BFloat16;
   params.q_ptr = q.data_ptr();
   params.k_ptr = k.data_ptr();
   params.v_ptr = v.data_ptr();
@@ -247,22 +287,24 @@ int splitkv_num_splits(int batch_size, int num_heads, int head_size, int max_seq
 
 }  // namespace
 
-at::Tensor sdpa_flash(const at::Tensor &query, const at::Tensor &key, const at::Tensor &value,
+Tensor sdpa_flash(const Tensor &query, const Tensor &key, const Tensor &value,
                       double dropout_p, bool is_causal, std::optional<double> scale,
                       bool enable_gqa) {
   // comfy.ops.scaled_dot_product_attention owns the branch: below 128K query
   // elements the plain global order runs, at or above it the comfy priority
   // {flash, cudnn, efficient, math} wraps the whole call (ops.py:74-118).
-  // Internalizing the wrapper keeps the vendored path and the ATen fallback
+  // Internalizing the wrapper keeps the vendored path and the chooser verdict
   // under the same order the reference holds, so callers cannot reach this
   // with the bare torch contract. Flash sits first in both orders, so a
   // shape flash accepts is flash either way.
-  const SdpPriority comfy_order(query.numel());
 
-  const auto *dprops = at::cuda::getCurrentDeviceProperties();
+  const auto *dprops = device_props();
   const int head_size = static_cast<int>(query.size(-1));
+  const sdpaclaims::SdpParams claim_p{query, key, value, std::nullopt, dropout_p,
+                                      is_causal, enable_gqa};
   FlashFwd launch =
-      can_use_flash(query, key, value, is_causal, enable_gqa) && dropout_p == 0.0
+      sdpaclaims::can_use_flash(claim_p) && dropout_p == 0.0 &&
+              vendor_can_launch_flash(query, is_causal)
           ? flash_fwd_kernel_for(head_size, is_causal)
           : nullptr;
   const int64_t seqlen_q = query.size(-2), seqlen_k = key.size(-2);
@@ -275,10 +317,13 @@ at::Tensor sdpa_flash(const at::Tensor &query, const at::Tensor &key, const at::
       launch = nullptr;
     }
   }
-  if (launch == nullptr || !flash_sdpa_enabled()) {
-    route_stats().fallback++;
-    return at::scaled_dot_product_attention(query, key, value, std::nullopt, dropout_p, is_causal,
-                                            scale, enable_gqa);
+  if (launch == nullptr) {
+    throw std::runtime_error(
+        "sdpa_flash: unsupported form (q " + std::to_string(query.size(0)) + "x" +
+        std::to_string(query.size(1)) + "x" + std::to_string(query.size(2)) + "x" +
+        std::to_string(query.size(3)) + " seqlen_q " + std::to_string(seqlen_q) +
+        " head_size " + std::to_string(head_size) + (is_causal ? " causal" : "") +
+        (enable_gqa ? " gqa" : "") + ")");
   }
   route_stats().direct++;
 
@@ -286,9 +331,9 @@ at::Tensor sdpa_flash(const at::Tensor &query, const at::Tensor &key, const at::
   // and scales by 1/sqrt(original head dim) - the head dims here are
   // multiple-of-8, so pad_last_dim is the identity and the kernel's %8 check
   // holds by construction.
-  at::Tensor q_t = query.transpose(1, 2);
-  at::Tensor k_t = key.transpose(1, 2);
-  at::Tensor v_t = value.transpose(1, 2);
+  Tensor q_t = query.transpose(1, 2);
+  Tensor k_t = key.transpose(1, 2);
+  Tensor v_t = value.transpose(1, 2);
   const float softmax_scale =
       scale.has_value() ? static_cast<float>(scale.value())
                         : static_cast<float>(1.0 / std::sqrt(static_cast<double>(head_size)));
@@ -300,10 +345,10 @@ at::Tensor sdpa_flash(const at::Tensor &query, const at::Tensor &key, const at::
   const int seqlen_q_rounded = round_multiple(static_cast<int>(seqlen_q), 128);
   const int seqlen_k_rounded = round_multiple(static_cast<int>(seqlen_k), 128);
   // Otherwise the kernel would be launched from cuda:0.
-  const c10::cuda::CUDAGuard device_guard{static_cast<signed char>(q_t.get_device())};
-  at::Tensor out = draw::create_empty_like(q_t);
-  at::Tensor softmax_lse =
-      draw::create_empty({batch_size, num_heads, seqlen_q}, q_t.options().dtype(at::kFloat));
+  Cudaguard device_guard{static_cast<int>(dev_index_of(q_t))};
+  Tensor out = draw::create_empty_like(q_t);
+  Tensor softmax_lse =
+      draw::create_empty({batch_size, num_heads, seqlen_q}, DType::Float, q_t.device());
 
   pytorch_flash::Flash_fwd_params params;
   set_params_fprop(params, batch_size, seqlen_q, seqlen_k, seqlen_q_rounded, seqlen_k_rounded,
@@ -312,7 +357,7 @@ at::Tensor sdpa_flash(const at::Tensor &query, const at::Tensor &key, const at::
                    /*window_size_left=*/-1,
                    /*window_size_right=*/is_causal ? 0 : -1);
 
-  launch(params, at::cuda::getCurrentCUDAStream().stream());
+  launch(params, c10::cuda::getCurrentCUDAStream().stream());
   return out.transpose(1, 2);
 }
 

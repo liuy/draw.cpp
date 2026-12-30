@@ -17,17 +17,18 @@
 #include "conv.h"
 #include "create.h"
 
-#include <ATen/cuda/CUDAContext.h>
-#include <ATen/detail/CUDAHooksInterface.h>
-#include <ATen/native/ConvUtils.h>
-#include <c10/cuda/CUDACachingAllocator.h>
-#include <c10/cuda/CUDAGuard.h>
+#include <cuda_runtime_api.h>
+
+#include <c10/cuda/CUDAStream.h>
+
 #include <cublas_v2.h>  // NOLINT - CUBLAS_VERSION gates ATen's sm120 errata block
 
 #include <cudnn.h>
 #include <cudnn_frontend.h>
 #include <cudnn_frontend_EngineConfigGenerator.h>
 #include <cudnn_frontend_Errata.h>
+
+#include "tensor.h"
 
 #include <algorithm>
 #include <array>
@@ -45,6 +46,10 @@ namespace {
 
 namespace fe = cudnn_frontend;
 
+int dev_index_of(const Tensor &t) {
+  return t.is_cuda() ? (t.device().index >= 0 ? t.device().index : 0) : -1;
+}
+
 // Conv_v8.cpp's plain-forward operation (the uid set {'x','y','w'} rides the
 // same values).
 constexpr auto kConvFwd = CUDNN_BACKEND_OPERATION_CONVOLUTION_FORWARD_DESCRIPTOR;
@@ -52,39 +57,86 @@ constexpr auto kConvFwd = CUDNN_BACKEND_OPERATION_CONVOLUTION_FORWARD_DESCRIPTOR
 // Convolution.cpp's conv_output_size int cap (needs_64bit_indexing_no_split).
 constexpr int64_t kIntMax = std::numeric_limits<int>::max();
 
+/** CUDAHooksInterface::supportsBFloat16ConvolutionWithCuDNNv8 for this stack:
+ *  the sm-level gate ATen evaluates on the device properties (Ampere+ or
+ *  sm_75's bf16 conv path). */
+bool bf16_conv_ok() {
+  static const bool ok = [] {
+    int major = 0, minor = 0;
+    if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, 0) != cudaSuccess) {
+      return false;
+    }
+    if (cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, 0) != cudaSuccess) {
+      return false;
+    }
+    return major > 8 || (major == 8 && minor >= 0) || (major == 7 && minor == 5);
+  }();
+  return ok;
+}
+
+/** conv_output_size (ConvUtils.h): floor((in + 2p - d*(k-1) - 1) / s) + 1. */
+std::vector<int64_t> conv_output_size(const IntArrayRef &in, const IntArrayRef &w,
+                                      const std::vector<int64_t> &padding,
+                                      const std::vector<int64_t> &stride,
+                                      const std::vector<int64_t> &dilation = {}) {
+  const int64_t dim = static_cast<int64_t>(in.size()) - 2;
+  std::vector<int64_t> out(in.size());
+  out[0] = in[0];
+  // ATen's weight_output_channels_dim = 0: the forward conv's output channels
+  // are the weight's K (dim 0), not its C-in (dim 1) - the two agree only when
+  // C_in == C_out (every 3x3 census form), which hid this until the first
+  // channel-changing 1x1 (768 -> 2304) hit the cudnn finalize K-vector check.
+  out[1] = w[0];
+  for (int64_t d = 0; d < dim; d++) {
+    const int64_t dilation_d = dilation.empty() ? 1 : dilation[static_cast<size_t>(d)];
+    const int64_t p = padding[static_cast<size_t>(d)];
+    const int64_t s = stride[static_cast<size_t>(d)];
+    const int64_t k = w[2 + static_cast<size_t>(d)];
+    out[2 + static_cast<size_t>(d)] =
+        (in[2 + static_cast<size_t>(d)] + 2 * p - dilation_d * (k - 1) - 1) / s + 1;
+  }
+  return out;
+}
+
 ConvRouteStats &route_stats() {
   static ConvRouteStats stats;
   return stats;
 }
 
-bool conv_enabled() {
-  const char *flag = std::getenv("DRAW_OPS_CONV");
-  return !(flag && *flag == '0');
-}
+// The ATen global-context states the claim gate and the plan walk read were
+// process constants under the reference run: cudnn enabled (always true),
+// benchmarkCuDNN false (comfy never sets it - run_single_conv is the
+// benchmark=false walk) and deterministicCuDNN false fold to literals.
+// allowTF32CuDNN(CONV) is TRUE in the ATen global-context defaults, and the
+// flag rides the CacheKey plus the TENSOR_CORE engine-note filter - pinning it
+// false picked different engines and the fp32 tower convs diverged from the
+// reference bits.
+constexpr bool kAllowTf32 = true;
+constexpr bool kDeterministic = false;
 
 // ConvUtils.h cudnn_conv_suggest_memory_format with the cudnn-enabled gate
 // folded away (this build always links libcudnn and never sees kDouble).
-at::MemoryFormat cudnn_conv_suggest_memory_format(const at::Tensor &input,
-                                                  const at::Tensor &weight) {
+MemoryFormat cudnn_conv_suggest_memory_format(const Tensor &input,
+                                                  const Tensor &weight) {
   const auto input_mf = input.suggest_memory_format();
   const auto weight_mf = weight.suggest_memory_format();
-  const auto weight_ndim = weight.ndimension();
-  if (weight_ndim == 4 && (input_mf == at::MemoryFormat::ChannelsLast ||
-                           weight_mf == at::MemoryFormat::ChannelsLast)) {
-    return at::MemoryFormat::ChannelsLast;
+  const auto weight_ndim = weight.dim();
+  if (weight_ndim == 4 && (input_mf == MemoryFormat::ChannelsLast ||
+                           weight_mf == MemoryFormat::ChannelsLast)) {
+    return MemoryFormat::ChannelsLast;
   }
-  if (weight_ndim == 5 && (input_mf == at::MemoryFormat::ChannelsLast3d ||
-                           weight_mf == at::MemoryFormat::ChannelsLast3d)) {
-    return at::MemoryFormat::ChannelsLast3d;
+  if (weight_ndim == 5 && (input_mf == MemoryFormat::ChannelsLast3d ||
+                           weight_mf == MemoryFormat::ChannelsLast3d)) {
+    return MemoryFormat::ChannelsLast3d;
   }
   // ATen returns the enum directly; the braced form clang-tidy prefers collides
   // with -Wbraced-scalar-init.
-  return at::MemoryFormat::Contiguous;  // NOLINT(modernize-return-braced-init-list)
+  return MemoryFormat::Contiguous;  // NOLINT(modernize-return-braced-init-list)
 }
 
 // ---- ConvShared.cpp helpers.
 
-uint8_t get_alignment(const at::Tensor &t) {
+uint8_t get_alignment(const Tensor &t) {
   // alignment are in bytes
   uint8_t alignment = 1;
   uintptr_t address = reinterpret_cast<uintptr_t>(t.const_data_ptr());
@@ -123,7 +175,7 @@ void fix_size_one_dim_stride(int dim, const int64_t *size, int64_t *stride, bool
   }
 }
 
-fe::Tensor get_tensor_descriptor(const at::Tensor &t, int64_t id, uint8_t alignment,
+fe::Tensor get_tensor_descriptor(const Tensor &t, int64_t id, uint8_t alignment,
                                  cudnnDataType_t dataType, bool channels_last) {
   auto sizes = t.sizes();
   auto strides = t.strides();
@@ -141,12 +193,12 @@ fe::Tensor get_tensor_descriptor(const at::Tensor &t, int64_t id, uint8_t alignm
   return r;
 }
 
-fe::ConvDesc_v8 get_conv_descriptor(cudnnDataType_t dataType, at::IntArrayRef padding,
-                                    at::IntArrayRef stride, at::IntArrayRef dilation,
-                                    const at::ScalarType scalar_type) {
+fe::ConvDesc_v8 get_conv_descriptor(cudnnDataType_t dataType, const IntArrayRef padding,
+                                    const IntArrayRef stride, const IntArrayRef dilation,
+                                    const DType scalar_type) {
   const auto convDim = static_cast<int64_t>(stride.size());
   // The conv runs fp32 math under every reduced-precision input.
-  if (scalar_type == at::kBFloat16 || scalar_type == at::kHalf) {
+  if (scalar_type == DType::BFloat16 || scalar_type == DType::Half) {
     dataType = CUDNN_DATA_FLOAT;
   }
   return fe::ConvDescBuilder()
@@ -161,7 +213,7 @@ fe::ConvDesc_v8 get_conv_descriptor(cudnnDataType_t dataType, at::IntArrayRef pa
 }
 
 void filter_engine_configs(fe::EngineConfigList &from, fe::EngineConfigList &to,
-                           bool deterministic, bool allow_tf32, c10::ScalarType scalar_type) {
+                           bool deterministic, bool allow_tf32, DType scalar_type) {
   auto filter = [=](cudnnBackendDescriptor_t c) {
     if (deterministic) {
       if (fe::hasNumericalNote<CUDNN_NUMERICAL_NOTE_NONDETERMINISTIC>(c)) {
@@ -171,7 +223,7 @@ void filter_engine_configs(fe::EngineConfigList &from, fe::EngineConfigList &to,
     if (fe::hasNumericalNote<CUDNN_NUMERICAL_NOTE_DOWN_CONVERT_INPUTS>(c)) {
       return true;
     }
-    if (scalar_type == at::kFloat) {
+    if (scalar_type == DType::Float) {
       if (!allow_tf32 && fe::hasNumericalNote<CUDNN_NUMERICAL_NOTE_TENSOR_CORE>(c)) {
         return true;
       }
@@ -186,11 +238,11 @@ void filter_engine_configs(fe::EngineConfigList &from, fe::EngineConfigList &to,
 constexpr int kMaxDim = 3;
 
 struct ConvolutionParams {
-  c10::DeviceIndex device_id;
+  int device_id;
   cudnnDataType_t dataType;
   int input_size[2 + kMaxDim];
   uint8_t input_dim;
-  at::MemoryFormat memory_format;
+  MemoryFormat memory_format;
   int weight_size[2 + kMaxDim];
   int padding[kMaxDim];
   int stride[kMaxDim];
@@ -200,17 +252,17 @@ struct ConvolutionParams {
   bool allow_tf32;
 };
 
-void set_convolution_params(ConvolutionParams *params, const at::Tensor &input,
-                            const at::Tensor &weight, at::IntArrayRef padding,
-                            at::IntArrayRef stride, at::IntArrayRef dilation, int64_t groups,
+void set_convolution_params(ConvolutionParams *params, const Tensor &input,
+                            const Tensor &weight, const IntArrayRef padding,
+                            const IntArrayRef stride, const IntArrayRef dilation, int64_t groups,
                             bool deterministic, bool allow_tf32,
-                            at::MemoryFormat memory_format) {
+                            MemoryFormat memory_format) {
   cudnnDataType_t dataType = CUDNN_DATA_FLOAT;
-  if (input.scalar_type() == at::kHalf) dataType = CUDNN_DATA_HALF;
-  else if (input.scalar_type() == at::kBFloat16) dataType = CUDNN_DATA_BFLOAT16;
-  else if (input.scalar_type() == at::kDouble) dataType = CUDNN_DATA_DOUBLE;
+  if (input.scalar_type() == DType::Half) dataType = CUDNN_DATA_HALF;
+  else if (input.scalar_type() == DType::BFloat16) dataType = CUDNN_DATA_BFLOAT16;
+  else if (input.scalar_type() == DType::Double) dataType = CUDNN_DATA_DOUBLE;
   memset(params, 0, sizeof(ConvolutionParams));
-  params->device_id = at::cuda::current_device();
+  params->device_id = dev_index_of(input);
   params->dataType = dataType;
   const int input_dim = static_cast<int>(input.dim());
   params->input_dim = static_cast<uint8_t>(input_dim);
@@ -348,7 +400,7 @@ cudnnHandle_t cudnn_handle() {
     }
     return h;
   }();
-  if (cudnnSetStream(handle, at::cuda::getCurrentCUDAStream()) != CUDNN_STATUS_SUCCESS) {
+  if (cudnnSetStream(handle, c10::cuda::getCurrentCUDAStream()) != CUDNN_STATUS_SUCCESS) {
     throw std::runtime_error("cudnnSetStream failed");
   }
   return handle;
@@ -361,7 +413,7 @@ cudnnHandle_t cudnn_handle() {
 nlohmann::json errata_json_handle;
 
 bool plan_errata_exception(const cudnnHandle_t handle, const fe::ExecutionPlan &plan,
-                           const at::Tensor &x) {
+                           const Tensor &x) {
   const auto &executionPlanTag = plan.getTag();
   static bool has_json = fe::load_from_config(errata_json_handle, "");
   static auto hardcoded_errata_json_handle_188288 = nlohmann::json::parse(R"(
@@ -434,12 +486,12 @@ bool plan_errata_exception(const cudnnHandle_t handle, const fe::ExecutionPlan &
 
 // ---- Conv_v8.cpp build_opgraph + the plan machinery.
 
-auto build_opgraph(const cudnnHandle_t handle, const at::Tensor &x, const at::Tensor &y,
-                   const at::Tensor &w, const ConvolutionParams &params, uint8_t x_alignment,
-                   uint8_t y_alignment, uint8_t w_alignment, at::IntArrayRef padding,
-                   at::IntArrayRef stride, at::IntArrayRef dilation) {
-  const bool channels_last = params.memory_format == at::MemoryFormat::ChannelsLast ||
-                             params.memory_format == at::MemoryFormat::ChannelsLast3d;
+auto build_opgraph(const cudnnHandle_t handle, const Tensor &x, const Tensor &y,
+                   const Tensor &w, const ConvolutionParams &params, uint8_t x_alignment,
+                   uint8_t y_alignment, uint8_t w_alignment, const IntArrayRef padding,
+                   const IntArrayRef stride, const IntArrayRef dilation) {
+  const bool channels_last = params.memory_format == MemoryFormat::ChannelsLast ||
+                             params.memory_format == MemoryFormat::ChannelsLast3d;
   auto op = fe::OperationBuilder(kConvFwd)
                 .setxDesc(get_tensor_descriptor(x, 'x', x_alignment, params.dataType,
                                                 channels_last))
@@ -467,11 +519,11 @@ struct EngineConfigResult {
 };
 
 auto get_configs_from_heuristics(const cudnnHandle_t handle, std::string &opgraph_tag,
-                                 const at::Tensor &x, const at::Tensor &y, const at::Tensor &w,
+                                 const Tensor &x, const Tensor &y, const Tensor &w,
                                  const ConvolutionParams &params, uint8_t x_alignment,
                                  uint8_t y_alignment, uint8_t w_alignment,
-                                 at::IntArrayRef padding, at::IntArrayRef stride,
-                                 at::IntArrayRef dilation, bool deterministic, bool allow_tf32,
+                                 const IntArrayRef padding, const IntArrayRef stride,
+                                 const IntArrayRef dilation, bool deterministic, bool allow_tf32,
                                  bool fallback, bool get_all_heuristic_configs = false) {
   auto opGraph = build_opgraph(handle, x, y, w, params, x_alignment, y_alignment, w_alignment,
                                padding, stride, dilation);
@@ -519,11 +571,15 @@ auto get_configs_from_heuristics(const cudnnHandle_t handle, std::string &opgrap
 
 // Conv_v8.cpp run_conv_plan: workspace from the caching allocator, the
 // {'x','y','w'} variant pack, one backend execute.
-void run_conv_plan(cudnnHandle_t handle, const at::Tensor &x, const at::Tensor &y,
-                   const at::Tensor &w, const fe::ExecutionPlan &plan) {
-  c10::DeviceGuard g(x.options().device());
+void run_conv_plan(cudnnHandle_t handle, const Tensor &x, const Tensor &y,
+                   const Tensor &w, const fe::ExecutionPlan &plan) {
   auto workspace_size = plan.getWorkspaceSize();
-  auto workspace_ptr = c10::cuda::CUDACachingAllocator::get()->allocate(workspace_size);
+  Storage workspace;
+  void *workspace_ptr = nullptr;
+  if (workspace_size > 0) {
+    workspace = alloc_storage(static_cast<int64_t>(workspace_size), dev_index_of(x));
+    workspace_ptr = workspace->data;
+  }
   void *data_ptrs[3];
   data_ptrs[0] = const_cast<void *>(x.const_data_ptr());
   data_ptrs[1] = y.data_ptr();
@@ -531,7 +587,7 @@ void run_conv_plan(cudnnHandle_t handle, const at::Tensor &x, const at::Tensor &
 
   int64_t uids[] = {'x', 'y', 'w'};
   auto variantPack = fe::VariantPackBuilder()
-                         .setWorkspacePointer(workspace_size ? workspace_ptr.get() : nullptr)
+                         .setWorkspacePointer(workspace_size ? workspace_ptr : nullptr)
                          .setDataPointers(3, data_ptrs)
                          .setUids(3, uids)
                          .build();
@@ -547,8 +603,8 @@ void run_conv_plan(cudnnHandle_t handle, const at::Tensor &x, const at::Tensor &
 
 bool try_configs(fe::EngineConfigList::iterator configs_begin,
                  fe::EngineConfigList::iterator configs_end, const std::string &opgraph_tag,
-                 const CacheKey &key, const at::Tensor &x, const at::Tensor &y,
-                 const at::Tensor &w) {
+                 const CacheKey &key, const Tensor &x, const Tensor &y,
+                 const Tensor &w) {
   cudnnHandle_t handle = cudnn_handle();
   for (auto config_iter = configs_begin; config_iter != configs_end; ++config_iter) {
     try {
@@ -574,15 +630,15 @@ bool try_configs(fe::EngineConfigList::iterator configs_begin,
 }
 
 bool try_configs(fe::EngineConfigList &configs, const std::string &opgraph_tag,
-                 const CacheKey &key, const at::Tensor &x, const at::Tensor &y,
-                 const at::Tensor &w) {
+                 const CacheKey &key, const Tensor &x, const Tensor &y,
+                 const Tensor &w) {
   return try_configs(configs.begin(), configs.end(), opgraph_tag, key, x, y, w);
 }
 
 // Conv_v8.cpp run_single_conv, benchmark=false walk only (benchmark=true is
 // the timed FIND path - the claim gate leaves it to ATen verbatim).
-void run_single_conv(const at::Tensor &x, const at::Tensor &y, const at::Tensor &w,
-                     at::IntArrayRef padding, at::IntArrayRef stride, at::IntArrayRef dilation,
+void run_single_conv(const Tensor &x, const Tensor &y, const Tensor &w,
+                     const IntArrayRef padding, const IntArrayRef stride, const IntArrayRef dilation,
                      int64_t groups, bool deterministic, bool allow_tf32) {
   cudnnHandle_t handle = cudnn_handle();
 
@@ -649,18 +705,17 @@ void run_single_conv(const at::Tensor &x, const at::Tensor &y, const at::Tensor 
 // exact at:: call.
 
 // expand_param_if_needed: a single value broadcasts across the spatial dims.
-std::vector<int64_t> expand_param(at::IntArrayRef v, int64_t dim) {
+std::vector<int64_t> expand_param(const IntArrayRef v, int64_t dim) {
   if (v.size() == 1) return std::vector<int64_t>(static_cast<size_t>(dim), v[0]);
   return {v.begin(), v.end()};
 }
 
-bool claims_conv(const at::Tensor &input, const at::Tensor &weight,
+bool claims_conv(const Tensor &input, const Tensor &weight,
                  const std::vector<int64_t> &stride, const std::vector<int64_t> &padding,
                  const std::vector<int64_t> &dilation, int64_t groups) {
   // use_cudnn: compiledWithCuDNN (this build links libcudnn), input.is_cuda,
   // cudnn_enabled.
   if (!input.is_cuda() || !weight.is_cuda()) return false;
-  if (!at::globalContext().userEnabledCuDNN()) return false;
   // The transcription only carries the plain forward op (4D/5D, no 1d->2d
   // expansion, no transpose form). The params arrive expanded, matching
   // expand_param_if_needed.
@@ -673,13 +728,13 @@ bool claims_conv(const at::Tensor &input, const at::Tensor &weight,
   // check_input_same_type_as_parameters (the reference throws; the fallback
   // preserves that by letting ATen run its own checks on unclaimed input).
   if (weight.scalar_type() != input.scalar_type()) return false;
-  if (groups != 1) return false;  // is_depthwise / grouped stay on ATen
+  if (groups != 1) return false;  // grouped/depthwise never occurred in production
   // benchmark=true walks the timed FIND path, which this transcription does
-  // not carry; ATen runs it verbatim through the fallback.
-  if (at::globalContext().benchmarkCuDNN()) return false;
+  // not carry; the reference process runs benchmark=false (see the constant
+  // note above).
   const auto dt = input.scalar_type();
-  if (dt != at::kFloat && dt != at::kHalf && dt != at::kBFloat16) return false;
-  if (dt == at::kBFloat16 && !at::detail::getCUDAHooks().supportsBFloat16ConvolutionWithCuDNNv8()) {
+  if (dt != DType::Float && dt != DType::Half && dt != DType::BFloat16) return false;
+  if (dt == DType::BFloat16 && !bf16_conv_ok()) {
     return false;
   }
   // needs_64bit_indexing_no_split: the transcription claims only int32-safe
@@ -688,8 +743,7 @@ bool claims_conv(const at::Tensor &input, const at::Tensor &weight,
   // excludes the batch dim exactly like the upstream check (batch splits).
   if (input.numel() == 0) return false;  // the Empty backend, never cudnn
   if (input.numel() / input.size(0) > kIntMax) return false;
-  std::vector<int64_t> out_size = at::native::conv_output_size(input.sizes(), weight.sizes(),
-                                                               padding, stride);
+  std::vector<int64_t> out_size = conv_output_size(input.sizes(), weight.sizes(), padding, stride);
   int64_t outsize = 1;
   for (auto it = out_size.begin() + 1; it != out_size.end(); ++it) outsize *= *it;
   if (outsize > kIntMax) return false;
@@ -708,25 +762,22 @@ bool claims_conv(const at::Tensor &input, const at::Tensor &weight,
 
 // The shared _convolution Cudnn branch (Convolution.cpp:1606-1613) + the
 // empty-output early return from cudnn_convolution.
-at::Tensor cudnn_convolution(const at::Tensor &input, const at::Tensor &weight,
-                             const std::optional<at::Tensor> &bias,
+Tensor cudnn_convolution(const Tensor &input, const Tensor &weight,
+                             const std::optional<Tensor> &bias,
                              const std::vector<int64_t> &stride,
                              const std::vector<int64_t> &padding,
                              const std::vector<int64_t> &dilation, int64_t groups) {
   // backend_memory_format = cudnn_conv_suggest_memory_format(input, weight),
   // then input.contiguous(mf) rides into cudnn_convolution where the same
   // question is asked again (a no-op on the materialized input).
-  const at::MemoryFormat mf = cudnn_conv_suggest_memory_format(input, weight);
-  at::Tensor x = input.contiguous(mf);
-  at::Tensor y = draw::create_empty(
-      at::native::conv_output_size(x.sizes(), weight.sizes(), padding, stride, dilation),
-      x.options().memory_format(mf));
+  const MemoryFormat mf = cudnn_conv_suggest_memory_format(input, weight);
+  Tensor x = input.contiguous(mf);
+  Tensor y = draw::create_empty(
+      conv_output_size(x.sizes(), weight.sizes(), padding, stride, dilation),
+      x.scalar_type(), x.device(), mf);
   if (y.numel() != 0) {
-    at::Tensor w = weight.contiguous(mf);
-    const bool deterministic = at::globalContext().deterministicCuDNN() ||
-                               at::globalContext().deterministicAlgorithms();
-    const bool allow_tf32 = at::globalContext().allowTF32CuDNN(at::Float32Op::CONV);
-    run_single_conv(x, y, w, padding, stride, dilation, groups, deterministic, allow_tf32);
+    Tensor w = weight.contiguous(mf);
+    run_single_conv(x, y, w, padding, stride, dilation, groups, kDeterministic, kAllowTf32);
   }
   if (bias.has_value()) {
     // reshape_bias: (1, C, 1, 1[, 1]) - the broadcast add stays on ATen's
@@ -738,21 +789,28 @@ at::Tensor cudnn_convolution(const at::Tensor &input, const at::Tensor &weight,
   return y;
 }
 
-at::Tensor conv_nd(const at::Tensor &input, const at::Tensor &weight,
-                   const std::optional<at::Tensor> &bias, at::IntArrayRef stride_in,
-                   at::IntArrayRef padding_in, at::IntArrayRef dilation_in, int64_t groups,
+Tensor conv_nd(const Tensor &input, const Tensor &weight,
+                   const std::optional<Tensor> &bias, const IntArrayRef stride_in,
+                   const IntArrayRef padding_in, const IntArrayRef dilation_in, int64_t groups,
                    bool is_2d) {
   // expand_param_if_needed happens before every downstream consumer in ATen.
   const int64_t dim = input.dim() - 2;
   std::vector<int64_t> stride = expand_param(stride_in, dim);
   std::vector<int64_t> padding = expand_param(padding_in, dim);
-  std::vector<int64_t> dilation = expand_param(dilation_in.empty() ? at::IntArrayRef{1}
-                                                                  : dilation_in,
-                                              dim);
-  if (!conv_enabled() || !claims_conv(input, weight, stride, padding, dilation, groups)) {
-    route_stats().fallback++;
-    return is_2d ? at::conv2d(input, weight, bias, stride, padding, dilation, groups)
-                 : at::conv3d(input, weight, bias, stride, padding, dilation, groups);
+  std::vector<int64_t> dilation =
+      expand_param(dilation_in.empty() ? IntArrayRef(std::vector<int64_t>{1})
+                                       : dilation_in,
+                   dim);
+  if (!claims_conv(input, weight, stride, padding, dilation, groups)) {
+    std::string why = "shape x ";
+    for (int64_t s : input.sizes()) why += std::to_string(s) + ",";
+    why += " w ";
+    for (int64_t s : weight.sizes()) why += std::to_string(s) + ",";
+    why += " groups " + std::to_string(groups) + " dtype " +
+           std::to_string(static_cast<int>(input.scalar_type()));
+    throw std::runtime_error("conv" + std::string(is_2d ? "2d" : "3d") +
+                             ": unsupported form (the cudnn v8 walk claims CUDA "
+                             "group=1 undilated fp32/fp16/bf16): " + why);
   }
   if (is_2d) {
     route_stats().fwd_2d++;
@@ -764,15 +822,15 @@ at::Tensor conv_nd(const at::Tensor &input, const at::Tensor &weight,
 
 }  // namespace
 
-at::Tensor conv2d(const at::Tensor &input, const at::Tensor &weight,
-                  const std::optional<at::Tensor> &bias, at::IntArrayRef stride,
-                  at::IntArrayRef padding, at::IntArrayRef dilation, int64_t groups) {
+Tensor conv2d(const Tensor &input, const Tensor &weight,
+              const std::optional<Tensor> &bias, const IntArrayRef &stride,
+              const IntArrayRef &padding, const IntArrayRef &dilation, int64_t groups) {
   return conv_nd(input, weight, bias, stride, padding, dilation, groups, /*is_2d=*/true);
 }
 
-at::Tensor conv3d(const at::Tensor &input, const at::Tensor &weight,
-                  const std::optional<at::Tensor> &bias, at::IntArrayRef stride,
-                  at::IntArrayRef padding, at::IntArrayRef dilation, int64_t groups) {
+Tensor conv3d(const Tensor &input, const Tensor &weight,
+              const std::optional<Tensor> &bias, const IntArrayRef &stride,
+              const IntArrayRef &padding, const IntArrayRef &dilation, int64_t groups) {
   return conv_nd(input, weight, bias, stride, padding, dilation, groups, /*is_2d=*/false);
 }
 
