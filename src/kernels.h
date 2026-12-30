@@ -256,6 +256,38 @@ void draw_upsample_bilinear2d_f32(const void *in, void *out, int64_t batch, int6
                                   int64_t ih, int64_t iw, int64_t oh, int64_t ow,
                                   float rheight, float rwidth, cudaStream_t stream);
 
+// ---------------------------------------------------------------------------
+// The reduction family (closing round): a verbatim port of ATen v2.14.0's
+// TensorIterator gpu_reduce_kernel machinery (Reduce.cuh) restricted to the
+// deterministic production forms - contiguous input, 32-bit indexing, no
+// accumulation. The accumulation order (vector-width lanes, warp shuffle-down
+// trees, ctas_per_output staging) is what makes fp32 Welford/norm reductions
+// bit-identical, so the config math is copied, not approximated.
+
+/** at::std over all dims, fp32 CUDA contiguous (unbiased correction, take_sqrt).
+ *  num_outputs x M must equal the tensor numel. */
+void draw_reduce_std_f32(const void *in, void *out, int64_t num_outputs, int64_t M,
+                         double correction, int take_sqrt, cudaStream_t stream);
+
+/** at::var_mean over the last (contiguous) dim of a fp32 CUDA contiguous
+ *  [num_outputs, M]; var -> var_out, mean -> mean_out (ATen's dst order). */
+void draw_reduce_varmean_f32(const void *in, void *var_out, void *mean_out,
+                             int64_t num_outputs, int64_t M, double correction,
+                             cudaStream_t stream);
+
+/** at::linalg_vector_norm(2) over dim 0 of a [C, M] view (row = the channel
+ *  axis, rows strided by row_stride_elems elements); covers the vae_rms_norm
+ *  x.norm(2, 1, keepdim) form where M is not the fastest-reduced dim. out gets
+ *  the M projected values (sqrt applied), elem_size 2 = bf16 else fp32. */
+void draw_reduce_norm2(const void *in, void *out, int elem_size, int64_t C, int64_t M,
+                       int64_t row_stride_elems, cudaStream_t stream);
+
+/** Exact order-free reductions: bool -> int64 count, fp32 first-min argmin. */
+void draw_reduce_sum_bool(const void *in, void *out_i64, int64_t n, cudaStream_t stream);
+void draw_reduce_argmin_f32(const void *in, void *out_i64, int64_t n, cudaStream_t stream);
+
+
+
 /** Pinned tile config for a production shape, or -2 to let the one-shot autotune race.
  *  Pins come from probe measurements (docs/bench.md per-shape table), not from the
  *  first-call race: benchmark shapes and production shapes favor different tiles. */

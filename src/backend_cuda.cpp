@@ -32,6 +32,7 @@
 #include "norm.h"
 #include "ops.h"
 #include "pool.h"
+#include "reduce.h"
 #include "rng.h"
 #include "cudnn_sdpa.h"
 #include "sdpa_flash.h"
@@ -312,24 +313,26 @@ class CUDABackend final : public TensorBackend {
   }
 
   // -- reductions ----------------------------------------------------------
-  Tensor sum(const Tensor &x) override {
-    return compat::from_aten(compat::to_aten(x).sum());
-  }
-  Tensor argmin(const Tensor &x) override {
-    return compat::from_aten(compat::to_aten(x).argmin());
-  }
+  Tensor sum(const Tensor &x) override { return reduce_sum(x); }
+  Tensor argmin(const Tensor &x) override { return reduce_argmin(x); }
   Tensor norm_l2(const Tensor &x, int64_t dim, bool keepdim) override {
-    return compat::from_aten(compat::to_aten(x).norm(2, dim, keepdim));
+    if (dim == 1 && keepdim) return reduce_norm2_channels(x);
+    throw std::runtime_error("norm_l2: unsupported form (claimed: norm(2, 1, keepdim) 5-D)");
   }
-  Tensor std(const Tensor &x) override { return compat::from_aten(compat::to_aten(x).std()); }
+  Tensor std(const Tensor &x) override { return reduce_std(x); }
   std::pair<Tensor, Tensor> aminmax(const Tensor &x, int64_t dim, bool keepdim) override {
-    auto [mn, mx] = at::aminmax(compat::to_aten(x), dim, keepdim);
-    return {compat::from_aten(mn), compat::from_aten(mx)};
+    (void)x;
+    (void)dim;
+    (void)keepdim;
+    throw std::runtime_error("aminmax: no production call site (closing-round removal)");
   }
   std::pair<Tensor, Tensor> var_mean(const Tensor &x, const IntArrayRef &dims, bool unbiased,
                                      bool keepdim) override {
-    auto [v, m] = at::var_mean(compat::to_aten(x), aref(dims), unbiased, keepdim);
-    return {compat::from_aten(v), compat::from_aten(m)};
+    if (dims.size() == 1 && dims[0] == -1 && !unbiased && !keepdim) {
+      return reduce_var_mean_lastdim(x);
+    }
+    throw std::runtime_error(
+        "var_mean: unsupported form (claimed: {-1}, unbiased=false, keepdim=false)");
   }
 
   // -- creation family -----------------------------------------------------

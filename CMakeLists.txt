@@ -318,6 +318,7 @@ add_library(draw_ops STATIC
   src/conv.cpp
   src/upsample.cpp
   src/pool.cpp
+  src/reduce.cpp
   src/rng.cpp
   src/create.cpp
   src/kitchen_attn.cpp
@@ -327,6 +328,7 @@ add_library(draw_ops STATIC
   src/sdpa_flash.cpp
   src/sdpa_memeff.cpp
   src/kernels.cu
+  src/reduce_kernels.cu
   src/cutlass_gemm.cu
   third_party/c10-alloc/CUDACachingAllocator.cpp
   third_party/c10-alloc/CUDAAllocatorConfig.cpp

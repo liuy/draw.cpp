@@ -231,3 +231,53 @@ TEST_CASE("rms_norm_fp32 runs in the input dtype with the weight cast") {
   // Not the same as the zero-centered variant.
   CHECK_FALSE(at::equal(got, drawtest::A(f.load("zc_out"))));
 }
+
+TEST_CASE("the ported reductions are bitwise the ATen walks") {
+  if (!at::cuda::is_available()) return;
+  at::manual_seed(7);
+  // std: the LCM clip shape (global-reduce arm: 12.6M elements, vec2 welford)
+  // and a small odd-tail form (vectorization off).
+  for (const auto shape : {std::vector<int64_t>{1, 3, 2048, 2048},
+                           std::vector<int64_t>{7, 33}}) {
+    at::Tensor x = at::randn(shape, at::TensorOptions().dtype(at::kFloat).device(at::kCUDA));
+    at::Tensor got = drawtest::A(drawtest::D(x).std());
+    at::Tensor want = x.std();
+    CHECK(sizes(got) == sizes(want));
+    CHECK(at::equal(got, want));
+  }
+  // var_mean over the last dim (kitchen_gn stats): warp-split and
+  // output-spread arms both exercise.
+  for (const auto shape : {std::vector<int64_t>{48, 8, 1152}, std::vector<int64_t>{2, 3, 17},
+                           std::vector<int64_t>{512, 32, 2048}}) {
+    at::Tensor x = at::randn(shape, at::TensorOptions().dtype(at::kFloat).device(at::kCUDA));
+    auto [gv, gm] = draw::var_mean(drawtest::D(x), draw::IntArrayRef(std::vector<int64_t>{-1}),
+                                   false, false);
+    auto [wv, wm] = at::var_mean(x, at::IntArrayRef{-1}, false, false);
+    CHECK(at::equal(drawtest::A(gv), wv));
+    CHECK(at::equal(drawtest::A(gm), wm));
+  }
+  // norm(2, 1, keepdim) on [1, C, T, H, W]: the vae_rms_norm channel form,
+  // bf16 and fp32, with C both warp-split and output-spread.
+  for (const auto shape : {std::vector<int64_t>{1, 128, 1, 32, 32},
+                           std::vector<int64_t>{1, 512, 1, 16, 16},
+                           std::vector<int64_t>{1, 96, 1, 24, 24}}) {
+    for (const auto dt : {at::kBFloat16, at::kFloat}) {
+      at::Tensor x = at::randn(shape, at::TensorOptions().dtype(dt).device(at::kCUDA));
+      at::Tensor got = drawtest::A(draw::norm(drawtest::D(x), 1, true));
+      at::Tensor want = x.norm(2, 1, true);
+      CHECK(sizes(got) == sizes(want));
+      CHECK(at::equal(got, want));
+    }
+  }
+  // Exact integer / comparison reductions.
+  at::Tensor keep = at::randint(0, 2, {2048}, at::TensorOptions().dtype(at::kBool).device(at::kCUDA));
+  at::Tensor gsum = drawtest::A(draw::sum(drawtest::D(keep)));
+  CHECK_EQ(gsum.item<int64_t>(), keep.sum().item<int64_t>());
+  at::Tensor sig = at::randn({17}, at::TensorOptions().dtype(at::kFloat).device(at::kCUDA));
+  CHECK_EQ(drawtest::A(draw::argmin(drawtest::D(sig))).item<int64_t>(),
+           sig.argmin().item<int64_t>());
+  at::Tensor sig_cpu = at::linspace(1.0, 0.0, 33);
+  sig_cpu[17] = -1.0;
+  CHECK_EQ(drawtest::A(draw::argmin(drawtest::D(sig_cpu))).item<int64_t>(),
+           sig_cpu.argmin().item<int64_t>());
+}
