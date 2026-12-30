@@ -195,6 +195,36 @@ dtype 提升、查表计算设备、标量语义、张量布局。位级锚定�
   sdpa_flash / sdpa_memeff 各自持有），VAE 调用点不再自持。
 - **ATen 张量 ÷ CPU 标量折叠成"取倒数再乘"**，与 python 的广播真除从某步起差 1 fp32 ulp
   （除数 1.0 时被掩盖）。位级对齐必须把除数物化成 CUDA 张量。
+- **修复轮判例（2026-12-31，M5 摘链后的内存安全 + 形状尾巴清零）**：
+  - **mem_eff 累加缓冲 dtype = output_accum_t**（attention.cu:1884-1888）：半精度 kernel 的
+    累加缓冲是 fp32（`kNeedsOutputAccumulatorBuffer`），照 `scalar_t` 开 bf16 缓冲只给一半
+    字节——除最后一次外每次 key 迭代的中间 epilogue 都写越界（25k memcheck errors，
+    位级断言却全绿：写读同址自洽，毒化只落在缓冲外的邻居）。**位级断言对缓冲越界是盲的，
+    memcheck 是唯一能抓的闸门。**
+  - **from_aten 借用把 handle 放在任何可抛调用之前**：dtor 对 "CPU + 无 handle" 的 data
+    走 std::free——构造中途抛异常（tb() 未注册等）会把借来的 ATen 存储当成自有内存释放
+    （double-free，test_tensor 的 SIGSEGV）。后端字段留给 be() 惰性解析，借用不再强求注册。
+  - **链接闭包需要 backend 提取锚**：只引用 draw_base 符号的测试（test_tensor 的视图代数）
+    不会抽出 backend_cuda.o——静态注册不跑，全部数据 op 撞 "no backend registered"。取
+    `&draw::pool_allocated_bytes` 的 volatile 函数指针即可；不能调用（stats 表面在池惰性
+    初始化前是空指针解引用）。
+  - **跨设备张量桥 to_aten 用整存储 flat blob + as_strided(offset)**：from_blob 会把视图
+    offset 折进基指针，ATen 侧 storage_offset 恒 0（chunk 视图的 offset 元数据被抹平）。
+  - **CPU fp32 逐元素走 ATen 的"标量路径"位级**：TensorIterator 对非连续 fp32 输入退化到
+    std:: 逐元素循环（cos/sin/exp），连续输入才是 Sleef 向量化——strided CPU 臂照 std::
+    写即位级；连续 CPU 臂碰 Sleef 的位无法复刻（timestep_embedding 表的判例）。
+  - **wheel CPU 构建的 -ffp-contract=fast 判例反向适用**：linspace 判例说"本项目 TU 不收缩，
+    verbatim 转录反而等价"；CPU bicubic 降采样则相反——wheel 的编译内核两条累加链都收缩成
+    FMA，显式 fma 链最近 wheel 位（其余 1/3 元素 2-4 ulp，闸门改 ulp 界并记录）。
+  - **repeat_interleave/byte-move 循环在 CUDA 张量上必须 cudaMemcpyAsync D2D**：host memcpy
+    解引用设备指针（SIGSEGV）。
+  - **int8_mm 的 lt 路径吃 [N,K] 存储布局**：契约侧给 bT (K,N) 时先 transpose 物化；K 补垫
+    后 ld 用 padded_k。lt 的 fp32 CPU 臂（DEQUANT convrot）用显式 fma 链（wheel sgemm 单舍
+    入）；MKL 位级不可能复刻，fixture 闸改 ≤2ulp 界。
+  - **arange 的 int64 尺寸公式必须整型除法**（RangeUtils.h acc_type<int64_t>=int64_t，
+    ceil 前截断）——double 除法把 arange(0,128,2) 的 64 算成 65。M5 walk 曾回归此判例。
+  - **zero-size CUDA draw 照 ATen 返回空张量**（numel==0 提前返回，不抛 unsupported）。
+
 - **`at::addcmul` 是单舍入 FMA**：拆成 mul + add 是两次舍入，必差 ulp——位级对齐必须复刻 FMA。
   同理 nvcc 默认 `-fmad` 把 mul+add 合成单舍入 FMA：复刻 Welford/归约链时每一步都要用显式
   `__fmaf_rn`/`__fdiv_rn` 写死。bf16 平方积在 fp32 精确，平方和路径对此不敏感；LN 的
