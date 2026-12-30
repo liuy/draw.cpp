@@ -501,7 +501,8 @@ Tensor repeat_tile(const Tensor &x, const IntArrayRef &repeats) {
   }
   const int64_t lead = static_cast<int64_t>(repeats.size()) - x.dim();
   std::vector<int64_t> out_sizes(repeats.size(), 0);
-  for (int64_t d = 0; d < static_cast<int64_t>(repeats.size()); d++) {
+  const int64_t n_repeat = static_cast<int64_t>(repeats.size());
+  for (int64_t d = 0; d < n_repeat; d++) {
     const int64_t sz = d < lead ? 1 : x.size(d);
     out_sizes[static_cast<size_t>(d)] = sz * repeats[static_cast<size_t>(d)];
   }
@@ -511,8 +512,9 @@ Tensor repeat_tile(const Tensor &x, const IntArrayRef &repeats) {
   // broadcast walk - a dim whose source size equals the output size keeps its
   // stride, a tiled dim reads with stride 0 (the expand rule; expand itself is
   // not usable here because a tiled dim with size > 1 is not an expand).
+  const int64_t n_out = static_cast<int64_t>(out_sizes.size());
   std::vector<int64_t> stride_eff(out_sizes.size(), 0);
-  for (int64_t d = 0; d < static_cast<int64_t>(out_sizes.size()); d++) {
+  for (int64_t d = 0; d < n_out; d++) {
     const int64_t sd = d - lead;
     if (sd >= 0 && src.size(sd) == out_sizes[static_cast<size_t>(d)]) {
       stride_eff[static_cast<size_t>(d)] = src.stride(sd);
@@ -544,7 +546,7 @@ Tensor repeat_tile(const Tensor &x, const IntArrayRef &repeats) {
             ? static_cast<int64_t>(x.element_size())
             : db[static_cast<size_t>(d + 1)] * out_sizes[static_cast<size_t>(d + 1)];
   }
-  for (int64_t d = 0; d < static_cast<int64_t>(out_sizes.size()); d++) {
+  for (int64_t d = 0; d < n_out; d++) {
     sb.push_back(stride_eff[static_cast<size_t>(d)] * static_cast<int64_t>(x.element_size()));
     szv.push_back(out_sizes[static_cast<size_t>(d)]);
   }

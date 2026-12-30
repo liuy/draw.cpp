@@ -9,8 +9,7 @@
 #include "copy.h"
 #include "kernels.h"
 
-namespace draw {
-namespace fam {
+namespace draw::fam {
 namespace {
 
 cudaStream_t stream() { return static_cast<cudaStream_t>(current_stream()); }
@@ -67,6 +66,8 @@ float cpu_scalar_f32(float a, float s, SOp op) {
     case SOp::ClampMax: return std::min(a, s);
     case SOp::Eq: return a == s ? 1.0f : 0.0f;
     case SOp::Rdiv: return s / a;
+    case SOp::Pow: return std::pow(a, s);
+    case SOp::PowSB: return std::pow(s, a);
   }
   return 0;
 }
@@ -348,7 +349,7 @@ void add_into(Tensor &self, const Tensor &other) {
     if (!self.is_contiguous()) {
       Tensor lin = empty(self.sizes(), self.options());
       copy_into(lin, self);
-      self_c = lin;
+      self_c = std::move(lin);
     }
     draw_elt_add_code(self_c.const_data_ptr(), other_c.const_data_ptr(), tmp.data_ptr(),
                       self.numel(), dtype_code(self.scalar_type()), stream());
@@ -713,5 +714,4 @@ void div_tensor_into(Tensor &x, const Tensor &v) {
 }
 
 const EltRouteStats &route_stats() { return stats(); }
-}  // namespace fam
-}  // namespace draw
+}  // namespace draw::fam

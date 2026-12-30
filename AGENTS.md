@@ -716,6 +716,14 @@ GEMM 序列不变故位级安全），峰值 <3GB；DiT 相 int8 6.9GB 常驻；
 
 迁移计划、算子分类账（A 库直连/B vendor/C 自写/D 已有）、张量底座设计与路线图见
 **docs/de-libtorch.md**——按算子族逐个迁移，全量完成前 ATen 路径不删。规则：
+- **M4 换装已收口（2026-12-30，docs/de-libtorch.md §二十）**：25 套件 + 六锚位级绿；
+  fam walk 的 enum SOp 值 = draw_ew_scalar 核 op 码（kEltAdd..kEltPowSB），两张表
+  必须锁步；`Tensor::operator=` 是 ATen 的 ref 限定对（右值赋值 = 写穿透 copy_，
+  模型文件的 `out.slice(...) = v` 行拼接惯用法依赖它）；`reshape` 用 ATen 严格
+  computeStride（view 的 greedy 匹配器只配 view() 用——CL (B,C,1,H,W) 不折
+  (B*C,H,W)，conv 的 cudnn 引擎随布局走）。M5 剩余：fallback 臂 + DRAW_* flag
+  删除、backend_cuda/quant/create 的 compat 收口、family 包装面换装、CMake 摘链、
+  aten_bridge 删除。
 
 - **替换算子的验收三件套**：① 位级 A/B 单测（生产形状，got vs 同输入的 ATen 路径，
   `at::equal`）；② **路由计数**（如 `lt_route_stats()`）——静默回退会让位级断言空转

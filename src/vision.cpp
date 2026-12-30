@@ -226,15 +226,15 @@ VisionOutput Qwen3VLVisionModel::forward(const Tensor &patches, const Tensor &gr
   const int64_t gh = grid[0][1].item<int64_t>(), gw = grid[0][2].item<int64_t>();
   const int64_t side = cfg_.grid_per_side();
   const auto f32 = TensorOptions().dtype_(DType::Float).device_(x.device());
-  const auto bf16 = TensorOptions().dtype_(DType::BFloat16).device_(x.device());
-  const Tensor h_idxs = linspace(0, side - 1, gh, f32);
-  const Tensor w_idxs = linspace(0, side - 1, gw, f32);
+  const Tensor h_idxs = linspace(0.0, static_cast<double>(side - 1), gh, f32);
+  const Tensor w_idxs = linspace(0.0, static_cast<double>(side - 1), gw, f32);
   const Tensor hf = h_idxs.to(DType::Int).to(DType::Float);
   const Tensor wf = w_idxs.to(DType::Int).to(DType::Float);
-  const Tensor hc = (h_idxs.to(DType::Int) + 1).clamp_max(side - 1);
-  const Tensor wc = (w_idxs.to(DType::Int) + 1).clamp_max(side - 1);
+  const Tensor hc = (h_idxs.to(DType::Int) + 1).clamp_max(static_cast<double>(side - 1));
+  const Tensor wc = (w_idxs.to(DType::Int) + 1).clamp_max(static_cast<double>(side - 1));
   const Tensor dh = h_idxs - hf, dw = w_idxs - wf;
-  const Tensor base_h = hf * side, base_hc = hc.to(DType::Float) * side;
+  const Tensor base_h = hf * static_cast<double>(side),
+               base_hc = hc.to(DType::Float) * static_cast<double>(side);
   const auto corner = [&](const Tensor &h_idx, const Tensor &w_idx) {
     // :637-641: base_h[None].T + w[None] -> (gh, gw) raster.
     return (h_idx.unsqueeze(1) + w_idx.unsqueeze(0)).flatten().to(DType::Long);
@@ -263,20 +263,25 @@ VisionOutput Qwen3VLVisionModel::forward(const Tensor &patches, const Tensor &gr
   const int64_t mh = gh / cfg_.spatial_merge, mw = gw / cfg_.spatial_merge, ms = cfg_.spatial_merge;
   // :598-605 verbatim: row_idx (mh, 1, ms, 1), col_idx (1, mw, 1, ms) - the expand pads
   // dims on the left, so the intra axes must sit exactly where the reference puts them.
-  const Tensor rows = (arange(mh, f32).unsqueeze(-1).unsqueeze(-1).unsqueeze(-1) * ms +
-                           arange(ms, f32).unsqueeze(0).unsqueeze(0).unsqueeze(-1))
+  const Tensor rows =
+      (arange(static_cast<int64_t>(mh), f32).unsqueeze(-1).unsqueeze(-1).unsqueeze(-1) *
+           static_cast<double>(ms) +
+       arange(static_cast<int64_t>(ms), f32).unsqueeze(0).unsqueeze(0).unsqueeze(-1))
                               .expand({mh, mw, ms, ms})
                               .reshape(-1);
-  const Tensor cols = (arange(mw, f32).unsqueeze(0).unsqueeze(-1).unsqueeze(-1) * ms +
-                           arange(ms, f32).unsqueeze(0).unsqueeze(0).unsqueeze(0))
+  const Tensor cols =
+      (arange(static_cast<int64_t>(mw), f32).unsqueeze(0).unsqueeze(-1).unsqueeze(-1) *
+           static_cast<double>(ms) +
+       arange(static_cast<int64_t>(ms), f32).unsqueeze(0).unsqueeze(0).unsqueeze(0))
                               .expand({mh, mw, ms, ms})
                               .reshape(-1);
   const int64_t max_hw = std::max(gh, gw);
   const int64_t rope_dim = cfg_.head_dim() / 2;
-  Tensor inv_freq = powf_table(
-      10000.0f,
-      arange(0, rope_dim, 2, TensorOptions().dtype_(DType::Float)) / static_cast<double>(rope_dim));
-  Tensor freqs = fam::mul_outer(arange(max_hw, f32), inv_freq.to(x.device()));  // (max_hw, rope_dim/2)
+  Tensor inv_freq =
+      powf_table(10000.0f, arange(0, static_cast<int64_t>(rope_dim), 2,
+                                  TensorOptions().dtype_(DType::Float)) /
+                               static_cast<double>(rope_dim));
+  Tensor freqs = fam::mul_outer(arange(static_cast<int64_t>(max_hw), f32), inv_freq.to(x.device()));  // (max_hw, rope_dim/2)
   // freq_table[pos_ids] with pos_ids (tokens, 2) = (row, col): (tokens, 2, 18), then the
   // per-axis halves are concatenated by flatten(1).
   Tensor embeds =

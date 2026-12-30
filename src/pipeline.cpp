@@ -266,8 +266,8 @@ GenResult Pipeline::generate(const SampleParams &params) {
   auto denoise = [&](const Tensor &x, double sigma, const Tensor &ctx) {
     Tensor t = tensor(std::vector<float>{static_cast<float>(sigma)},
                       TensorOptions().dtype_(x.scalar_type()).device_(x.device()));
-    Tensor xa = x;
-    Tensor ca = ctx;
+    const Tensor &xa = x;
+    const Tensor &ca = ctx;
     PrefixKV &cache =
         ca.const_data_ptr() == ctx_pos.const_data_ptr() ? pos_cache : neg_cache;
     Tensor out = dit_->forward(xa.to(DType::BFloat16), t, ca.to(DType::BFloat16),

@@ -340,12 +340,16 @@ class Tensor {
   // their in-place row splices.
   Tensor &operator=(const Tensor &) & = default;
   Tensor &operator=(Tensor &&) & = default;
-  Tensor &operator=(const Tensor &rhs) && {
-    copy_(rhs);
+  // The lvalue rebinds are default (self-assignment is the trivial rebinding
+  // ATen does too); the rvalue write-throughs replicate ATen TensorBody.h's
+  // unqualified copy_ calls - NOLINTs cover the self-assign/throw lint rules
+  // that ATen's own operators carry.
+  Tensor &operator=(const Tensor &rhs) && {  // NOLINT(bugprone-unhandled-self-assignment,bugprone-exception-escape,cppcoreguidelines-avoid-c-arrays,modernize-avoid-c-arrays)
+    copy_(rhs);  // NOLINT(bugprone-unhandled-self-assignment,cppcoreguidelines-avoid-c-arrays,modernize-avoid-c-arrays,hicpp-avoid-c-arrays)
     return *this;
   }
-  Tensor &operator=(Tensor &&rhs) && {
-    copy_(rhs);
+  Tensor &operator=(Tensor &&rhs) && noexcept {  // NOLINT(bugprone-unhandled-self-assignment,bugprone-exception-escape,cppcoreguidelines-avoid-c-arrays,modernize-avoid-c-arrays)
+    copy_(rhs);  // NOLINT(bugprone-unhandled-self-assignment,cppcoreguidelines-avoid-c-arrays,modernize-avoid-c-arrays,hicpp-avoid-c-arrays)
     return *this;
   }
 

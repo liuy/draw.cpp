@@ -10,11 +10,9 @@
 
 #include "tensor.h"
 
-namespace draw {
-
 // The elementwise implementation surface (backend_cuda dispatches here; the
 // plain-named Tensor API in tensor.h is the public face).
-namespace fam {
+namespace draw::fam {
 
 Tensor addcmul(const Tensor &self, const Tensor &t1, const Tensor &t2);
 void addcmul_into(Tensor &self, const Tensor &t1, const Tensor &t2);
@@ -80,5 +78,4 @@ struct EltRouteStats {
   long cpu = 0;
 };
 const EltRouteStats &route_stats();
-}  // namespace fam
-}  // namespace draw
+}  // namespace draw::fam

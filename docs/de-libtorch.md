@@ -1032,3 +1032,67 @@ sampler 旧路径经 compat 边界借用到 M4。
   重写、二进制大小对比。
 - 测试仍保留 libtorch（A/B 对拍参照=开发设施）：tests 经 test_util.h 的 compat 借用与
   aten_bridge 重载贴住生产面；删链轮随生产面一起收口。
+
+## 二十、收官轮 II：M4 换装收口 + WIP 续轮修复（2026-12-30）
+
+### 现场（接续被打断的 M4/M5 扫尾轮）
+
+接手时 WIP 覆盖 52 文件（M4 签名换装已铺满 qwen/o1/vision/pipelines，
+elt/reduce/copy 三族已迁 `draw::fam`，编译绿但 12 套件红）。本轮把全部红灯收绿：
+
+### fam walk 缺口收编（红灯→绿灯逐个归因）
+
+- **fp64 链**（rope/timestep 表）：unary 补 Double 臂（::cos/::sin/…，ATen double
+  functors 同款）；`pow(scalar, tensor)` 与 `scalar/tensor` 的方向曾写反——补
+  kEltPowSB=10 / kEltRdiv=9，enum SOp 与核 op 码锁定同表（enum 值即 kernel 码）。
+- **非连续 CUDA 形**：sub/mul_scalar/clamp/scalar_op/unary 走"连续 staging +
+  ew_out_like 布局传播"（ATen TensorIterator 的 Preserve 规则，跨步视图进、跨步
+  视图出，值逐位中性）。
+- **CPU 形**：fp32 host 循环（标量/加法），strided 走 staging 两端搬（tiled 解码的
+  CL 像素链）。
+- **broadcast addcmul 第三形**：(B,mid,1) ones_like 尾——核 t2_form 三态；form 2 的
+  t2 索引非 16B 对齐，走逐元素载入。
+- **broadcast add_**（TE bias）：右对齐可广播 → materialize + 原地写。
+- **fp64 CUDA 标量 op**（sampler clamp）：fp64 臂补 Rsub/ClampMin/ClampMax/Eq。
+- **CPU fp32 strided** 的 add_/标量 op：staging 线 + scatter 回跨步视图。
+
+### 根因修复（每条红灯一次归因）
+
+1. `Tensor::operator=` 无 ref 限定 → ATen TensorBody.h 的 && 重载才写穿透
+   （`out.slice(...) = v` 这个惯用法）；补 ref 限定对。
+2. 多行 mean 归约（avg_down）：byte_row_start 缺 row pitch（[rows,C,M] 形）——
+   A/B 单测先行（红灯），修复后与 at::mean(2) 逐位。
+3. repeat_tile 的 expand 丢 tile（src_sizes 覆盖丢 1→N）+ CUDA 输出 db.back() 空
+   向量 UB —— 广播走 stride 0（ATen repeat 的 TensorIterator 语义）。
+4. index_put_rows 单 dtype 断言 → 字节搬移泛化（fp32/bf16 共享，O1 embeds 散射）。
+5. gelu tanh fp32：ATen 源文本 verbatim（kBeta*(x + kKappa*x_cube) 的 -fmad 收缩
+   关联序）——hand-fma 形在 fp32 塔差 1 ulp（视觉塔 rel 3.97e-6→0）。
+6. reshape 改 ATen 严格 computeStride（TensorUtils.cpp verbatim）：CL (B,C,1,H,W)
+   不折 (B*C,H,W)（greedy 匹配器会折）→ resample conv 的 cudnn 引擎随布局走，
+   qwen VAE 解码 rel 0.0196→0（1783 stage firings 逐位）。
+7. kitchen_gn 的 fp32 折叠：addcmul(shift_bc, y, scale_bc) 的 addend 是广播 operand
+   （核契约重排）；shift=-mean*scale（不是 *weight）。
+8. avg_down 的行归约输出形状 (b,out_dim,1,H,W)（4-D 返回会静默广播成
+   (1,C,C,H,W) 4.8GB 爆显存——AGENTS 广播陷阱的复刻）。
+9. pow_tt 0-dim CUDA scalar 的 host 解引用（device 指针读 → item 读回）。
+
+### vision.cpp 重建事故与恢复
+
+一次误操作 git checkout 将未提交的 M4 vision.cpp 回退到 HEAD；按会话内已读原文
+（preprocess/mrope/ctor/pos-embed/rot 逐段 verbatim）+ 机械换装重建，与原 WIP 行为
+逐套件一致（同红灯同修复路径）。
+
+### 现状清单
+
+- **compat 残留**（10 → 4）：aten_bridge.h（tests A/B 桥，保留）、backend_cuda.cpp
+  （fallback 臂 + family 包装，M5 收口面）、create.cpp（claim 外回退，设计如此）、
+  quant.cpp（6 处）。
+- **capture-scoped graph pool 已接线**：beginAllocateToPool/endAllocateToPool/
+  markCaptureBegin/releasePool 经 vendored 单池（qwen_dit 捕获路径在 test_dit 的
+  capture 闸门下逐位验证）。
+- **M5 剩余**（下一轮输入）：① backend_cuda fallback 臂全删（130 处 compat 引用，
+  生产可达形态已实现的逐个转正、不可达的 throw）；② family 包装面
+  （sdpa_*/conv/cudnn_sdpa/lt/upsample/pool/rng/norm 的 at::Tensor 接口）换
+  draw::Tensor；③ quant.cpp/create.cpp 的 at:: 残余；④ CMake 生产目标去 libtorch
+  链接（c10-alloc 的头依赖 vendor 化）；⑤ aten_bridge.h/compat.h 删除 +
+  grep=0 证据；⑥ 二进制大小/ldd 对比。
