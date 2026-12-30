@@ -143,9 +143,15 @@ bool launch_kernel(void (*kernel_fn)(typename Kernel::Params), const LaunchArgs 
       a.compute_logsumexp ? (typename Kernel::lse_scalar_t *)logsumexp.data_ptr() : nullptr;
   Tensor output_accum;
   if (Kernel::kNeedsOutputAccumulatorBuffer) {
+    // The buffer dtype is output_accum_t's (fp32 for the half kernels), not
+    // scalar_t's - a scalar_t-sized buffer is half the bytes the intermediate
+    // epilogue writes (accum fragments stride head_dim_value*num_heads floats)
+    // and every key iteration but the last lands past its end (the gmem
+    // kernels' 25k memcheck errors).
     output_accum =
         create_empty({B, M, num_heads, Kv}, DType(aten_sctype_to_dtype(
-                     CutlassToAtenDtype<scalar_t>::atScalarType())), query.device());
+                     CutlassToAtenDtype<typename Kernel::output_accum_t>::atScalarType())),
+                     query.device());
     p.output_accum_ptr = (typename Kernel::output_accum_t *)output_accum.data_ptr();
   } else {
     p.output_accum_ptr = nullptr;

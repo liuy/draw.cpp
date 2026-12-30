@@ -15,6 +15,16 @@ using namespace drawtest;
 
 namespace {
 
+// Extraction anchor: the data-op cases below (factories, scalar ops, fill_)
+// dispatch through the process backend, but nothing else in this suite
+// references a backend_cuda symbol - without an anchor the linker skips the
+// object, no static-init registration runs, and every backend-dependent case
+// fails with "no backend registered". Taking the address (not calling - the
+// stats surface null-derefs before the pool's lazy init) pulls backend_cuda.o
+// into the closure; its static init registers the backend before main.
+const void *const volatile g_backend_anchor =
+    reinterpret_cast<const void *>(&draw::pool_allocated_bytes);
+
 /** Element-level comparison of two views over the same logical values. */
 void expect_same(const at::Tensor &mine, const at::Tensor &want, const std::string &what) {
   MESSAGE(what << ": mine " << mine.sizes() << "/" << mine.strides() << " want " << want.sizes()

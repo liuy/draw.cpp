@@ -67,11 +67,18 @@ inline at::Tensor to_aten(const Tensor &t) {
                              at::TensorOptions().dtype(to_aten_dtype(t.scalar_type()))
                                  .device(to_aten_device(t.device())));
   }
-  return at::from_blob(
-      t.data_ptr(), at::IntArrayRef(t.sizes().data(), t.sizes().size()),
-      at::IntArrayRef(t.strides().data(), t.strides().size()),
+  // The whole storage as a flat typed blob, then the view geometry on top: a
+  // non-zero view offset must ride storage_offset - from_blob alone would fold
+  // the offset into the base pointer and flatten the ATen-side offset to 0
+  // (the chunk views' offset metadata).
+  const int64_t esz = static_cast<int64_t>(draw::element_size(t.scalar_type()));
+  at::Tensor flat = at::from_blob(
+      t.storage()->data, {t.storage()->nbytes / esz},
       [storage = t.storage()](void *) mutable {},
       at::TensorOptions().dtype(to_aten_dtype(t.scalar_type())).device(to_aten_device(t.device())));
+  return flat.as_strided(at::IntArrayRef(t.sizes().data(), t.sizes().size()),
+                         at::IntArrayRef(t.strides().data(), t.strides().size()),
+                         t.storage_offset());
 }
 
 /** Zero-copy own Tensor borrowing the ATen tensor's storage (the deleter holds
@@ -89,7 +96,13 @@ inline Tensor from_aten(const at::Tensor &t) {
   }
   s->nbytes = extent * item;
   s->device = from_aten_device(t.device());
-  s->backend = &tb();
+  // The handle lands before anything that can throw: the dtor frees CPU bytes
+  // only when `handle` is empty, so a throw mid-construction would otherwise
+  // release the borrowed ATen storage out from under the owner (the double
+  // free test_tensor died of). The backend field stays unset: be() resolves
+  // tb() lazily, so a host-math-only borrow works in links that never extract
+  // backend_cuda.o (no registration) - failing loudly only if a data op is
+  // actually reached.
   s->handle = std::shared_ptr<void>(new at::Tensor(t), [](void *p) {
     delete static_cast<at::Tensor *>(p);
   });
