@@ -165,8 +165,13 @@ Tensor int8_mm_impl(const Tensor &a, const Tensor &bT) {
   bp = pad_cols(bp, padded_n - orig_n);
 
   Tensor result = create_empty({ap.size(0), bp.size(1)}, DType::Int, a.device());
-  int8_lt_matmul(ap.size(0), k, bp.size(1), ap.const_data_ptr(), bp.const_data_ptr(),
-                 result.data_ptr());
+  // The lt route reads the weight in its stored [N,K] row-major bytes while
+  // int8_mm's contract hands bT (K,N) - one transpose materializes the layout
+  // (the reference arm only; production feeds int8_gemm_lt directly). The
+  // leading dimension is the padded k, matching the padded buffers above.
+  Tensor wn = bp.t().contiguous();
+  int8_lt_matmul(ap.size(0), ap.size(1), wn.size(0), ap.const_data_ptr(),
+                 wn.const_data_ptr(), result.data_ptr());
   if (result.size(0) != orig_m || result.size(1) != orig_n) {
     result = result.slice(0, 0, orig_m).slice(1, 0, orig_n);
   }

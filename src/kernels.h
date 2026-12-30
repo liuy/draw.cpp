@@ -367,7 +367,8 @@ void draw_ew_scalar(const void *in, void *out, int64_t n, double s, int op, int 
                     cudaStream_t stream);
 void draw_ew_binary(const void *a, const void *b, void *out, int64_t n, int64_t da, int64_t db,
                     int op, int code, cudaStream_t stream);
-/** out[i] = a[i] * b[i / spatial] - the (B,C,1...,1) gamma broadcast. */
+/** out[i] = op(a[i], b[i / spatial]) - the (B,C,1...,1) gamma broadcast and the
+ *  (M,1) row-scale form (op: the draw_ew_binary codes). */
 void draw_ew_binary_gamma(const void *a, const void *b, void *out, int64_t n, int64_t b_numel,
                           int64_t spatial, int op, int code, cudaStream_t stream);
 /** self[0, idx[j], :] += src[0, j, :] over unique j (fp32, dim-1 scatter). */

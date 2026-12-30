@@ -2657,14 +2657,22 @@ __device__ __forceinline__ void ew_binary_int_impl(const void *a, const void *b,
   static_cast<IT *>(out)[i] = r;
 }
 
-// The gamma broadcast: out[i] = a[i] * b[i / spatial] for b (B,C,1...,1).
+// The gamma broadcast: out[i] = op(a[i], b[i / spatial]) for b (B,C,1...,1)
+// (and the 2-D (M,1) row-scale form) - the op switch mirrors draw_ew_binary's.
 __global__ void draw_ew_binary_gamma_kernel(const void *a, const void *b, void *out, int64_t n,
                                             int64_t b_numel, int64_t spatial, int op, int code) {
   const int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (i >= n) return;
   const float va = ew_load(a, i, code);
-  const float vb = ew_load(b, i / spatial, code);
-  ew_store(out, i, va * vb, code);
+  const float vb = ew_load(b, b_numel == 1 ? 0 : i / spatial, code);
+  float r;
+  switch (op) {
+    case kEltAdd: r = va + vb; break;
+    case kEltSub: r = va - vb; break;
+    case kEltMul: r = va * vb; break;
+    default: r = va / vb; break;
+  }
+  ew_store(out, i, r, code);
 }
 
 }  // namespace

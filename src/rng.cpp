@@ -112,9 +112,11 @@ Tensor rng_randn_cpu(IntArrayRef shape) {
 Tensor rng_randn_cuda(IntArrayRef shape, void *generator, Device device) {
   Tensor out = create_empty(shape, DType::Float, device);
   const int64_t numel = out.numel();
-  if (!out.is_cuda() || numel <= 0 || numel >= int64_t{1} << 31 || !out.is_contiguous()) {
+  // numel == 0 rides through like ATen (an empty tensor, no kernel, no state).
+  if (!out.is_cuda() || numel < 0 || numel >= int64_t{1} << 31 || !out.is_contiguous()) {
     throw std::runtime_error("rng_randn_cuda: unsupported form (claimed CUDA fp32 < 2^31)");
   }
+  if (numel == 0) return out;
   // The capture branch is claimed out entirely: the census's only CUDA draw (the
   // o1 per-step noise) never runs inside a capture, and draw-gen carries no
   // graph-capture philox state.

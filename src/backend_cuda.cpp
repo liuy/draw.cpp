@@ -289,6 +289,15 @@ class CUDABackend final : public TensorBackend {
       for (int64_t i = 0; i < e.numel(); i++) outp[i] = ::powf(bf, in[i]);
       return out;
     }
+    if (e.is_cpu() && e.is_contiguous() && e.scalar_type() == DType::Double) {
+      // The rope_pos/embed_nd tables' fp64 form: std::pow in double - ATen's
+      // CPU double pow is std::pow, bitwise.
+      Tensor out = this->empty(e.sizes(), e.scalar_type(), e.device(), std::nullopt);
+      const double *in = e.const_data_ptr<double>();
+      double *outp = out.data_ptr<double>();
+      for (int64_t i = 0; i < e.numel(); i++) outp[i] = std::pow(base, in[i]);
+      return out;
+    }
     throw std::runtime_error("pow(scalar, tensor): unsupported form (claimed: fp32/f64 CUDA)");
   }
   Tensor add(const Tensor &a, const Tensor &b) override {
@@ -339,8 +348,10 @@ class CUDABackend final : public TensorBackend {
     // rope's (1,1,ms,1) partial forms): fam::add materializes both operands
     // to the common broadcast shape - elementwise adds are exact, so the
     // staged walk is bitwise the ATen TensorIterator broadcast.
-    if (a.is_cuda() && b.is_cuda() && a.is_contiguous() && b.is_contiguous() &&
-        a.scalar_type() == b.scalar_type() && a.numel() > 0 && b.numel() > 0) {
+    if (a.is_cuda() && b.is_cuda()) {
+      // The family walk stages strided operands and materializes broadcast
+      // sides itself - the early contiguity gate here rejected the flux3
+      // embedding's transposed views.
       return fam::add(a, b);
     }
     throw std::runtime_error("add: unsupported form, got " + form_of(a) + " + " + form_of(b) +
@@ -351,9 +362,8 @@ class CUDABackend final : public TensorBackend {
   }
   Tensor add_s(const Tensor &a, double b) override { return fam::scalar_op(a, b, fam::SOp::Add); }
   Tensor sub(const Tensor &a, const Tensor &b) override {
-    if (a.is_cuda() && b.is_cuda() && a.is_contiguous() && b.is_contiguous() &&
-        a.scalar_type() == b.scalar_type() &&
-        (a.numel() == b.numel() || b.numel() == 1)) {
+    if (a.is_cuda() && b.is_cuda()) {
+      // The family walk stages strided operands (the flux3 embedding views).
       return fam::sub_t(a, b);
     }
     // The CPU broadcast form (the sampler's CPU probes): one IEEE sub per
@@ -472,18 +482,11 @@ class CUDABackend final : public TensorBackend {
     return fam::scalar_op(a, b, fam::SOp::Mul);
   }
   Tensor div(const Tensor &a, const Tensor &b) override {
-    if (a.is_cuda() && b.is_cuda() && a.is_contiguous() && b.is_contiguous() &&
-        a.scalar_type() == b.scalar_type() &&
-        (b.numel() == 1 || b.numel() == a.numel() ||
-         (a.dim() == b.dim() && b.size(1) == 1))) {
-      return fam::div_t(a, b);
-    }
-    // The CPU form (the sampler's sigma chain, 1-D fp32 fp32/element): the
-    // family walk carries its own CPU arm.
-    if (a.is_cpu() && b.is_cpu()) {
-      return fam::div_t(a, b);
-    }
-    throw std::runtime_error("div: unsupported form, got " + form_of(a) + " / " + form_of(b));
+    // The family walk carries every claimed form (scalar/same/channel/row
+    // broadcasts, CPU arms, and the non-contiguous staging) - the earlier
+    // contiguous fast-path gate here rejected the CL3d slice views
+    // vae_rms_norm divides.
+    return fam::div_t(a, b);
   }
   Tensor div_s(const Tensor &a, double b) override {
     // div.Scalar wraps the scalar into a 0-dim tensor and redispatches
@@ -647,6 +650,12 @@ class CUDABackend final : public TensorBackend {
       // bits are unchanged.
       if (x.is_cuda() && x.numel() > 0 && x.dim() == 5 &&
           x.is_contiguous(MemoryFormat::ChannelsLast3d)) {
+        return reduce_norm2_channels(x.contiguous());
+      }
+      // Any other layout (slice/permute views of CL3d tensors, squeezed
+      // frames): staging contiguous is a byte move and each output's
+      // accumulation runs over the same dim values in the same order.
+      if (x.is_cuda() && x.numel() > 0 && (x.dim() == 5 || x.dim() == 4)) {
         return reduce_norm2_channels(x.contiguous());
       }
     }
@@ -985,7 +994,9 @@ Tensor repeat_interleave_impl(const Tensor &x_in, int64_t repeats, int64_t dim) 
   out_sizes[static_cast<size_t>(dim)] *= repeats;
   Tensor out = empty(IntArrayRef(out_sizes), TensorOptions().dtype_(x.scalar_type()).device_(x.device()));
   // Per-dim gather: each output element is one source element, repeated along
-  // `dim` - a pure byte move, so the loop order carries no bits.
+  // `dim` - a pure byte move, so the loop order carries no bits. CUDA rows go
+  // through cudaMemcpyAsync D2D (host memcpy cannot dereference device
+  // pointers); each row copy is the same byte count the host loop would move.
   int64_t inner = 1;
   for (int64_t d = dim + 1; d < x.dim(); d++) inner *= x.size(d);
   const int64_t src_d = x.size(dim);
@@ -993,11 +1004,20 @@ Tensor repeat_interleave_impl(const Tensor &x_in, int64_t repeats, int64_t dim) 
   const int eb = static_cast<int64_t>(element_size(x.scalar_type()));
   const char *src = static_cast<const char *>(x.const_data_ptr());
   char *dst = static_cast<char *>(out.data_ptr());
+  const bool cuda = x.is_cuda();
+  cudaStream_t stream = cuda ? c10::cuda::getCurrentCUDAStream().stream() : nullptr;
   for (int64_t o = 0; o < outer_n; o++) {
     for (int64_t i = 0; i < src_d; i++) {
       for (int64_t r = 0; r < repeats; r++) {
-        std::memcpy(dst + ((o * src_d * repeats + i * repeats + r) * inner) * eb,
-                    src + ((o * src_d + i) * inner) * eb, static_cast<size_t>(inner * eb));
+        const size_t bytes = static_cast<size_t>(inner * eb);
+        if (cuda) {
+          C10_CUDA_CHECK(cudaMemcpyAsync(
+              dst + ((o * src_d * repeats + i * repeats + r) * inner) * eb,
+              src + ((o * src_d + i) * inner) * eb, bytes, cudaMemcpyDeviceToDevice, stream));
+        } else {
+          std::memcpy(dst + ((o * src_d * repeats + i * repeats + r) * inner) * eb,
+                      src + ((o * src_d + i) * inner) * eb, bytes);
+        }
       }
     }
   }

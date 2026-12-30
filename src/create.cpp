@@ -566,11 +566,11 @@ int64_t arange_size(const CScalar &start, const CScalar &end,
                    xend = static_cast<int64_t>(end.v),
                    xstep = static_cast<int64_t>(step.v);
     const int64_t sgn = (xstep > 0) - (xstep < 0);
-    // The source divides int64 operands (truncating) BEFORE the ceil - the
-    // double division would round 129/2 up to 65 where ATen says 64.
-    const double size_d = std::ceil(static_cast<double>(xend - xstart + xstep - sgn) /
-                                    static_cast<double>(xstep));
-    return static_cast<int64_t>(size_d);
+    // The source's int64 scalars make (xend - xstart + xstep - sgn) / xstep a
+    // truncating integer division BEFORE the ceil (acc_type<int64_t> = int64_t)
+    // - a double division rounds 129/2 up to 65 where ATen says 64.
+    const int64_t size = (xend - xstart + xstep - sgn) / xstep;
+    return size;
   }
   return static_cast<int64_t>(
       std::ceil((end.v - start.v) / step.v));
@@ -814,24 +814,13 @@ Tensor create_pad(const Tensor &self, const IntArrayRef &pad, double value) {
     const DType dtype = self.scalar_type();
     const int dev = dev_index_of(self);
     if (all_pads_non_positive) {
-      // PadNd's clone shortcut: out = self.clone(); the narrowed output views
-      // copy the narrowed input views (identical byte walk, own family).
-      Tensor output = self.clone();
-      Tensor c_output = output;
-      for (int64_t i = l_diff; i < l_inp; i++) {
-        const int64_t pad_idx = 2 * (l_inp - i - 1);
-        if (pad[pad_idx] < 0) {
-          c_output = c_output.narrow(i, -pad[pad_idx], c_output.size(i) + pad[pad_idx]);
-        }
-        if (pad[pad_idx + 1] < 0) {
-          c_output = c_output.narrow(i, 0, c_output.size(i) + pad[pad_idx + 1]);
-        }
-      }
+      // PadNd's clone shortcut: return c_input.clone() - the NARROWED input
+      // (the negative pads already shrank it), so the output sizes carry the
+      // reduction.
       cudaStream_t stream =
           self.is_cuda() ? cur_stream(dev) : static_cast<cudaStream_t>(nullptr);
       prof.begin(prof.pad, self.is_cuda(), stream);
-      copy_block(c_input, static_cast<char *>(c_output.data_ptr()), c_output.strides(),
-                 elem_bytes(dtype), stream, prof.on ? &prof.pad : nullptr);
+      Tensor output = c_input.clone();
       prof.end(prof.pad);
       return output;
     }
@@ -915,6 +904,32 @@ Tensor create_index_select(const Tensor &self_in, int64_t dim, const Tensor &ind
       }
       return out;
     }
+  }
+  // The CPU gather (the DEQUANT embedding dequant runs on the mmap CPU view):
+  // one byte move per index row, the same deterministic order as the kernel.
+  const bool cpu_claimable = self.is_cpu() && self.is_contiguous() && self.dim() >= 1 &&
+                             index.is_cpu() && index.is_contiguous() && index.dim() <= 1 &&
+                             index.scalar_type() == DType::Long &&
+                             (claim_dtype(self.scalar_type()) || self.scalar_type() == DType::Char);
+  if (cpu_claimable && wrap_dim(dim, self.dim()) < self.dim()) {
+    const int64_t wrapped = wrap_dim(dim, self.dim());
+    const int64_t num_indices = index.numel();
+    std::vector<int64_t> sizes(self.sizes().begin(), self.sizes().end());
+    sizes[static_cast<size_t>(wrapped)] = num_indices;
+    int64_t out_total = 1;
+    for (int64_t s : sizes) out_total *= s;
+    stats().index_select++;
+    Tensor out = empty(IntArrayRef(sizes), TensorOptions().dtype_(self.scalar_type()).device_(kCPU));
+    if (out_total > 0) {
+      const int64_t *idx = index.const_data_ptr<int64_t>();
+      const char *sp = static_cast<const char *>(self.const_data_ptr());
+      char *op = static_cast<char *>(out.data_ptr());
+      const int64_t row_bytes = self.numel() / self.size(wrapped) * elem_bytes(self.scalar_type());
+      for (int64_t j = 0; j < num_indices; j++) {
+        std::memcpy(op + j * row_bytes, sp + idx[j] * row_bytes, static_cast<size_t>(row_bytes));
+      }
+    }
+    return out;
   }
   std::string strides_desc;
   for (int64_t s : self.strides().vec()) {

@@ -19,6 +19,7 @@
 #include "lt.h"
 #include "create.h"
 #include "copy.h"
+#include "kernels.h"
 
 #include <cuda_runtime_api.h>
 
@@ -28,6 +29,7 @@
 #include <cublas_v2.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdlib>
 #include <map>
 #include <mutex>
@@ -374,6 +376,32 @@ bool transposed_view_claimable(const Tensor &x, const Tensor &w) {
 }  // namespace
 
 Tensor lt_linear(const Tensor &x, const Tensor &w, const Tensor &bias) {
+  // The CPU linear (the DEQUANT mode's reference arm runs on the fixture's CPU
+  // activations): the probes' fp32-accumulate bf16 GEMM, then the 1-D bias
+  // broadcast-add in the operand dtype.
+  if (x.is_cpu() && w.is_cpu() && w.dim() == 2 && w.is_contiguous() && x.is_contiguous() &&
+      x.numel() > 0 && x.dim() <= 3 && x.size(-1) == w.size(1) &&
+      x.scalar_type() == DType::BFloat16 && w.scalar_type() == DType::BFloat16 &&
+      (!bias.defined() || (bias.scalar_type() == DType::BFloat16 &&
+                           bias.is_contiguous() && bias.numel() == w.size(0)))) {
+    Tensor x2 = x.dim() == 2 ? x : x.reshape({-1, w.size(1)});
+    Tensor out = lt_matmul(x2, w.t().contiguous());
+    if (bias.defined()) {
+      uint16_t *op = reinterpret_cast<uint16_t *>(out.data_ptr());
+      const uint16_t *bp = reinterpret_cast<const uint16_t *>(bias.const_data_ptr());
+      const int64_t m = x2.size(0), n = w.size(0);
+      for (int64_t i = 0; i < m; i++) {
+        for (int64_t j = 0; j < n; j++) {
+          const float sum = draw::host_bf16_to_f32(op[i * n + j]) +
+                            draw::host_bf16_to_f32(bp[j]);
+          op[i * n + j] = draw::host_f32_to_bf16(sum);
+        }
+      }
+    }
+    std::vector<int64_t> shape = x.sizes().vec();
+    shape.back() = w.size(0);
+    return out.reshape(IntArrayRef(shape));
+  }
   if (!bias.defined() && transposed_view_claimable(x, w)) {
     const int64_t b = x.size(0), rows = x.size(1), c = w.size(1), n = w.size(0);
     Tensor out = draw::create_empty({b, rows, n}, x.scalar_type(), x.device());
@@ -453,12 +481,66 @@ Tensor lt_matmul_cpu(const Tensor &a, const Tensor &b) {
   }
   return out;
 }
+
+// The CPU fp32 GEMM (DEQUANT mode's convrot dequant runs on the mmap CPU
+// view): one fp32 multiply-add chain over k ascending.
+Tensor lt_matmul_cpu_f32(const Tensor &a, const Tensor &b) {
+  const int64_t m = a.numel() / a.size(-1), k = a.size(-1), n = b.size(-1);
+  Tensor out = draw::create_empty({m, n}, DType::Float, kCPU);
+  const Tensor bc = b.is_contiguous() ? b : b.contiguous();
+  const float *ap = a.const_data_ptr<float>();
+  const float *bp = bc.const_data_ptr<float>();
+  float *op = out.data_ptr<float>();
+  for (int64_t i = 0; i < m; i++) {
+    for (int64_t j = 0; j < n; j++) {
+      float acc = 0.0f;
+      for (int64_t kk = 0; kk < k; kk++) {
+        // The wheel's CPU GEMM accumulates single-rounding FMA chains (the
+        // -ffp-contract=fast build); a separate mul-then-add here rounds twice
+        // and drifts 1 ulp from the fixture bits.
+        acc = std::fma(ap[i * k + kk], bp[kk * n + j], acc);
+      }
+      op[i * n + j] = acc;
+    }
+  }
+  if (a.dim() == 3) {
+    std::vector<int64_t> shape = a.sizes().vec();
+    shape.back() = n;
+    return out.reshape(IntArrayRef(shape));
+  }
+  return out;
+}
 Tensor lt_matmul(const Tensor &a, const Tensor &b) {
   // The CPU bf16 form (the quant probes run rotate_act host-side).
   if (a.is_cpu() && b.is_cpu() && a.scalar_type() == DType::BFloat16 &&
       b.scalar_type() == DType::BFloat16 && a.is_contiguous() && b.is_contiguous() &&
       a.size(-1) == b.size(0) && a.numel() > 0 && b.numel() > 0) {
     return lt_matmul_cpu(a, b);
+  }
+  // The CPU fp32 form (the DEQUANT convrot dequant): the transpose view of the
+  // Hadamard cache rides the same byte arrangement as the CUDA arm's. b is
+  // 2-D only - a 3D@3D pair is a bmm (the batched arm below), not a fold.
+  if (a.is_cpu() && b.is_cpu() && a.scalar_type() == DType::Float &&
+      b.scalar_type() == DType::Float && a.is_contiguous() && a.numel() > 0 && b.numel() > 0 &&
+      a.size(-1) == b.size(0) && b.dim() == 2 &&
+      (b.is_contiguous() || (b.stride(0) == 1 && b.stride(1) == b.size(0)))) {
+    return lt_matmul_cpu_f32(a, b);
+  }
+  // The CPU fp32 3D@3D bmm (te_freqs_cis's (axes,64,1)@(axes,1,S) table build):
+  // per-batch GEMMs - each batch is its own dot chain, no cross-batch mixing.
+  if (a.is_cpu() && b.is_cpu() && a.scalar_type() == DType::Float &&
+      b.scalar_type() == DType::Float && a.dim() == 3 && b.dim() == 3 &&
+      a.numel() > 0 && b.numel() > 0 &&
+      a.size(0) == b.size(0) && a.size(2) == b.size(1)) {
+    // The inv_freq side rides an expand (stride-0) view: staging is a byte move.
+    const Tensor ac = a.is_contiguous() ? a : a.contiguous();
+    const Tensor bc2 = b.is_contiguous() ? b : b.contiguous();
+    std::vector<Tensor> batches;
+    batches.reserve(static_cast<size_t>(a.size(0)));
+    for (int64_t i = 0; i < ac.size(0); i++) {
+      batches.push_back(lt_matmul_cpu_f32(ac.select(0, i), bc2.select(0, i)));
+    }
+    return cat(batches, 0).reshape({a.size(0), a.size(1), b.size(2)});
   }
   const bool dtype_ok = a.is_cuda() && b.is_cuda() && a.scalar_type() == b.scalar_type() &&
                         (a.scalar_type() == DType::Float || a.scalar_type() == DType::BFloat16);
@@ -487,6 +569,25 @@ Tensor lt_matmul(const Tensor &a, const Tensor &b) {
     // expand/reshape pair is the identity view then).
     Tensor out = draw::create_empty({a.size(0), a.size(1), b.size(2)}, a.scalar_type(), a.device());
     if (bmm_impl(blas_state(), a, b, out)) {
+      ++route_stats().bmm;
+      return out;
+    }
+    // k == 1 (te_freqs_cis's inv_freq column against the position row): every
+    // output element is one exact multiply - the outer-product kernel is
+    // bitwise the bmm walk, which declines the shape.
+    if (b.size(1) == 1 && a.scalar_type() == DType::Float) {
+      // The inv_freq side rides an expand (stride-0) view: staging is a byte
+      // move and every output element stays one exact multiply.
+      const Tensor ac = a.is_contiguous() ? a : a.contiguous();
+      const Tensor bc2 = b.is_contiguous() ? b : b.contiguous();
+      const int64_t m = ac.size(1), n = bc2.size(2), batches = ac.size(0);
+      const float *ap = ac.const_data_ptr<float>();
+      const float *bp = bc2.const_data_ptr<float>();
+      float *op = out.data_ptr<float>();
+      cudaStream_t outer_stream = c10::cuda::getCurrentCUDAStream().stream();
+      for (int64_t i = 0; i < batches; i++) {
+        draw_mul_outer_f32(ap + i * m, bp + i * n, op + i * m * n, m, n, outer_stream);
+      }
       ++route_stats().bmm;
       return out;
     }

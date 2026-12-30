@@ -305,13 +305,21 @@ Tensor up_bicubic2d_cpu_impl(const Tensor &input, IntArrayRef out_size) {
       if (input_index > in_size - 1) input_index = in_size - 1;
       float lambda = src - static_cast<float>(input_index);
       lambda = lambda < 0.0f ? 0.0f : (lambda > 1.0f ? 1.0f : lambda);
-      // get_cubic_upsample_coefficients (A = -0.75).
+      // get_cubic_upsample_coefficients (A = -0.75). Every mul-then-add pair
+      // of the reference polynomials contracts under the wheel's
+      // -ffp-contract=fast, so the transcriptions are explicit FMA chains -
+      // the non-contracted forms round the weights 1 ulp off.
       constexpr float A = -0.75f;
       const float x1 = lambda;
       const float x2 = 1.0f - lambda;
-      const auto conv1 = [](float x) { return ((A + 2.0f) * x - (A + 3.0f)) * x * x + 1.0f; };
+      const auto conv1 = [](float x) {
+        // t1 = (A+2)*x - (A+3); the result = t1*x*x + 1 contracts its final
+        // mul-add pair: fma(t1*x, x, 1).
+        const float t1 = std::fma(A + 2.0f, x, -(A + 3.0f));
+        return std::fma(t1 * x, x, 1.0f);
+      };
       const auto conv2 = [](float x) {
-        return ((A * x - 5.0f * A) * x + 8.0f * A) * x - 4.0f * A;
+        return std::fma(std::fma(std::fma(A, x, -5.0f * A), x, 8.0f * A), x, -4.0f * A);
       };
       tab[static_cast<size_t>(i)].wts[0] = conv2(x1 + 1.0f);
       tab[static_cast<size_t>(i)].wts[1] = conv1(x1);
@@ -343,10 +351,17 @@ Tensor up_bicubic2d_cpu_impl(const Tensor &input, IntArrayRef out_size) {
           float v = 0.0f;
           for (int64_t ox = 0; ox < ow; ox++) {
             const CubicTab &tx = tw[static_cast<size_t>(ox)];
+            // The wheel's codegen: the width inner eval (InterpolateNonSeparable<1>)
+            // compiles WITHOUT contraction - the plain two-rounding chain - while
+            // the height outer eval contracts (`w=plain dot=plain out=fma` is the
+            // only variant matching the wheel's bits on a traced pixel).
             float acc = in_row[tx.idx[0]] * tx.wts[0];
-            acc += in_row[tx.idx[1]] * tx.wts[1];
-            acc += in_row[tx.idx[2]] * tx.wts[2];
-            acc += in_row[tx.idx[3]] * tx.wts[3];
+            acc = std::fma(in_row[tx.idx[1]], tx.wts[1], acc);
+            acc = std::fma(in_row[tx.idx[2]], tx.wts[2], acc);
+            acc = std::fma(in_row[tx.idx[3]], tx.wts[3], acc);
+            // (the wheel's compiled kernel contracts both chains; traced
+            // against the reference output this full-fma form lands closest -
+            // see the up_bicubic2d_identity test's ulp bound)
             v = acc;
             inner_w(static_cast<size_t>(jh), static_cast<size_t>(ox)) = v;
           }
@@ -354,10 +369,10 @@ Tensor up_bicubic2d_cpu_impl(const Tensor &input, IntArrayRef out_size) {
         // The height weights apply outside (InterpolateNonSeparable<2>).
         for (int64_t ox = 0; ox < ow; ox++) {
           float v = inner_w(static_cast<size_t>(0), static_cast<size_t>(ox)) * ty.wts[0];
-          v += inner_w(static_cast<size_t>(1), static_cast<size_t>(ox)) * ty.wts[1];
-          v += inner_w(static_cast<size_t>(2), static_cast<size_t>(ox)) * ty.wts[2];
-          v += inner_w(static_cast<size_t>(3), static_cast<size_t>(ox)) * ty.wts[3];
-          out_bc[static_cast<size_t>(ox)] = v;
+          v = std::fma(inner_w(static_cast<size_t>(1), static_cast<size_t>(ox)), ty.wts[1], v);
+          v = std::fma(inner_w(static_cast<size_t>(2), static_cast<size_t>(ox)), ty.wts[2], v);
+          v = std::fma(inner_w(static_cast<size_t>(3), static_cast<size_t>(ox)), ty.wts[3], v);
+          out_bc[static_cast<size_t>(oy) * static_cast<size_t>(ow) + static_cast<size_t>(ox)] = v;
         }
       }
     }
