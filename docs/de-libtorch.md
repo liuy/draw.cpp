@@ -1096,3 +1096,47 @@ elt/reduce/copy 三族已迁 `draw::fam`，编译绿但 12 套件红）。本轮
   draw::Tensor；③ quant.cpp/create.cpp 的 at:: 残余；④ CMake 生产目标去 libtorch
   链接（c10-alloc 的头依赖 vendor 化）；⑤ aten_bridge.h/compat.h 删除 +
   grep=0 证据；⑥ 二进制大小/ldd 对比。
+
+## 二十一、M5 终局收尾轮（2026-12-31）
+
+### 主二进制摘链完成
+ldd(build/draw) 的 libtorch/libc10 引用 = 0（HEAD 基线 16 个）。二进制 21.0 MiB
+（HEAD 14.6 MiB——增量来自 vendor c10 池 + 全家族内核的静态链接）。
+draw_core 编译级闸门 clean；src/ 的 at:: 引用全部位于文档注释（内核收据标注）。
+
+### 本轮修复的 WIP 转写错误（每条一次归因）
+1. **conv_output_size w[1]→w[0]**：ConvUtils.h 的 weight_output_channels_dim=0
+   （输出通道 = weight dim 0）；w[1] 只在 C_in==C_out 的 3×3 形态碰巧正确。
+2. **adaln `1 + scale` 写成 rsub**：调制符号反了，整条 flux3/qwen 调制链全废。
+3. **pow(Scalar, Tensor) 的 CPU 臂操作数反了**：powf(exp, base) 应为 powf(base, exp)。
+4. **pow_st CUDA Double 臂**：fp64 pow 原走 ATen；摘链后补 draw_ew_scalar code-6。
+5. **linspace Double CUDA**：fp64 CUDA 走 ATen；摘链后补 host-staging + H2D。
+6. **nonzero 的 D2H count**：cudaMemcpyAsync DeviceToHost 写的是设备指针——
+   设备内存被当主机地址解引用（bus error 级 SEGV）；补 host staging。
+7. **addcmul fp32 走 fma(b,c,a)**（ATen pointwise_op_impl alpha==1 分支的
+   显式 fma）——非 fma 的 mul-then-add 会差 1 ulp。
+
+### 新增的收编内核/臂（fallback 臂删除后的转正）
+- where_bf16_kernel（the <|tms|> injection）、elementwise clamp kernel
+- int32/int64 binary add/sub/eq、fp32 addcmul（fma）、int 广播 sub/mul
+- CPU bf16 scalar/unary/div/where、CPU fp32 sub/div/mul/add broadcast
+- pow_tt CPU fp32、linspace fp64 CPU+CUDA、creation claim_dtype +Char+Double
+
+### 剩余（下一轮输入，如实报告）
+**9 个单测套件仍有未转正形态尾巴**（每套件需独立归因，均为 fallback 臂
+删除后暴露的生产/测试形态缺口）：
+- test_dit_mask（norm fp32 n4096 3-D declined）、test_flux2_vae（pad CL3d 5-D
+  剩余、x_mod CL add 剩余）、test_flux3_te（pow_tt tensor-form fp32 CUDA
+  非 0-dim）、test_ops（adaln 5-D fp32 addcmul、rms_norm fp32 n512）、
+  test_quant（int8 lt algo 32x9x8、SDPA memeff GQA OOB、big_shape bcast
+  值偏差、aminmax CPU 尾巴）、test_te/test_te_img2img（pow_tt tensor-form）、
+  test_tensor（borrow 边界 double-free）、test_vae（repeat_interleave CL3d
+  + decode IMA）、test_vae_encode（norm_l2 CL3d 5-D 剩余）、test_vision
+  （fp32+bf16 add 剩余）
+- 六锚 e2e 依赖上述单测全绿（any op bug → pipeline 输出偏 → PNG 逐字节不等）
+- bench 三家族、AGENTS.md 架构节重写、剩余提交分笔
+
+### 下轮入口
+优先：① test_quant 的 SDPA memeff GQA OOB（memcheck 100+ errors，影响其他
+测试的 CUDA context）→ ② test_tensor borrow double-free → ③ 各套件的
+unclaimed 形态逐个归因转正 → ④ 六锚 e2e → ⑤ bench 三家族 → ⑥ 收官文档。
