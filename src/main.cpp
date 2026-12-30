@@ -136,7 +136,8 @@ void cmd_gen(const GenArgs &a) {
     p.height = static_cast<int>(p.ref_image.size(1));
   }
   draw::Pipeline pipeline(models_dir(a.models), tokenizer_dir(models_dir(a.models)),
-                          draw::Device(a.device == "cpu" ? draw::DeviceType::CPU : draw::DeviceType::CUDA));
+                          draw::Device(a.device == "cpu" ? draw::DeviceType::CPU : draw::DeviceType::CUDA),
+                          a.model);
   const draw::GenResult r = pipeline.generate(p);
   const std::string &path = a.out;
   std::ofstream f(path, std::ios::binary);
