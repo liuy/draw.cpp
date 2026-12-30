@@ -60,6 +60,9 @@ struct TEPromptRun {
   const TEImageInput *image = nullptr;
   Tensor vision_rows;          // deepstack target rows, defined iff image has deepstack
   std::vector<Tensor> pres;
+  // DRAW_TE_BISECT probe stream: encode_pair interleaves pos/neg run_layer calls, so
+  // "first prompt" must be a property of the run, not of a global layer counter.
+  bool probe = false;
 };
 
 /** rope tables for a (1, S) position run (llama.py:543-556 normal branch):

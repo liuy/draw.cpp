@@ -5,9 +5,11 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <filesystem>
 #include <limits>
 #include <stdexcept>
 #include <array>
+#include <string>
 #include <utility>
 
 #include "quant.h"
@@ -17,6 +19,24 @@
 
 namespace draw {
 namespace {
+
+// DRAW_TE_BISECT=<dir>: save the FIRST prompt's per-layer stage tensors next to the
+// comfy-ref probe (DRAW_TE_DEBUG, comfy/text_encoders/llama.py, also first-forward
+// only) so a divergence is located layer by layer, then op by op. Off in normal runs.
+const char *te_bisect_dir() {
+  static const char *d = std::getenv("DRAW_TE_BISECT");
+  return d;
+}
+void te_dbg(const std::string &name, const Tensor &t) {
+  if (te_bisect_dir() == nullptr) return;
+  static const bool dir_ok = [] {
+    std::filesystem::create_directories(te_bisect_dir());
+    return true;
+  }();
+  (void)dir_ok;
+  save_safetensors(std::string(te_bisect_dir()) + "/" + name + ".safetensors",
+                   {{name, t.cpu().contiguous()}});
+}
 
 // comfy.ldm.common_dit.rms_norm: F.rms_norm over the last dim with the weight.
 Tensor rms(const Tensor &x, const Tensor &w, double eps) {
@@ -35,9 +55,9 @@ Tensor te_apply_rope_split_half1(const Tensor &x, const Tensor &m) {
     static int dumped = 0;
     if (dumped < 2) {
       const std::string dir = bd;
-      draw::save_safetensors(dir + "/te_x.safetensors", {{"x", x.contiguous()}});
-      draw::save_safetensors(dir + "/te_mul.safetensors", {{"mul", out.contiguous()}});
-      draw::save_safetensors(dir + "/te_m.safetensors", {{"m", m.contiguous()}});
+      draw::save_safetensors(dir + "/te_x.safetensors", {{"x", x.cpu().contiguous()}});
+      draw::save_safetensors(dir + "/te_mul.safetensors", {{"mul", out.cpu().contiguous()}});
+      draw::save_safetensors(dir + "/te_m.safetensors", {{"m", m.cpu().contiguous()}});
       dumped++;
     }
   }
@@ -355,6 +375,11 @@ TEPromptRun Qwen3VL8B::prepare_prompt(const std::vector<int32_t> &tokens,
   TEPromptRun run;
   run.x = x;
   run.matrix = te_rope_matrix(cos, sin, neg_sin);
+  // encode_pair interleaves pos/neg run_layer calls per layer, so the DRAW_TE_BISECT
+  // probe stream is a property of the run: the first prepare_prompt of the process wins.
+  static bool probe_claimed = false;
+  run.probe = !probe_claimed;
+  probe_claimed = true;
   // llama.py:937: the causal mask is a float bias at finfo.min / 4 above the diagonal.
   const float bias = std::numeric_limits<float>::lowest() / 4.0f;
   run.attn_mask =
@@ -385,29 +410,48 @@ void Qwen3VL8B::run_layer(TEPromptRun &run, const Tensor (&w)[7], int i) const {
   };
   if (want(i)) run.pres.push_back(run.x.clone());  // llama.py:972-974: the layer's INPUT
   const Norms &n = norms_[static_cast<size_t>(i)];
+  const std::string tag = "te_L" + (i < 10 ? std::string("0") : std::string()) + std::to_string(i);
+  const auto dbg = [probe = run.probe, &tag](const std::string &stage, const Tensor &t) {
+    if (probe) te_dbg(tag + stage, t);
+  };
+  dbg(".input", run.x);
 
   Tensor h = rms(run.x, n.ln1, cfg_.norm_eps);
+  dbg(".ln1", h);
   Tensor q = linear(h, w[0]).view({1, run.total, cfg_.heads, cfg_.head_dim}).transpose(1, 2);
   Tensor k =
       linear(h, w[1]).view({1, run.total, cfg_.kv_heads, cfg_.head_dim}).transpose(1, 2);
   Tensor v =
       linear(h, w[2]).view({1, run.total, cfg_.kv_heads, cfg_.head_dim}).transpose(1, 2);
+  dbg(".v", v);
   q = rms(q, n.qn, cfg_.norm_eps);
   k = rms(k, n.kn, cfg_.norm_eps);
   q = te_apply_rope_split_half1(q, run.matrix);
   k = te_apply_rope_split_half1(k, run.matrix);
+  dbg(".q_rope", q);
+  dbg(".k_rope", k);
   // The census's mem_efficient family: fp32 GQA + the float bias mask is the
   // f32 rf kernel's regime (the wrapper owns the comfy.ops branch and the
   // ATen fallback for shapes outside the vendored set).
   Tensor o = sdpa_memeff(q, k, v, std::optional<Tensor>(run.attn_mask), 0.0, false, std::nullopt,
                          true);
+  dbg(".attn_raw", o);
   o = o.transpose(1, 2).reshape({1, run.total, int64_t{cfg_.heads} * cfg_.head_dim});
-  run.x = add(run.x, linear(o, w[3]));
+  Tensor attn_proj = linear(o, w[3]);
+  dbg(".attn_proj", attn_proj);
+  run.x = add(run.x, attn_proj);
+  dbg(".attn_residual", run.x);
 
   h = rms(run.x, n.ln2, cfg_.norm_eps);
+  dbg(".ln2", h);
   Tensor gate = linear(h, w[4]);
   Tensor up = linear(h, w[5]);
-  run.x = add(run.x, linear(silu_mul(gate, up), w[6]));
+  dbg(".gate", gate);
+  dbg(".up", up);
+  Tensor act = silu_mul(gate, up);
+  dbg(".act", act);
+  run.x = add(run.x, linear(act, w[6]));
+  dbg(".out", run.x);
 
   if (run.image && std::cmp_less(i, run.image->deepstack.size())) {
     run.x.index_add_(1, run.vision_rows,
