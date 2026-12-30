@@ -8,7 +8,6 @@
 
 #include <torch/torch.h>
 
-#include "compat.h"
 #include "quant.h"
 #include "safetensors.h"
 
@@ -41,19 +40,19 @@ struct DiTConfig {
  * (model.py:277). Split out so the cross-check against Draw Things' expected values runs
  * through the same layout build_sequence uses.
  */
-at::Tensor text_ids(int64_t pos, int64_t n, at::Device device);
+Tensor text_ids(int64_t pos, int64_t n, Device device);
 
 /**
  * The rope position ids for one image block: (pos, row, column), with the row and column
  * ids centred on the target image (model.py:284-286).
  */
-at::Tensor image_ids(int64_t pos, int64_t h, int64_t w, int64_t target_h, int64_t target_w,
-                     at::Device device);
+Tensor image_ids(int64_t pos, int64_t h, int64_t w, int64_t target_h, int64_t target_w,
+                     Device device);
 
 struct Segment {
   int64_t start = 0;
   int64_t end = 0;
-  at::Tensor mask;  // bool [end-start, end]; undefined means fully visible
+  Tensor mask;  // bool [end-start, end]; undefined means fully visible
 };
 
 /** The prefix K/V cache (model.py's PoseBranchCache slots, default dtype): one entry per
@@ -63,7 +62,7 @@ struct Segment {
  *  is a performance choice only. */
 struct PrefixKV {
   /** Per block: [B, 2, prefix_len, heads, head_dim]. */
-  std::vector<at::Tensor> layers;
+  std::vector<Tensor> layers;
   int64_t prefix_len = 0;
   bool valid = false;
   /** Captured target forward for this branch. Armed after the branch's first cached
@@ -83,7 +82,7 @@ void set_cuda_graph_enabled(bool on);
  * over the whole sequence built so far, so the diagonal offset is the segment's start
  * (model.py:278).
  */
-at::Tensor segment_mask(int64_t start, int64_t end, at::Device device);
+Tensor segment_mask(int64_t start, int64_t end, Device device);
 
 /**
  * Qwen-Image-2.1's DiT.
@@ -94,18 +93,18 @@ at::Tensor segment_mask(int64_t start, int64_t end, at::Device device);
  */
 class DiT {
  public:
-  DiT(const DiTConfig &config, at::Device device, const SafeFile &weights);
+  DiT(const DiTConfig &config, Device device, const SafeFile &weights);
 
   struct Sequence {
-    at::Tensor hidden;
-    at::Tensor pe;
+    Tensor hidden;
+    Tensor pe;
     std::vector<Segment> segments;
     int64_t prefix_len = 0;
   };
 
   /** Text first, then each reference image at its slot, then the target image. */
-  Sequence build_sequence(const at::Tensor &x, const at::Tensor &context,
-                          const std::vector<at::Tensor> &ref_latents,
+  Sequence build_sequence(const Tensor &x, const Tensor &context,
+                          const std::vector<Tensor> &ref_latents,
                           const std::vector<int> &image_slots) const;
 
   /** x [B,in_ch,H,W] bf16, t [B] (the sigma itself), context [B,S,ctx_dim] fp32 or bf16.
@@ -113,10 +112,10 @@ class DiT {
    *  segments but the target) and fills it, then every call runs the target rows against
    *  the cached prefix K/V - the 1d61dcc3 split. Without one: the full-sequence forward
    *  (the 0.36.0 semantics, which the alignment fixtures still pin). */
-  at::Tensor forward(const at::Tensor &x, const at::Tensor &t, const at::Tensor &context,
-                     const std::vector<at::Tensor> &ref_latents = {},
-                     const std::vector<int> &image_slots = {},
-                     PrefixKV *cache = nullptr) const;
+  Tensor forward(const Tensor &x, const Tensor &t, const Tensor &context,
+                 const std::vector<Tensor> &ref_latents = {},
+                 const std::vector<int> &image_slots = {},
+                 PrefixKV *cache = nullptr) const;
 
   const DiTConfig &config() const { return config_; }
 
@@ -124,53 +123,52 @@ class DiT {
   /** The eager body of forward(); forward() wraps it with the CUDA-graph staging and
    *  capture. prof runs the per-phase device synchronizations, which must never happen
    *  inside a capture. */
-  at::Tensor forward_impl(const at::Tensor &x, const at::Tensor &t, const at::Tensor &context,
-                          const std::vector<at::Tensor> &ref_latents,
-                          const std::vector<int> &image_slots, PrefixKV *cache,
-                          bool prof) const;
+  Tensor forward_impl(const Tensor &x, const Tensor &t, const Tensor &context,
+                      const std::vector<Tensor> &ref_latents,
+                      const std::vector<int> &image_slots, PrefixKV *cache,
+                      bool prof) const;
   struct Block {
     // INT8_MM carries the packed [3*inner, inner] q|k|v projection; DEQUANT keeps the
     // three linears separate because a wider bf16 GEMM is not bitwise-safe.
     QuantLinear to_qkv, to_q, to_k, to_v, to_out, gate_up, out;
-    at::Tensor norm_q, norm_k;
+    Tensor norm_q, norm_k;
     /** [.., inner] -> [.., 3*inner] with the last dimension ordered q|k|v. */
-    at::Tensor qkv(const at::Tensor &x) const {
-      if (to_qkv.w.defined()) return compat::to_aten(to_qkv.forward(compat::from_aten(x)));
-      return at::cat({compat::to_aten(to_q.forward(compat::from_aten(x))),
-                      compat::to_aten(to_k.forward(compat::from_aten(x))),
-                      compat::to_aten(to_v.forward(compat::from_aten(x)))},
-                     -1);
+    Tensor qkv(const Tensor &x) const {
+      if (to_qkv.w.defined()) return to_qkv.forward(x);
+      return cat({to_q.forward(x), to_k.forward(x), to_v.forward(x)}, -1);
     }
   };
 
   /** One attention: per-segment block-causal SDPA over the pass's own rows. kv_out, when
    *  set, receives stack([k, v], 1) of the pass's rope'd K and raw V (model.py's
    *  cache.put payload). */
-  at::Tensor attention(const Block &block, const at::Tensor &x, const at::Tensor &pe,
-                       const std::vector<Segment> &segments,
-                       at::Tensor *kv_out = nullptr) const;
+  Tensor attention(const Block &block, const Tensor &x, const Tensor &pe,
+                   const std::vector<Segment> &segments,
+                   Tensor *kv_out = nullptr) const;
   /** Target rows against the cached prefix: one full SDPA over cat([prefix_k, k], 1)
    *  (model.py's prefix_cached_attention). */
-  at::Tensor attention_cached(const Block &block, const at::Tensor &x, const at::Tensor &pe,
-                              const at::Tensor &prefix_kv) const;
-  at::Tensor modulated_norm(const at::Tensor &x, const std::pair<at::Tensor, at::Tensor> &scale,
-                            int64_t prefix_len, const at::Tensor &zero) const;
-  static at::Tensor gated_residual(const at::Tensor &x, const at::Tensor &y,
-                                   const std::pair<at::Tensor, at::Tensor> &gate,
+  Tensor attention_cached(const Block &block, const Tensor &x, const Tensor &pe,
+                          const Tensor &prefix_kv) const;
+  Tensor modulated_norm(const Tensor &x, const std::pair<Tensor, Tensor> &scale,
+                        int64_t prefix_len, const Tensor &zero) const;
+  static Tensor gated_residual(const Tensor &x, const Tensor &y,
+                               const std::pair<Tensor, Tensor> &gate,
                                    int64_t prefix_len);
 
   DiTConfig config_;
-  at::Device device_;
+  Device device_;
+  /** The shared capture pool id for this DiT generation (cond/uncond co-record). */
+  mutable std::pair<uint64_t, uint64_t> graph_pool_{0, 0};
 
-  at::Tensor img_in_w_;
-  at::Tensor txt_norm_w_, txt_in_w_, txt_out_w_;
-  at::Tensor time_lin1_w_, time_lin2_w_, modulation_w_;
-  at::Tensor norm_out_w_, proj_out_w_;
+  Tensor img_in_w_;
+  Tensor txt_norm_w_, txt_in_w_, txt_out_w_;
+  Tensor time_lin1_w_, time_lin2_w_, modulation_w_;
+  Tensor norm_out_w_, proj_out_w_;
   std::vector<Block> blocks_;
   /** Shared capture pool of the CUDA graphs of this generation's two branches; made on
    *  the first capture. A DiT lives for one generate() call, which is the pool's whole
    *  life - its id must never be captured into again after the graphs die. */
-  mutable c10::MempoolId_t graph_pool_{0, 0};
+
 };
 
 }  // namespace draw

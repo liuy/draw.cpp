@@ -48,7 +48,7 @@ TEST_CASE("the flux2 decode chain matches ComfyUI bitwise at every stage") {
 
   std::map<std::string, at::Tensor> stages;
   const draw::Flux2StageSink sink = [&](const std::string &name, const draw::Tensor &t) {
-    stages[name] = A(t).detach().to(at::kCPU).contiguous().clone();
+    stages[name] = A(t).detach().cpu().contiguous().clone();
   };
   at::Tensor img = A(vae.decode(D(latent), sink));
 
@@ -137,7 +137,7 @@ TEST_CASE("the flux2 decode reproduces the anchor PNG bytes") {
 
   const nlohmann::json meta = drawtest::load_json(PNG_META);
   const std::vector<uint8_t> png =
-      draw::encode_png(img, /*compress_level=*/4, /*truncate=*/true,
+      draw::encode_png(drawtest::D(img), /*compress_level=*/4, /*truncate=*/true,
                        {{"prompt", meta["prompt_text"].get<std::string>()}});
 
   // The acceptance gate: md5 against the anchor rendered by the real ComfyUI server.

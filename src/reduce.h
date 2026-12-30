@@ -21,6 +21,11 @@ std::pair<Tensor, Tensor> reduce_var_mean_lastdim(const Tensor &x);
  *  contiguous [1, C, T, H, W]. */
 Tensor reduce_norm2_channels(const Tensor &x);
 
+/** at::mean over dim 0 of a [C, M] strided bf16 CUDA view (the avg_down block
+ *  mean): contiguous within a row, rows strided by row_stride_elems. */
+Tensor reduce_mean_strided(const Tensor &x, int64_t C, int64_t M, int64_t row_stride,
+                           int64_t rows);
+
 /** Order-free exact reductions: CPU integral / CUDA bool sums, and fp32
  *  first-min argmin (the TE slot counts and the flux3 flow_map lookup). */
 Tensor reduce_sum(const Tensor &x);

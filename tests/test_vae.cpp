@@ -27,6 +27,7 @@ namespace {
 const char *VAE_PATH = "/home/yliu/apps/ComfyUI/models/vae/qwen_image_2.1_vae_bf16.safetensors";
 
 std::vector<int64_t> sizes(const at::Tensor &t) { return t.sizes().vec(); }
+std::vector<int64_t> sizes(const draw::Tensor &t) { return t.sizes().vec(); }
 
 // vae2_2.py:308-329 transcribed in the 5-D layout the reference uses, as an independent
 // oracle for dup_up_shortcut's 4-D version.
@@ -52,7 +53,7 @@ const std::vector<std::pair<int, int>> kGroups = {
 TEST_CASE("the decoder chain matches the checkpoint's structure") {
   draw::SafeFile f(VAE_PATH);
   draw::VAEConfig cfg;
-  draw::VAE vae(cfg, at::kCPU, f);
+  draw::VAE vae(cfg, drawtest::Dev(at::Device(at::kCPU)), f);
 
   REQUIRE(vae.up_.size() == 5);
   for (size_t i = 0; i < kGroups.size(); i++) {
@@ -88,7 +89,7 @@ TEST_CASE("dup_up_shortcut equals the 5-D reference transcription") {
   // and the interleaved channel blocks carry distinct values so a wrong layout cannot alias.
   at::Tensor x = at::arange(4 * 4 * 4, at::kFloat).reshape({1, 4, 4, 4});
   for (int64_t ft : {2, 1}) {
-    at::Tensor got = draw::dup_up_shortcut(x, 1, ft);
+    at::Tensor got = A(draw::dup_up_shortcut(D(x), 1, ft));
     at::Tensor want = ref_dup_up(x, 1, ft);
     INFO("factor_t=" << ft);
     CHECK(sizes(got) == sizes(want));
@@ -112,7 +113,7 @@ TEST_CASE("the staged decode matches the python hook dump op by op") {
   REQUIRE_MESSAGE(probe, "missing fixture: " << latent_path);
   draw::SafeFile fx(latent_path);
   draw::SafeFile wf(VAE_PATH);
-  draw::VAE vae(draw::VAEConfig{}, at::Device(at::kCUDA), wf);
+  draw::VAE vae(draw::VAEConfig{}, draw::kCUDA, wf);
   draw::SafeFile ref(ref_path);
 
   int checked = 0, bad = 0;
@@ -155,7 +156,7 @@ TEST_CASE("the staged decode matches the python hook dump op by op") {
       bad++;
     }
   };
-  at::Tensor img = vae.decode(A(fx.load("latent")), sink);
+  at::Tensor img = A(vae.decode(D(A(fx.load("latent"))), [&sink](const std::string &n, const draw::Tensor &t) { sink(n, A(t)); }));
   for (const draw::SafeTensor &st : ref.tensors()) {
     // "z"/"out"/"final" belong to the python wrapper's own captures: the C++ decode's
     // return value IS "out" and "final" is the pipeline-level fp32 process_output image.
@@ -179,7 +180,7 @@ TEST_CASE("decode reproduces the python reference's raw output bitwise") {
   REQUIRE_MESSAGE(probe, "missing fixture: " << path << " (run tools/align/dump_vae_decode_stages.py)");
   draw::SafeFile fx(path);
   draw::SafeFile wf(VAE_PATH);
-  draw::VAE vae(draw::VAEConfig{}, at::Device(at::kCUDA), wf);
+  draw::VAE vae(draw::VAEConfig{}, draw::kCUDA, wf);
 
   at::Tensor got;
   if (std::getenv("DRAW_VAE_TRACE") != nullptr) {
@@ -189,9 +190,9 @@ TEST_CASE("decode reproduces the python reference's raw output bitwise") {
       std::printf("[vae-trace] %s\n", name.c_str());
       std::fflush(stdout);
     };
-    got = vae.decode(A(fx.load("latent")), trace_sink);
+    got = A(vae.decode(D(A(fx.load("latent"))), [&trace_sink](const std::string &n, const draw::Tensor &t) { trace_sink(n, A(t)); }));
   } else {
-    got = vae.decode(A(fx.load("latent")));
+    got = A(vae.decode(D(A(fx.load("latent")))));
   }
   at::Tensor want = A(fx.load("out"));
   REQUIRE(sizes(got) == sizes(want));
@@ -222,12 +223,12 @@ TEST_CASE("decoding the sampler latents reproduces ComfyUI's PNG bytes") {
     std::ifstream probe(latent_path);
     REQUIRE_MESSAGE(probe, "missing fixture: " << latent_path << " (run tools/align/dump_sample.py)");
     draw::SafeFile fx(latent_path);
-    draw::VAE vae(draw::VAEConfig{}, at::Device(at::kCUDA), wf);
+    draw::VAE vae(draw::VAEConfig{}, draw::kCUDA, wf);
 
-    at::Tensor img = vae.decode(A(fx.load(tc.latent_key))).to(at::kFloat).cpu();
+    at::Tensor img = A(vae.decode(D(A(fx.load(tc.latent_key))))).to(at::kFloat).cpu();
     img = img.add_(1.0).div_(2.0).clamp_(0.0, 1.0);  // sd.py:513 process_output
     REQUIRE(sizes(img) == std::vector<int64_t>({1, 4, 1024, 1024}));
-    const std::vector<uint8_t> got = draw::encode_png(img);
+    const std::vector<uint8_t> got = draw::encode_png(D(img));
 
     const std::string png_path = large + tc.png;
     std::ifstream png_file(png_path, std::ios::binary);

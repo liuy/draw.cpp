@@ -19,6 +19,7 @@ namespace {
 const char *TE_PATH = "/home/yliu/apps/ComfyUI/models/text_encoders/"
                       "qwen3vl_8b_int8_convrot.safetensors";
 std::vector<int64_t> sizes(const at::Tensor &t) { return t.sizes().vec(); }
+std::vector<int64_t> sizes(const draw::Tensor &t) { return t.sizes().vec(); }
 
 nlohmann::json ref_prompts() {
   nlohmann::json wf = drawtest::load_json("workflow_reference.json");
@@ -97,7 +98,7 @@ TEST_CASE("build_image_inputs reproduces the captured (3, 1070) run and the slot
                         .unsqueeze(0);
   auto [position_ids, mask] = draw::te_image_inputs(
       meta["seq"].get<int64_t>(), start, meta["merged_tokens"].get<int64_t>(),
-      drawtest::D(grid), drawtest::Dev(at::kCPU));
+      drawtest::D(grid), draw::kCPU);
   REQUIRE(sizes(A(position_ids)) == std::vector<int64_t>({3, meta["seq"].get<int64_t>()}));
   at::Tensor want = drawtest::A(fx.load("position_ids"));
   MESSAGE("position_ids max abs diff = " << drawtest::max_abs(A(position_ids), want));

@@ -48,7 +48,7 @@ draw::SafeFile &i2i_fixture(const std::string &name) {
 
 draw::HiDreamO1DiT &dit() {
   static draw::SafeFile wf(DIT_PATH);
-  static draw::HiDreamO1DiT model(draw::O1Config{}, at::Device(at::kCUDA), wf);
+  static draw::HiDreamO1DiT model(draw::O1Config{}, draw::kCUDA, wf);
   return model;
 }
 
@@ -165,7 +165,7 @@ TEST_CASE("one cold DiT forward matches ComfyUI's step capture bitwise and fills
   REQUIRE(drawtest::dtype_str(t.scalar_type()) == "Float");
 
   draw::O1Cache cache;
-  at::Tensor out = dit().forward(x, t, cond().tokens, cond().position_ids, cond().ar_len, &cache);
+  at::Tensor out = A(dit().forward(D(x), D(t), cond().tokens, D(cond().position_ids), cond().ar_len, &cache));
   REQUIRE(out.sizes() == std::vector<int64_t>({1, 3, size, size}));
   REQUIRE(cache.valid);
   REQUIRE(cache.cache_len == cond().ar_len);
@@ -176,11 +176,11 @@ TEST_CASE("one cold DiT forward matches ComfyUI's step capture bitwise and fills
   int first_bad_layer = -1;
   const char *bad_side = "";
   for (int i = 0; i < 36 && first_bad_layer < 0; i++) {
-    if (!cache.kv[static_cast<size_t>(i)].first.cpu().to(at::kFloat)
+    if (!A(cache.kv[static_cast<size_t>(i)].first).cpu().to(at::kFloat)
              .equal(A(kv.load("k" + std::to_string(i))))) {
       first_bad_layer = i;
       bad_side = "K";
-    } else if (!cache.kv[static_cast<size_t>(i)].second.cpu().to(at::kFloat)
+    } else if (!A(cache.kv[static_cast<size_t>(i)].second).cpu().to(at::kFloat)
                        .equal(A(kv.load("v" + std::to_string(i))))) {
       first_bad_layer = i;
       bad_side = "V";
@@ -194,8 +194,8 @@ TEST_CASE("one cold DiT forward matches ComfyUI's step capture bitwise and fills
   // Step 1 rides the cache: fresh Q rows only.
   at::Tensor x1 = A(fx.load("x1")).to(at::kBFloat16).cuda();
   at::Tensor t1 = A(fx.load("t1")).cuda();
-  at::Tensor out1 =
-      dit().forward(x1, t1, cond().tokens, cond().position_ids, cond().ar_len, &cache);
+  at::Tensor out1 = A(dit().forward(D(x1), D(t1), cond().tokens, D(cond().position_ids),
+                                    cond().ar_len, &cache));
   CHECK(out1.cpu().to(at::kFloat).equal(A(fx.load("out1"))));
 }
 
@@ -217,8 +217,8 @@ TEST_CASE("the 28-step LCM loop from the fixture noise lands on the reference la
     // a CUDA mul) while calculate_denoised rescales by the sigma itself.
     at::Tensor ts = at::tensor({sigma}, x.options());
     at::Tensor t = ts.mul(1000.0);
-    at::Tensor out = dit().forward(x.to(at::kBFloat16), t, cond().tokens, cond().position_ids,
-                                   cond().ar_len, &cache);
+    at::Tensor out = A(dit().forward(D(x.to(at::kBFloat16)), D(t), cond().tokens,
+                                     D(cond().position_ids), cond().ar_len, &cache));
     // CONST.calculate_denoised with a materialized broadcast divisor, exactly what
     // model_base._apply_model folds in.
     return x - out.to(at::kFloat) * ts.view({1, 1, 1, 1});
@@ -253,14 +253,14 @@ TEST_CASE("the 28-step LCM loop from the fixture noise lands on the reference la
   // conversion (o1_pixels): the bf16 vae_dtype detour, the identity decode, sd.py:540's
   // process_output, then SaveImage's truncate at compress_level 4 with the API-graph
   // tEXt chunk - the klein PNG family. The gate is the anchor file byte for byte.
-  at::Tensor img = draw::o1_pixels(latent.cpu());
+  at::Tensor img = A(draw::o1_pixels(D(latent.cpu())));
   std::ifstream prompt_txt(drawtest::fixture_path("hidream_o1/png_prompt.txt"),
                            std::ios::binary);
   REQUIRE_MESSAGE(prompt_txt, "missing fixture hidream_o1/png_prompt.txt");
   std::string prompt_meta((std::istreambuf_iterator<char>(prompt_txt)),
                           std::istreambuf_iterator<char>());
   std::vector<uint8_t> png = draw::encode_png(
-      img, 4, /*truncate=*/true, {{"prompt", prompt_meta}});
+      drawtest::D(img), 4, /*truncate=*/true, {{"prompt", prompt_meta}});
   MESSAGE("png bytes " << png.size());
   const std::string anchor_path =
       meta.value("anchor_png", std::string("/home/yliu/repos/ComfyUI-ref/anchors_o1/o1_int8_s7.png"));
@@ -319,7 +319,7 @@ TEST_CASE("the edit-subgraph ref chain reproduces the model-boundary tensors bit
   draw::SafeFile &fx = i2i_fixture("cond.safetensors");
   at::Tensor ref_image =
       A(draw::load_png_rgb("/home/yliu/repos/ComfyUI-ref/anchors_o1/o1_int8_s7.png"));
-  draw::O1Ref ref = draw::o1_prepare_ref(ref_image, at::Device(at::kCUDA));
+  draw::O1Ref ref = draw::o1_prepare_ref(D(ref_image), draw::kCUDA);
 
   // ImageScaleToTotalPixels(4MP) on the exactly-4MP anchor: the scale is the identity,
   // so floor32 lands back on 2048^2 - the target the anchor latent carries.
@@ -333,13 +333,13 @@ TEST_CASE("the edit-subgraph ref chain reproduces the model-boundary tensors bit
   // the fp32 chain's single rounding through bf16 - exactly what o1_prepare_ref keeps.
   at::Tensor patches_want = A(fx.load("ref_patches")).cuda();
   REQUIRE(ref.patches.sizes() == patches_want.sizes());
-  CHECK(ref.patches.equal(patches_want));
+  CHECK(A(ref.patches).equal(patches_want));
 
   at::Tensor pv_want = A(fx.load("ref_pixel_values")).cuda().squeeze(0);
   REQUIRE(ref.pixel_values.sizes() == pv_want.sizes());
-  CHECK(ref.pixel_values.equal(pv_want));
+  CHECK(A(ref.pixel_values).equal(pv_want));
   at::Tensor grid_want = A(fx.load("ref_image_grid_thw")).to(at::kLong).reshape({-1, 3}).cuda();
-  CHECK(ref.grid.equal(grid_want));
+  CHECK(A(ref.grid).equal(grid_want));
 }
 
 TEST_CASE("the o1 ref chain rejects a reference the 4MP identity form would rescale") {
@@ -347,13 +347,13 @@ TEST_CASE("the o1 ref chain rejects a reference the 4MP identity form would resc
   // unimplemented, and the scale math alone silently accepting a smaller ref would pin a
   // fake alignment - the guard must name the unsupported semantics instead.
   at::Tensor small = at::zeros({1, 512, 512, 3}, at::TensorOptions().dtype(at::kFloat));
-  REQUIRE_THROWS_WITH(draw::o1_prepare_ref(small, at::Device(at::kCUDA)),
+  REQUIRE_THROWS_WITH(draw::o1_prepare_ref(D(small), draw::kCUDA),
                       "ideogram/lanczos semantics unimplemented: provide a 4MP (2048^2) reference "
                       "image or the identity form");
   // A reference already at 4MP rounds back to itself - any near-4MP shape is the
   // identity form and must pass the guard (2508x1672 is the toast's 4MP area fit).
   at::Tensor four_mp = at::zeros({1, 1672, 2508, 3}, at::TensorOptions().dtype(at::kFloat));
-  draw::O1Ref ref = draw::o1_prepare_ref(four_mp, at::Device(at::kCUDA));
+  draw::O1Ref ref = draw::o1_prepare_ref(D(four_mp), draw::kCUDA);
   CHECK_EQ(ref.target_w, 2496);
   CHECK_EQ(ref.target_h, 1664);
 }
@@ -361,7 +361,7 @@ TEST_CASE("the o1 ref chain rejects a reference the 4MP identity form would resc
 TEST_CASE("the O1 ViT tower matches ComfyUI's stage captures bitwise") {
   draw::SafeFile &fx = i2i_fixture("vit.safetensors");
   const I2iCond &c = i2i_cond();
-  at::Tensor embeds = dit().vision_embeds(c.pixel_values, c.grid);
+  at::Tensor embeds = A(dit().vision_embeds(D(c.pixel_values), D(c.grid)));
   REQUIRE(embeds.sizes() == std::vector<int64_t>({144, 4096}));
   REQUIRE(drawtest::dtype_str(embeds.scalar_type()) == "BFloat16");
   // vit_merger_out is the hook on the reference merger's output (bf16 there, saved as
@@ -378,8 +378,10 @@ TEST_CASE("one i2i cold forward matches ComfyUI's step capture bitwise and fills
   REQUIRE(x.sizes() == std::vector<int64_t>({1, 3, 2048, 2048}));
 
   draw::O1Cache cache;
-  at::Tensor out = dit().forward(x, t, c.tokens, c.position_ids, c.ar_len, &cache,
-                                 c.ref_patches, dit().vision_embeds(c.pixel_values, c.grid));
+  at::Tensor embeds = A(dit().vision_embeds(D(c.pixel_values), D(c.grid)));
+  at::Tensor out =
+      A(dit().forward(D(x), D(t), c.tokens, D(c.position_ids), c.ar_len, &cache,
+                      D(c.ref_patches), D(embeds)));
   REQUIRE(out.sizes() == std::vector<int64_t>({1, 3, 2048, 2048}));
   REQUIRE(cache.valid);
   REQUIRE(cache.cache_len == c.ar_len);
@@ -389,11 +391,11 @@ TEST_CASE("one i2i cold forward matches ComfyUI's step capture bitwise and fills
   int first_bad_layer = -1;
   const char *bad_side = "";
   for (int i = 0; i < 36 && first_bad_layer < 0; i++) {
-    if (!cache.kv[static_cast<size_t>(i)].first.cpu().to(at::kFloat)
+    if (!A(cache.kv[static_cast<size_t>(i)].first).cpu().to(at::kFloat)
              .equal(A(kv.load("k" + std::to_string(i))))) {
       first_bad_layer = i;
       bad_side = "K";
-    } else if (!cache.kv[static_cast<size_t>(i)].second.cpu().to(at::kFloat)
+    } else if (!A(cache.kv[static_cast<size_t>(i)].second).cpu().to(at::kFloat)
                        .equal(A(kv.load("v" + std::to_string(i))))) {
       first_bad_layer = i;
       bad_side = "V";
@@ -407,8 +409,9 @@ TEST_CASE("one i2i cold forward matches ComfyUI's step capture bitwise and fills
   // Step 1 rides the cache: fresh Q rows only (tms + target + ref patch stream).
   at::Tensor x1 = A(fx.load("x1")).to(at::kBFloat16).cuda();
   at::Tensor t1 = A(fx.load("t1")).cuda();
-  at::Tensor out1 = dit().forward(x1, t1, c.tokens, c.position_ids, c.ar_len, &cache,
-                                  c.ref_patches, dit().vision_embeds(c.pixel_values, c.grid));
+  at::Tensor out1 =
+      A(dit().forward(D(x1), D(t1), c.tokens, D(c.position_ids), c.ar_len, &cache,
+                      D(c.ref_patches), D(A(dit().vision_embeds(D(c.pixel_values), D(c.grid))))));
   CHECK(out1.cpu().to(at::kFloat).equal(A(fx.load("out1"))));
 }
 
@@ -425,7 +428,7 @@ TEST_CASE("the i2i 28-step LCM loop lands on the edit-mode anchor latent and PNG
   // old same-tensor cross-check only held for the full set).
   CHECK(noise.equal(A(draw::make_noise(7, draw::IntArrayRef(noise.sizes().data(), noise.sizes().size()))).cuda()));
 
-  at::Tensor image_embeds = dit().vision_embeds(c.pixel_values, c.grid);
+  at::Tensor image_embeds = A(dit().vision_embeds(D(c.pixel_values), D(c.grid)));
   draw::O1Cache cache;
   int calls = 0;
   std::vector<at::Tensor> step_x;
@@ -434,8 +437,9 @@ TEST_CASE("the i2i 28-step LCM loop lands on the edit-mode anchor latent and PNG
     step_x.push_back(x.cpu());
     at::Tensor ts = at::tensor({sigma}, x.options());
     at::Tensor t = ts.mul(1000.0);
-    at::Tensor out = dit().forward(x.to(at::kBFloat16), t, c.tokens, c.position_ids,
-                                   c.ar_len, &cache, c.ref_patches, image_embeds);
+    at::Tensor out = A(dit().forward(D(x.to(at::kBFloat16)), D(t), c.tokens,
+                                     D(c.position_ids), c.ar_len, &cache, D(c.ref_patches),
+                                     D(image_embeds)));
     return x - out.to(at::kFloat) * ts.view({1, 1, 1, 1});
   };
   at::Tensor latent = draw::sample_lcm(denoise, noise, sigmas, 7,
@@ -465,14 +469,14 @@ TEST_CASE("the i2i 28-step LCM loop lands on the edit-mode anchor latent and PNG
 
   // SaveImage's bytes for the edit-mode anchor (md5 0f62ee6aabe92f4e07f112f5f6f5791d):
   // the same pixel decode + PNG encode as t2i, gated on the anchor file byte for byte.
-  at::Tensor img = draw::o1_pixels(latent.cpu());
+  at::Tensor img = A(draw::o1_pixels(D(latent.cpu())));
   std::ifstream prompt_txt(drawtest::fixture_path("hidream_o1_i2i/png_prompt.txt"),
                            std::ios::binary);
   REQUIRE_MESSAGE(prompt_txt, "missing fixture hidream_o1_i2i/png_prompt.txt");
   std::string prompt_meta((std::istreambuf_iterator<char>(prompt_txt)),
                           std::istreambuf_iterator<char>());
   std::vector<uint8_t> png = draw::encode_png(
-      img, 4, /*truncate=*/true, {{"prompt", prompt_meta}});
+      drawtest::D(img), 4, /*truncate=*/true, {{"prompt", prompt_meta}});
   MESSAGE("png bytes " << png.size());
   const std::string anchor_path =
       meta.value("anchor_png", std::string("/home/yliu/repos/ComfyUI-ref/anchors_o1/o1_i2i_int8_s7.png"));

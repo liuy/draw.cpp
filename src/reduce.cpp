@@ -57,16 +57,24 @@ std::pair<Tensor, Tensor> reduce_var_mean_lastdim(const Tensor &x) {
 }
 
 Tensor reduce_norm2_channels(const Tensor &x) {
-  if (!x.is_cuda() || x.dim() != 5 || x.size(0) != 1 || !x.is_contiguous() || x.numel() == 0) {
+  // Two production layouts: 5-D [1, C, T, H, W] (the decode/encoder backbone)
+  // and 4-D [bt, C, H, W] (the attention block's folded form).
+  if (!x.is_cuda() || !x.is_contiguous() || x.numel() == 0 ||
+      (x.dim() != 5 && x.dim() != 4)) {
     throw std::runtime_error(
-        "reduce_norm2: unsupported form (claimed: CUDA contiguous [1, C, T, H, W])");
+        "reduce_norm2: unsupported form (claimed: CUDA contiguous 4/5-D)");
   }
   const bool bf16 = x.scalar_type() == DType::BFloat16;
   if (!bf16 && x.scalar_type() != DType::Float) {
     throw std::runtime_error("reduce_norm2: unsupported dtype");
   }
   const int64_t c = x.size(1);
-  const int64_t M = x.size(2) * x.size(3) * x.size(4);
+  const int64_t M = x.dim() == 5 ? x.size(2) * x.size(3) * x.size(4) : x.size(2) * x.size(3);
+  if (x.dim() == 4 && x.size(0) != 1) {
+    // bt rows fold into M's outer... the [C, M] view needs batch 1; fold bt
+    // into M is wrong (reduction is over C per bt). Only batch-1 is claimed.
+    throw std::runtime_error("reduce_norm2: batch > 1 4-D unsupported");
+  }
   if (M == 0 || M % 4 != 0 || (c * M) % 4 != 0 || c * M > int64_t{1} << 31) {
     throw std::runtime_error("reduce_norm2: unsupported shape (output-vec guards)");
   }
@@ -74,12 +82,30 @@ Tensor reduce_norm2_channels(const Tensor &x) {
   if (!row_aligned(x.const_data_ptr(), static_cast<size_t>(elem) * 4)) {
     throw std::runtime_error("reduce_norm2: input alignment under the vec4 gate");
   }
-  Tensor out = empty({1, 1, x.size(2), x.size(3), x.size(4)},
-                     TensorOptions().dtype_(x.scalar_type()).device_(x.device()));
+  Tensor out = x.dim() == 5
+                   ? empty({1, 1, x.size(2), x.size(3), x.size(4)},
+                           TensorOptions().dtype_(x.scalar_type()).device_(x.device()))
+                   : empty({1, 1, x.size(2), x.size(3)},
+                           TensorOptions().dtype_(x.scalar_type()).device_(x.device()));
   if (!row_aligned(out.data_ptr(), static_cast<size_t>(elem) * 4)) {
     throw std::runtime_error("reduce_norm2: output alignment under the vec4 gate");
   }
   draw_reduce_norm2(x.const_data_ptr(), out.data_ptr(), elem, c, M, M, stream());
+  return out;
+}
+
+Tensor reduce_mean_strided(const Tensor &x, int64_t C, int64_t M, int64_t row_stride,
+                           int64_t rows) {
+  if (!x.is_cuda() || x.scalar_type() != DType::BFloat16 || !x.is_contiguous() || x.numel() == 0 ||
+      M % 4 != 0 || rows <= 0 || x.numel() != rows * C * M ||
+      (x.const_data_ptr() != nullptr && !row_aligned(x.const_data_ptr(), 16))) {
+    throw std::runtime_error("reduce_mean: unsupported form (claimed: bf16 CUDA [rows, C, M] strided)");
+  }
+  Tensor out = empty({rows * M}, TensorOptions().dtype_(DType::BFloat16).device_(x.device()));
+  if (!row_aligned(out.data_ptr(), 16)) {
+    throw std::runtime_error("reduce_mean: output alignment under the vec4 gate");
+  }
+  draw_reduce_mean_strided(x.const_data_ptr(), out.data_ptr(), C, M, row_stride, rows, stream());
   return out;
 }
 

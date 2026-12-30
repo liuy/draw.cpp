@@ -18,6 +18,7 @@ using namespace drawtest;
 
 namespace {
 std::vector<int64_t> sizes(const at::Tensor &t) { return t.sizes().vec(); }
+std::vector<int64_t> sizes(const draw::Tensor &t) { return t.sizes().vec(); }
 }  // namespace
 
 #include "pipeline.h"
@@ -57,7 +58,7 @@ TEST_CASE("flux3-klein i2i end to end reproduces the anchor PNG bytes") {
   p.ref_image = fx.load("loadimage");  // draw:: view; SampleParams carries the fat Tensor
   REQUIRE(sizes(A(p.ref_image)) == std::vector<int64_t>({1, 1184, 1776, 3}));
 
-  draw::Pipeline pipeline(MODELS_DIR, TOK_DIR, at::kCUDA, "flux3-klein");
+  draw::Pipeline pipeline(MODELS_DIR, TOK_DIR, draw::kCUDA, "flux3-klein");
   const auto t0 = std::chrono::steady_clock::now();
   const draw::GenResult r = pipeline.generate(p);
   const double wall_ms = std::chrono::duration<double, std::milli>(
@@ -120,7 +121,7 @@ TEST_CASE("flux3-klein-base i2i end to end reproduces the anchor PNG bytes") {
   p.ref_image = ref_fx.load("loadimage");
   REQUIRE(sizes(A(p.ref_image)) == std::vector<int64_t>({1, 1024, 1024, 3}));
 
-  draw::Pipeline pipeline(MODELS_DIR, TOK_DIR, at::kCUDA, "flux3-klein-base");
+  draw::Pipeline pipeline(MODELS_DIR, TOK_DIR, draw::kCUDA, "flux3-klein-base");
   const auto t0 = std::chrono::steady_clock::now();
   const draw::GenResult r = pipeline.generate(p);
   const double wall_ms = std::chrono::duration<double, std::milli>(

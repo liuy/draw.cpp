@@ -11,10 +11,10 @@
 #include <utility>
 #include <vector>
 
-#include <torch/torch.h>
 
 #include "quant.h"
 #include "safetensors.h"
+#include "tensor.h"
 
 namespace draw {
 
@@ -48,15 +48,15 @@ enum class VisionLoad { FP32Cast, NativeBf16 };
  *  (n_images, 3) int64 grid_thw (row = t, h, w). Resizes to multiples of patch*merge (32)
  *  with bilinear, clamped to the [min_pixels, max_pixels] budget. The O1 ref path calls
  *  the 4-arg form with min_pixels=0 / max_pixels=1e12 (conditioning.py:71-74). */
-std::pair<at::Tensor, at::Tensor> vision_preprocess(const at::Tensor &image,
+std::pair<Tensor, Tensor> vision_preprocess(const Tensor &image,
                                                     const VisionConfig &cfg);
-std::pair<at::Tensor, at::Tensor> vision_preprocess(const at::Tensor &image,
+std::pair<Tensor, Tensor> vision_preprocess(const Tensor &image,
                                                     const VisionConfig &cfg, int64_t min_pixels,
                                                     int64_t max_pixels);
 
 struct VisionOutput {
-  at::Tensor merged;                  // (n_merged, out_hidden) fp32, 2x2-merged patches
-  std::vector<at::Tensor> deepstack;  // one entry per deepstack_indexes, (n_merged, out_hidden)
+  Tensor merged;                  // (n_merged, out_hidden) fp32, 2x2-merged patches
+  std::vector<Tensor> deepstack;  // one entry per deepstack_indexes, (n_merged, out_hidden)
 };
 
 /** qwen_vl.py:91-114 for exactly one image span: (3, S) T/H/W MRoPE position ids over the
@@ -64,34 +64,34 @@ struct VisionOutput {
  *  count (the MERGED rows, not the patch grid area); text runs sequentially, the span
  *  carries grid positions, and everything after restarts at start + max(grid)//2 - the
  *  vision rows advance the position by the merged grid's longest side, not by size. */
-at::Tensor vision_mrope_position_ids(int64_t seq, int64_t start, int64_t size, const at::Tensor &grid,
-                                     at::Device device);
+Tensor vision_mrope_position_ids(int64_t seq, int64_t start, int64_t size, const Tensor &grid,
+                                     Device device);
 
 class Qwen3VLVisionModel {
  public:
   /** FP32Cast: the TE family's tower (weights upcast to fp32, plain merger linears).
    *  NativeBf16: the HiDream-O1 tower - bf16 weights, the merger's fc1/fc2 loaded as
    *  int8 convrot QuantLinears (model.visual.merger.* in the O1 checkpoint). */
-     Qwen3VLVisionModel(VisionConfig cfg, at::Device device, const SafeFile &weights,
+     Qwen3VLVisionModel(VisionConfig cfg, Device device, const SafeFile &weights,
                       VisionLoad load = VisionLoad::FP32Cast, QuantMode qmode = QuantMode::INT8_MM);
 
-     VisionOutput forward(const at::Tensor &patches, const at::Tensor &grid) const;
+     VisionOutput forward(const Tensor &patches, const Tensor &grid) const;
 
  private:
-  at::Tensor deepstack_merger(int i, const at::Tensor &x) const;
+  Tensor deepstack_merger(int i, const Tensor &x) const;
 
   VisionConfig cfg_;
-  at::Device device_;
-  at::Tensor patch_w_, patch_b_;  // conv3d [hidden, 3, tps, ps, ps], stride = kernel
-  at::Tensor pos_embed_;          // [grid_per_side^2, hidden]
+  Device device_;
+  Tensor patch_w_, patch_b_;  // conv3d [hidden, 3, tps, ps, ps], stride = kernel
+  Tensor pos_embed_;          // [grid_per_side^2, hidden]
   struct Block {
-    at::Tensor norm1_w, norm1_b, norm2_w, norm2_b;
-    at::Tensor qkv_w, qkv_b, proj_w, proj_b;
-    at::Tensor fc1_w, fc1_b, fc2_w, fc2_b;
+    Tensor norm1_w, norm1_b, norm2_w, norm2_b;
+    Tensor qkv_w, qkv_b, proj_w, proj_b;
+    Tensor fc1_w, fc1_b, fc2_w, fc2_b;
   };
   std::vector<Block> blocks_;
   struct Merger {  // main merger: LayerNorm over `hidden` BEFORE the 2x2 reshape
-    at::Tensor norm_w, norm_b, fc1_w, fc1_b, fc2_w, fc2_b;
+    Tensor norm_w, norm_b, fc1_w, fc1_b, fc2_w, fc2_b;
   };
   Merger merger_;
   // NativeBf16 mode: the merger's quantized pair replaces the plain tensors above.

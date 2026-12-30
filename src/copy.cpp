@@ -215,7 +215,7 @@ std::vector<int64_t> infer_dense_strides(const IntArrayRef &sizes, const IntArra
 
 CreateArr8 pack8(const std::vector<int64_t> &v) {
   CreateArr8 a;
-  for (size_t i = 0; i < 8; i++) a.v[i] = i < v.size() ? v[i] : 0;
+  for (size_t i = 0; i < 16; i++) a.v[i] = i < v.size() ? v[i] : 0;
   return a;
 }
 
@@ -319,7 +319,7 @@ bool pattern_is_zero(DType t, uint64_t p) {
 
 void copy_into(Tensor &dst, const Tensor &src) {
   if (dst.numel() == 0) return;
-  if (dst.dim() > 8) throw std::runtime_error("copy_into: > 8 dims");
+  if (dst.dim() > 16) throw std::runtime_error("copy_into: > 16 dims");
   // at::copy_ broadcasts src against dst (TensorIterator's right-aligned
   // rules); a differing shape rides the expand view into the gather kernels.
   Tensor src_view = src;
@@ -413,8 +413,16 @@ void copy_into(Tensor &dst, const Tensor &src) {
   host_copy_loop(host_tmp, dst);
 }
 
-Tensor to_copy(const Tensor &x, std::optional<Device> device, std::optional<DType> dtype) {
-  const Device dev = device.value_or(x.device());
+Tensor ew_out_like(const Tensor &x) {
+  std::vector<int64_t> strides = dense_non_overlapping(x)
+                                     ? std::vector<int64_t>(x.strides().begin(), x.strides().end())
+                                     : infer_dense_strides(x.sizes(), x.strides());
+  TensorOptions opts;
+  opts.dtype_(x.scalar_type()).device_(x.device());
+  return empty_strided(x.sizes(), IntArrayRef(strides), opts);
+}
+
+Tensor to_copy(const Tensor &x, std::optional<Device> device, std::optional<DType> dtype) {  const Device dev = device.value_or(x.device());
   const DType dt = dtype.value_or(x.scalar_type());
   if (dev == x.device() && dt == x.scalar_type()) return x;
   // Preserve: a dense non-overlapping input keeps its own strides, else
@@ -468,6 +476,82 @@ Tensor clone_copy(const Tensor &x, std::optional<MemoryFormat> mf) {
   Tensor out = empty_strided(x.sizes(), IntArrayRef(strides), opts);
   Tensor dst = out;
   copy_into(dst, x);
+  return out;
+}
+
+void index_put_rows(Tensor &self, const Tensor &idx, const Tensor &src) {
+  // A pure byte move per row element, so fp32 (the TE deepstack scatter) and
+  // bf16 (the O1 embeds scatter) share the walk.
+  if (!self.is_cuda() ||
+      (self.scalar_type() != DType::Float && self.scalar_type() != DType::BFloat16) ||
+      !self.is_contiguous() || self.dim() != 2 || !idx.is_cuda() || !src.is_contiguous() ||
+      src.scalar_type() != self.scalar_type() ||
+      src.numel() != idx.numel() * self.size(1)) {
+    throw std::runtime_error("index_put_: unsupported form (claimed: fp32/bf16 CUDA [S,H] rows)");
+  }
+  draw_index_put_rows_eb(self.data_ptr(), idx.const_data_ptr(), src.const_data_ptr(), idx.numel(),
+                         self.size(1), static_cast<int>(self.element_size()), stream());
+}
+
+Tensor repeat_tile(const Tensor &x, const IntArrayRef &repeats) {
+  // at::repeat(repeats): the arguments are per-dim TILE COUNTS, not output
+  // sizes - out[i] = size[i] * repeats[i] (leading 1s prepend as needed).
+  if (repeats.size() < static_cast<size_t>(x.dim())) {
+    throw std::runtime_error("repeat: repeats must be >= tensor rank");
+  }
+  const int64_t lead = static_cast<int64_t>(repeats.size()) - x.dim();
+  std::vector<int64_t> out_sizes(repeats.size(), 0);
+  for (int64_t d = 0; d < static_cast<int64_t>(repeats.size()); d++) {
+    const int64_t sz = d < lead ? 1 : x.size(d);
+    out_sizes[static_cast<size_t>(d)] = sz * repeats[static_cast<size_t>(d)];
+  }
+  Tensor src = x;
+  while (src.dim() < static_cast<int64_t>(out_sizes.size())) src = src.unsqueeze(0);
+  // The effective input strides per output dim: ATen's repeat rides the
+  // broadcast walk - a dim whose source size equals the output size keeps its
+  // stride, a tiled dim reads with stride 0 (the expand rule; expand itself is
+  // not usable here because a tiled dim with size > 1 is not an expand).
+  std::vector<int64_t> stride_eff(out_sizes.size(), 0);
+  for (int64_t d = 0; d < static_cast<int64_t>(out_sizes.size()); d++) {
+    const int64_t sd = d - lead;
+    if (sd >= 0 && src.size(sd) == out_sizes[static_cast<size_t>(d)]) {
+      stride_eff[static_cast<size_t>(d)] = src.stride(sd);
+    }
+  }
+  Tensor out = empty(IntArrayRef(out_sizes), x.options());
+  const int64_t total = out.numel();
+  if (total == 0) return out;
+  if (x.is_cpu()) {
+    const uint8_t *sp = static_cast<const uint8_t *>(src.const_data_ptr());
+    uint8_t *dp = static_cast<uint8_t *>(out.data_ptr());
+    const int se = static_cast<int>(x.element_size());
+    for (int64_t linear = 0; linear < total; linear++) {
+      int64_t so = 0;
+      int64_t rest = linear;
+      for (int64_t d = static_cast<int64_t>(out_sizes.size()) - 1; d >= 0; d--) {
+        const int64_t idx = rest % out_sizes[static_cast<size_t>(d)];
+        rest /= out_sizes[static_cast<size_t>(d)];
+        so += idx * stride_eff[static_cast<size_t>(d)] * se;
+      }
+      std::memcpy(dp + linear * se, sp + so, static_cast<size_t>(se));
+    }
+    return out;
+  }
+  std::vector<int64_t> sb, db(static_cast<size_t>(out_sizes.size())), szv;
+  for (int64_t d = static_cast<int64_t>(out_sizes.size()) - 1; d >= 0; d--) {
+    db[static_cast<size_t>(d)] =
+        d == static_cast<int64_t>(out_sizes.size()) - 1
+            ? static_cast<int64_t>(x.element_size())
+            : db[static_cast<size_t>(d + 1)] * out_sizes[static_cast<size_t>(d + 1)];
+  }
+  for (int64_t d = 0; d < static_cast<int64_t>(out_sizes.size()); d++) {
+    sb.push_back(stride_eff[static_cast<size_t>(d)] * static_cast<int64_t>(x.element_size()));
+    szv.push_back(out_sizes[static_cast<size_t>(d)]);
+  }
+  CreateArr8 s8 = pack8(sb), d8 = pack8(db), z8 = pack8(szv);
+  draw_create_copy_nd(src.const_data_ptr(), s8, out.data_ptr(), d8, z8,
+                      static_cast<int>(out_sizes.size()), static_cast<int>(x.element_size()),
+                      total, stream());
   return out;
 }
 

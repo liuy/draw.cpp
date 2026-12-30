@@ -64,7 +64,7 @@ int main() {
     p.seed = 42;
     const char *models = std::getenv("DRAW_MODELS_DIR");
     const std::string dir = models && *models ? models : "/home/yliu/apps/ComfyUI";
-    draw::Pipeline pipeline(dir, dir + "/comfy/text_encoders/qwen25_tokenizer", at::kCUDA);
+    draw::Pipeline pipeline(dir, dir + "/comfy/text_encoders/qwen25_tokenizer", draw::kCUDA);
     const draw::GenResult r = pipeline.generate(p);
 
     {

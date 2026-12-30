@@ -15,6 +15,7 @@ using namespace drawtest;
 
 namespace {
 std::vector<int64_t> sizes(const at::Tensor &t) { return t.sizes().vec(); }
+std::vector<int64_t> sizes(const draw::Tensor &t) { return t.sizes().vec(); }
 }  // namespace
 #include "flux3_dit.h"
 #include "draw_core/sampler.h"
@@ -185,7 +186,7 @@ TEST_CASE("one base DiT forward matches the batched capture bitwise") {
     at::Tensor x = A(fx.load("x" + step)).to(at::kBFloat16).cuda();
     at::Tensor t = A(fx.load("t" + step)).cuda();
     REQUIRE(x.sizes() == std::vector<int64_t>({2, 128, 64, 64}));
-    at::Tensor out = A(base_dit().forward(D(x), D(t), draw::Tensor(), sigmas, {}, D(ts)));
+    at::Tensor out = A(base_dit().forward(D(x), D(t), draw::Tensor(), sigmas, std::vector<draw::Tensor>{}, D(ts)));
     REQUIRE(sizes(out) == std::vector<int64_t>({2, 128, 64, 64}));
     const double e = drawtest::rel_err(out.cpu().to(at::kFloat), A(fx.load("out" + step)));
     MESSAGE("base step " << step << " rel err = " << e);
@@ -212,7 +213,10 @@ TEST_CASE("50 batched euler steps at cfg 4 reproduce the base anchor latent bitw
     at::Tensor x2 = at::cat({x, x});
     at::Tensor t2 = at::tensor({sigma, sigma}, x.options());
   at::Tensor out = A(base_dit().forward(D(x2.to(at::kBFloat16)), D(t2), draw::Tensor(),
-                                        sigmas, {}, D(at::cat({ts_neg, ts_pos}))));
+                                        sigmas, std::vector<draw::Tensor>{},
+                                        draw::cat({D(ts_neg), D(ts_pos)}),
+                                        draw::Tensor(),
+                                        std::vector<std::array<int64_t, 2>>{}));
   at::Tensor den2 = x2 - out.to(at::kFloat) * sigma;
   // The reference batch rows are uncond first (samplers.py:270); the pair is
   // (cond, uncond).
@@ -288,7 +292,7 @@ TEST_CASE("one base i2i DiT forward matches the batched capture bitwise") {
     at::Tensor x = A(fx.load("x" + step)).to(at::kBFloat16).cuda();
     at::Tensor t = A(fx.load("t" + step)).cuda();
     REQUIRE(x.sizes() == std::vector<int64_t>({2, 128, 64, 64}));
-    at::Tensor out = A(base_dit().forward(D(x), D(t), draw::Tensor(), sigmas, {}, D(ts), D(rs), {{64, 64}}));
+    at::Tensor out = A(base_dit().forward(D(x), D(t), draw::Tensor(), sigmas, std::vector<draw::Tensor>{}, D(ts), D(rs), std::vector<std::array<int64_t, 2>>{{64, 64}}));
     REQUIRE(sizes(out) == std::vector<int64_t>({2, 128, 64, 64}));
     const double e = drawtest::rel_err(out.cpu().to(at::kFloat), A(fx.load("out" + step)));
     MESSAGE("base i2i step " << step << " rel err = " << e);
@@ -317,9 +321,10 @@ TEST_CASE("50 batched euler i2i steps at cfg 4 reproduce the base i2i anchor lat
     at::Tensor x2 = at::cat({x, x});
     at::Tensor t2 = at::tensor({sigma, sigma}, x.options());
     at::Tensor out = A(base_dit().forward(D(x2.to(at::kBFloat16)), D(t2), draw::Tensor(),
-                                        sigmas, {},
-                                        D(at::cat({ts_neg, ts_pos})), D(at::cat({rs, rs})),
-                                        {{64, 64}}));
+                                        sigmas, std::vector<draw::Tensor>{},
+                                        draw::cat({D(ts_neg), D(ts_pos)}), draw::cat({D(rs), D(rs)}),
+                                        std::vector<std::array<int64_t, 2>>{{64, 64}}));
+
     at::Tensor den2 = x2 - out.to(at::kFloat) * sigma;
     return std::make_pair(den2.slice(0, 1, 2), den2.slice(0, 0, 1));
   };

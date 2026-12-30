@@ -9,6 +9,7 @@
 #include <doctest/doctest.h>
 
 #include "ops.h"
+#include "reduce.h"
 #include "safetensors.h"
 
 namespace {
@@ -19,6 +20,7 @@ const draw::SafeFile &ops_fixture() {
 }
 
 std::vector<int64_t> sizes(const at::Tensor &t) { return t.sizes().vec(); }
+std::vector<int64_t> sizes(const draw::Tensor &t) { return t.sizes().vec(); }
 
 }  // namespace
 
@@ -44,7 +46,7 @@ TEST_CASE("embed_nd matches EmbedND(dim=128, theta=10000, axes_dim=[16,56,56])")
   CHECK(at::equal(got, want));
 
   if (at::cuda::is_available()) {
-    at::Tensor gc = draw::embed_nd(drawtest::A(f.load("ids")).to(at::kCUDA), {16, 56, 56}, 10000).to(at::kCPU);
+    at::Tensor gc = draw::embed_nd(drawtest::A(f.load("ids")).to(at::kCUDA), {16, 56, 56}, 10000).cpu();
     CHECK(at::equal(gc, want));
   }
 
@@ -77,8 +79,8 @@ TEST_CASE("rms_rope matches comfy_kitchen's eager rms_rope") {
     auto [qc, kc] = draw::rms_rope(drawtest::A(f.load("q")).to(at::kCUDA), drawtest::A(f.load("k")).to(at::kCUDA),
                                    drawtest::A(f.load("pe")).to(at::kCUDA), drawtest::A(f.load("q_scale")).to(at::kCUDA),
                                    drawtest::A(f.load("k_scale")).to(at::kCUDA), 1e-6);
-    CHECK(drawtest::rel_err(qc.to(at::kCPU), drawtest::A(f.load("rms_rope_q_cuda")), 1e-3) <= 1e-3);
-    CHECK(drawtest::rel_err(kc.to(at::kCPU), drawtest::A(f.load("rms_rope_k_cuda")), 1e-3) <= 1e-3);
+    CHECK(drawtest::rel_err(qc.cpu(), drawtest::A(f.load("rms_rope_q_cuda")), 1e-3) <= 1e-3);
+    CHECK(drawtest::rel_err(kc.cpu(), drawtest::A(f.load("rms_rope_k_cuda")), 1e-3) <= 1e-3);
   }
 
   // q and k use different scales; sharing one would make the outputs equal.
@@ -280,6 +282,31 @@ TEST_CASE("the ported reductions are bitwise the ATen walks") {
   sig_cpu[17] = -1.0;
   CHECK_EQ(drawtest::A(draw::argmin(drawtest::D(sig_cpu))).item<int64_t>(),
            sig_cpu.argmin().item<int64_t>());
+  // mean over dim 0 of the [rows, C, M] strided form (the avg_down walk):
+  // at::mean(2) of the (b, out_dim, C, 1, H, W) contiguous tensor. rows both
+  // single and multi (the row-pitch decode in byte_row_start).
+  for (const auto shape : {std::vector<int64_t>{1, 48, 3, 1, 24, 24},
+                           std::vector<int64_t>{2, 48, 3, 1, 8, 8},
+                           std::vector<int64_t>{2, 16, 4, 1, 32, 32}}) {
+    at::Tensor p =
+        at::randn(shape, at::TensorOptions().dtype(at::kBFloat16).device(at::kCUDA));
+    const int64_t b = shape[0], od = shape[1], c = shape[2], h = shape[4], w = shape[5];
+    at::Tensor got = drawtest::A(
+        draw::reduce_mean_strided(drawtest::D(p), c, h * w, h * w, b * od));
+    got = got.view({b, od, 1, h, w});
+    at::Tensor want = p.mean(2);
+    CHECK(sizes(got) == sizes(want));
+    CHECK(at::equal(got, want));
+  }
+  // The vec4 gate refuses a non-multiple-of-4 M rather than misreducing.
+  at::Tensor odd = at::randn({1, 2, 3, 1, 5, 5}, at::TensorOptions().dtype(at::kBFloat16).device(at::kCUDA));
+  bool threw = false;
+  try {
+    (void)draw::reduce_mean_strided(drawtest::D(odd), 3, 20, 20, 2);
+  } catch (const std::exception &) {
+    threw = true;
+  }
+  CHECK(threw);
 }
 
 TEST_CASE("the copy family is bitwise the ATen walk") {

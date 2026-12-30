@@ -63,7 +63,7 @@ int main() {
     p.seed = 42;
     const char *models = std::getenv("DRAW_MODELS_DIR");
     const std::string dir = models && *models ? models : "/home/yliu/apps/ComfyUI";
-    draw::Pipeline pipeline(dir, dir + "/comfy/text_encoders/qwen25_tokenizer", at::kCUDA);
+    draw::Pipeline pipeline(dir, dir + "/comfy/text_encoders/qwen25_tokenizer", draw::kCUDA);
     const draw::GenResult r = pipeline.generate(p);
 
     {
@@ -110,8 +110,8 @@ int main() {
     {
       draw::SafeFile ref_fixture(kRefLatent);
       const at::Tensor cpu_mean =
-          draw::QwenImage21Latent::mean(at::Device(at::kCPU), at::kFloat);
-      const at::Tensor cpu_std = draw::QwenImage21Latent::std(at::Device(at::kCPU), at::kFloat);
+          A(draw::QwenImage21Latent::mean(draw::kCPU, draw::DType::Float));
+      const at::Tensor cpu_std = A(draw::QwenImage21Latent::std(draw::kCPU, draw::DType::Float));
       const at::Tensor round_tripped = (A(r.latent.cpu()) - cpu_mean) / cpu_std;
       if (!at::equal(round_tripped, A(ref_fixture.load("latent_raw")))) {
         const double err = (round_tripped.to(at::kFloat) - A(ref_fixture.load("latent_raw")))

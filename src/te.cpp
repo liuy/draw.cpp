@@ -11,7 +11,6 @@
 #include <array>
 #include <utility>
 
-#include "compat.h"
 #include "quant.h"
 #include "text_encode.h"
 #include "vision.h"
@@ -83,8 +82,7 @@ std::tuple<Tensor, Tensor, Tensor> te_freqs_cis(const Tensor &position_ids, cons
 std::pair<Tensor, Tensor> te_image_inputs(int64_t seq, int64_t start, int64_t merged_tokens,
                                           const Tensor &grid, Device device) {
   // qwen_vl.py:91-114 via the shared mrope builder, plus the span mask of qwen3vl.py:81-86.
-  Tensor position_ids = compat::from_aten(vision_mrope_position_ids(
-      seq, start, merged_tokens, compat::to_aten(grid), compat::to_aten_device(device)));
+  Tensor position_ids = vision_mrope_position_ids(seq, start, merged_tokens, grid, device);
   Tensor mask = zeros({seq}, TensorOptions().dtype_(kBool).device_(device));
   mask.slice(0, start, start + merged_tokens).fill_(true);
   return {position_ids, mask};
@@ -200,7 +198,7 @@ std::pair<TEOutput, TEOutput> Qwen3VL8B::encode_pair(
   // GEMMs proceed while layer N+1's bytes are in flight. Two buffers rotate;
   // s2 never rewrites a buffer until s1's dequant of it has completed (the
   // consumed events), and s1 never reads one before its uploaded event fires.
-  const cudaStream_t s1 = static_cast<cudaStream_t>(compat::current_stream());
+  const cudaStream_t s1 = static_cast<cudaStream_t>(current_stream());
   static const cudaStream_t s2 = [] {
     cudaStream_t s = nullptr;
     if (cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking) != cudaSuccess) {

@@ -50,13 +50,14 @@ nlohmann::json quant_meta() {
 }
 
 std::vector<int64_t> sizes(const at::Tensor &t) { return t.sizes().vec(); }
+std::vector<int64_t> sizes(const draw::Tensor &t) { return t.sizes().vec(); }
 
 }  // namespace
 
 TEST_CASE("hadamard(256) is the reference matrix, bit for bit") {
   const auto &f = quant_fixture();
   at::Tensor want = drawtest::A(f.load("hadamard_f32"));
-  at::Tensor got = draw::hadamard(256, at::kCPU);
+  at::Tensor got = draw::hadamard(256, at::Device(at::kCPU));
   CHECK(sizes(got) == std::vector<int64_t>({256, 256}));
   CHECK(at::equal(got, want));
   auto meta = quant_meta();
@@ -68,15 +69,15 @@ TEST_CASE("hadamard(256) is the reference matrix, bit for bit") {
   CHECK((got.mm(got) - at::eye(256)).abs().max().item<double>() == 0.0);
   CHECK_EQ(drawtest::max_abs(draw::hadamard(256, at::kCUDA), want.to(at::kCUDA)), 0.0);
 
-  CHECK_THROWS_AS((draw::hadamard(200, at::kCPU)), std::runtime_error);
-  CHECK_THROWS_AS((draw::hadamard(2, at::kCPU)), std::runtime_error);
+  CHECK_THROWS_AS((draw::hadamard(200, drawtest::Dev(at::Device(at::kCPU)))), std::runtime_error);
+  CHECK_THROWS_AS((draw::hadamard(2, drawtest::Dev(at::Device(at::kCPU)))), std::runtime_error);
 }
 
 TEST_CASE("rotate_act matches _rotate_activation bit for bit") {
   const auto &f = quant_fixture();
   at::Tensor x = drawtest::A(f.load("x_bf16"));
   at::Tensor want = drawtest::A(f.load("x_rot_bf16"));
-  at::Tensor h = draw::hadamard(256, at::kCPU, at::kBFloat16);
+  at::Tensor h = draw::hadamard(256, at::Device(at::kCPU), at::kBFloat16);
   at::Tensor got = draw::rotate_act(x, h);
   CHECK(sizes(got) == sizes(want));
   CHECK_EQ(drawtest::dtype_str(got.scalar_type()), drawtest::dtype_str(at::kBFloat16));
@@ -127,7 +128,7 @@ TEST_CASE("QuantLinear::forward matches eager int8_linear") {
   if (at::cuda::is_available()) {
     draw::QuantLinear lc = drawtest::QL(layer.w.to(draw::kCUDA), layer.w_scale.to(draw::kCUDA),
                                     256, draw::QuantMode::INT8_MM);
-    at::Tensor got_cuda = drawtest::forward(lc, x.to(at::kCUDA)).to(at::kCPU);
+    at::Tensor got_cuda = drawtest::forward(lc, x.to(at::kCUDA)).cpu();
     // The int32 GEMM accumulation is exact on every route (cuBLASLt, _int_mm, CPU), so
     // after the identical bf16 rescale all routes agree bit for bit with the CPU path.
     CHECK(drawtest::rel_err(got_cuda, drawtest::A(f.load("y_cuda_bf16")), 1e-3) <= 3e-2);
@@ -150,7 +151,7 @@ TEST_CASE("int8_gemm_lt is bit-identical to int8_mm everywhere") {
 
   if (at::cuda::is_available()) {
     // m = 100 is not a multiple of 32, which is the shape at::_int_mm itself refuses.
-    at::Tensor got = draw::int8_gemm_lt(q.to(at::kCUDA), w.to(at::kCUDA)).to(at::kCPU);
+    at::Tensor got = draw::int8_gemm_lt(q.to(at::kCUDA), w.to(at::kCUDA)).cpu();
     CHECK(sizes(got) == std::vector<int64_t>({100, 256}));
     CHECK(at::equal(got, want));
 
@@ -415,7 +416,7 @@ TEST_CASE("int8_mm pads to the cuBLASLt alignment and crops back") {
 
   if (at::cuda::is_available()) {
     // M=100 is not a multiple of 32: the CUDA path pads to 128 rows of zeros and crops.
-    at::Tensor cuda = draw::int8_mm(q.to(at::kCUDA), wT.to(at::kCUDA)).to(at::kCPU);
+    at::Tensor cuda = draw::int8_mm(q.to(at::kCUDA), wT.to(at::kCUDA)).cpu();
     CHECK(sizes(cuda) == std::vector<int64_t>({100, 256}));
     CHECK(at::equal(cuda, cpu));
   }
@@ -1594,11 +1595,18 @@ TEST_CASE("elt_addcmul is bitwise at::addcmul at the gate/residual shapes") {
                       .cuda()
                       .contiguous();
   CHECK(at::equal(draw::elt_addcmul(xs, ys, gs), at::addcmul(xs, ys, gs)));
-  // Out of the claimed regime (fp32) -> the ATen fallback, same values.
+  // Out of the claimed regime (fp32) -> the closing round has no fallback arm;
+  // an unclaimed form must throw rather than silently ride ATen.
   at::Tensor xf = elt_randn({2, 5, 64}, at::kFloat).cuda().contiguous();
   at::Tensor yf = elt_randn({2, 5, 64}, at::kFloat).cuda().contiguous();
   at::Tensor gf = elt_randn({2, 1, 64}, at::kFloat).cuda().contiguous();
-  CHECK(at::equal(draw::elt_addcmul(xf, yf, gf), at::addcmul(xf, yf, gf)));
+  bool threw = false;
+  try {
+    (void)draw::elt_addcmul(xf, yf, gf);
+  } catch (const std::exception &) {
+    threw = true;
+  }
+  CHECK(threw);
 }
 
 TEST_CASE("elt_silu and elt_silu_mul are bitwise the ATen chains") {
@@ -1735,37 +1743,9 @@ TEST_CASE("the elementwise route counters pin the paths and the DRAW_OPS_ELEM ha
   CHECK_EQ(after.mul_scalar - before.mul_scalar, 1);
   CHECK_EQ(after.clamp - before.clamp, 1);
   CHECK_EQ(after.where - before.where, 1);
-  CHECK_EQ(after.fallback - before.fallback, 0);
 
-  // The escape hatch: every wrapper routes to the ATen op (which the earlier cases
-  // proved bitwise identical), nothing lands in the direct counters.
-  ::setenv("DRAW_OPS_ELEM", "0", 1);
-  auto before_off = draw::elt_route_stats();
-  CHECK(at::equal(draw::elt_addcmul(x, y, g), at::addcmul(x, y, g)));
-  CHECK(at::equal(draw::elt_silu(x), at::silu(x)));
-  CHECK(at::equal(draw::elt_silu_mul(x, y), at::silu(x).mul_(y)));
-  CHECK(at::equal(draw::elt_gelu_tanh(x), at::gelu(x, "tanh")));
-  CHECK(at::equal(draw::elt_tanh(x), x.tanh()));
-  CHECK(at::equal(draw::elt_add(x, y), x + y));
-  CHECK(at::equal(draw::elt_sub_f32(xf, xf), xf - xf));
-  CHECK(at::equal(draw::elt_mul_f32(xf, xf), xf * xf));
-  CHECK(at::equal(draw::elt_div_f32(xf, xf), xf / xf));
-  CHECK(at::equal(draw::elt_mul_scalar_f32(xf, 2.5), xf * 2.5));
-  CHECK(at::equal(draw::elt_where(mask, g, y), at::where(mask, g.expand_as(y), y)));
-  const auto after_off = draw::elt_route_stats();
-  ::setenv("DRAW_OPS_ELEM", "1", 1);
-  CHECK_EQ(after_off.addcmul - before_off.addcmul, 0);
-  CHECK_EQ(after_off.silu - before_off.silu, 0);
-  CHECK_EQ(after_off.silu_mul - before_off.silu_mul, 0);
-  CHECK_EQ(after_off.gelu - before_off.gelu, 0);
-  CHECK_EQ(after_off.tanh - before_off.tanh, 0);
-  CHECK_EQ(after_off.add - before_off.add, 0);
-  CHECK_EQ(after_off.sub - before_off.sub, 0);
-  CHECK_EQ(after_off.mul - before_off.mul, 0);
-  CHECK_EQ(after_off.div - before_off.div, 0);
-  CHECK_EQ(after_off.mul_scalar - before_off.mul_scalar, 0);
-  CHECK_EQ(after_off.where - before_off.where, 0);
-  CHECK_GT(after_off.fallback - before_off.fallback, 10);
+  // The closing round: no escape hatch and no fallback arm - the wrappers are
+  // the own kernels, and the cases above are the bitwise A/B proof.
 }
 
 // ---------------------------------------------------------------------------

@@ -30,24 +30,20 @@ constexpr float kStd[64] = {
 
 }  // namespace
 
-at::Tensor QwenImage21Latent::mean(at::Device device, at::ScalarType dtype) {
-  return at::from_blob(const_cast<float *>(kMean), {1, channels, 1, 1},
-                       at::TensorOptions().dtype(at::kFloat))
-      .to(at::TensorOptions().device(device).dtype(dtype));
+Tensor QwenImage21Latent::mean(Device device, DType dtype) {
+  return from_rodata(kMean, {1, channels, 1, 1}, DType::Float).to(device, dtype);
 }
 
-at::Tensor QwenImage21Latent::std(at::Device device, at::ScalarType dtype) {
-  return at::from_blob(const_cast<float *>(kStd), {1, channels, 1, 1},
-                       at::TensorOptions().dtype(at::kFloat))
-      .to(at::TensorOptions().device(device).dtype(dtype));
+Tensor QwenImage21Latent::std(Device device, DType dtype) {
+  return from_rodata(kStd, {1, channels, 1, 1}, DType::Float).to(device, dtype);
 }
 
-at::Tensor QwenImage21Latent::process_in(const at::Tensor &latent) {
+Tensor QwenImage21Latent::process_in(const Tensor &latent) {
   return (latent - mean(latent.device(), latent.scalar_type())) /
          std(latent.device(), latent.scalar_type());
 }
 
-at::Tensor QwenImage21Latent::process_out(const at::Tensor &latent) {
+Tensor QwenImage21Latent::process_out(const Tensor &latent) {
   return latent * std(latent.device(), latent.scalar_type()) +
          mean(latent.device(), latent.scalar_type());
 }

@@ -1,5 +1,4 @@
 #include "pipeline.h"
-#include "compat.h"
 #include "create.h"
 #include "tensor.h"
 #include "upsample.h"
@@ -39,17 +38,17 @@ double ms_since(std::chrono::steady_clock::time_point t) {
  *  / Z_FILTERED / memLevel 9 fed row by row, split into 64 KiB IDAT chunks. Byte-equality
  *  with PIL is the whole point: the acceptance gate is md5 equality against the python
  *  fixtures, so no stb writer here. */
-std::vector<uint8_t> encode_png(const at::Tensor &img01) {
+std::vector<uint8_t> encode_png(const Tensor &img01) {
   return encode_png(img01, 6, /*truncate=*/false, {});
 }
 
-std::vector<uint8_t> encode_png(const at::Tensor &img01, int compress_level, bool truncate,
+std::vector<uint8_t> encode_png(const Tensor &img01, int compress_level, bool truncate,
                                 const std::vector<std::pair<std::string, std::string>> &text) {
-  return core::encode_png(compat::from_aten(img01), compress_level, truncate, text);
+  return core::encode_png(img01, compress_level, truncate, text);
 }
 
-at::Tensor flux3_lanczos(const at::Tensor &samples, int64_t width, int64_t height) {
-  return compat::to_aten(core::flux3_lanczos(compat::from_aten(samples), width, height));
+Tensor flux3_lanczos(const Tensor &samples, int64_t width, int64_t height) {
+  return core::flux3_lanczos(samples, width, height);
 }
 
 std::string weights_root(const std::string &models_dir) {
@@ -59,7 +58,7 @@ std::string weights_root(const std::string &models_dir) {
   return models_dir + "/models";
 }
 
-Pipeline::Pipeline(std::string models_dir, const std::string &tokenizer_dir, at::Device device,
+Pipeline::Pipeline(std::string models_dir, const std::string &tokenizer_dir, Device device,
                    std::string model)
     : models_dir_(std::move(models_dir)), tokenizer_dir_(tokenizer_dir),
       model_(std::move(model)), device_(device), tok_(tokenizer_dir) {
@@ -112,14 +111,14 @@ void Pipeline::enter(Stage stage) {
         cfg.hidden = 2560;
         cfg.intermediate = 9728;
         cfg.key_prefix = "model.language_model.";
-        te_ = std::make_unique<Qwen3VL8B>(cfg, compat::from_aten_device(device_), *te_file_);
+        te_ = std::make_unique<Qwen3VL8B>(cfg, device_, *te_file_);
       } else {
-        te_ = std::make_unique<Qwen3VL8B>(TEConfig{}, compat::from_aten_device(device_), *te_file_);
+        te_ = std::make_unique<Qwen3VL8B>(TEConfig{}, device_, *te_file_);
       }
       break;
     case Stage::DIT:
       if (flux3) {
-        flux3_dit_ = std::make_unique<Flux3DiT>(Flux3Config{}, compat::from_aten_device(device_), *dit_file_);
+        flux3_dit_ = std::make_unique<Flux3DiT>(Flux3Config{}, device_, *dit_file_);
       } else if (model_ == "hidream-o1") {
         o1_dit_ = std::make_unique<HiDreamO1DiT>(O1Config{}, device_, *dit_file_);
       } else {
@@ -128,7 +127,7 @@ void Pipeline::enter(Stage stage) {
       break;
     case Stage::VAE:
       if (flux3) {
-        flux2_vae_ = std::make_unique<Flux2VAE>(compat::from_aten_device(device_), *vae_file_);
+        flux2_vae_ = std::make_unique<Flux2VAE>(device_, *vae_file_);
       } else {
         vae_ = std::make_unique<VAE>(VAEConfig{}, device_, *vae_file_);
       }
@@ -174,14 +173,14 @@ GenResult Pipeline::generate(const SampleParams &params) {
   // and every other size is rejected until a lanczos resize exists here.
   std::vector<int32_t> pos_ids, neg_ids;
   std::vector<int> slots;
-  at::Tensor ctx_pos, ctx_neg, ref_latent_raw, grid;
+  Tensor ctx_pos, ctx_neg, ref_latent_raw, grid;
   // DRAW_DUMP_STEPS=<dir> captures the reference conditioning (pixels, raw VAE mu,
   // contexts) and every sampler forward's (x, sigma, context, out) for cross-run
   // alignment against the python sampler's own captures.
   const char *dump_steps = std::getenv("DRAW_DUMP_STEPS");
   int forward_index = 0;
   if (has_ref) {
-    at::Tensor ref_rgb = compat::to_aten(params.ref_image);
+    Tensor ref_rgb = params.ref_image;
     const int64_t h = ref_rgb.size(1), w = ref_rgb.size(2);
     const auto [rw, rh] = ref_target_size(w, h);
     if (rw != w || rh != h) {
@@ -205,42 +204,42 @@ GenResult Pipeline::generate(const SampleParams &params) {
       };
       TEImageInput in;
       in.start = span(pos_ids);
-      in.grid = compat::from_aten(grid);
-      in.merged = compat::from_aten(vout.merged);
-      for (auto &d : vout.deepstack) in.deepstack.push_back(compat::from_aten(d));
+      in.grid = grid;
+      in.merged = vout.merged;
+      for (auto &d : vout.deepstack) in.deepstack.push_back(d);
       const int64_t merged = vout.merged.size(0);
       auto [pos_out, neg_out] = te_->encode_pair(pos_ids, neg_ids, {}, {}, &in, &in);
       TEContext p = te_slice_context_with_images(pos_out.hidden, pos_ids, {{in.start, merged}});
       TEContext n = te_slice_context_with_images(neg_out.hidden, neg_ids, {{span(neg_ids), merged}});
       if (p.slots != n.slots) throw std::runtime_error("pos/neg image slots diverged");
       slots = p.slots;
-      ctx_pos = compat::to_aten(p.context);
-      ctx_neg = compat::to_aten(n.context);
+      ctx_pos = p.context;
+      ctx_neg = n.context;
     }
     // vae.encode(s) on the same resized pixels (nodes_qwen.py:173): RGB grows an opaque
     // alpha channel inside encode; process_latent_in lands right before the DiT sees it.
-    at::Tensor pixels = ref_rgb.permute({0, 3, 1, 2}).to(device_);
-    pixels = draw::create_pad(pixels, {0, 0, 0, 0, 0, static_cast<int64_t>(4) - pixels.size(1)}, 1.0);
+    Tensor pixels = ref_rgb.permute({0, 3, 1, 2}).to(device_);
+    pixels = constant_pad_nd(pixels, {0, 0, 0, 0, 0, static_cast<int64_t>(4) - pixels.size(1)}, 1.0);
     pixels = pixels * 2.0 - 1.0;
     VAE enc_vae(VAEConfig{}, device_, *vae_file_);
     // sd.py:1418 upcasts the encoder's output to vae_output_dtype (fp32) before it can
     // reach process_latent_in; keeping the encoder's bf16 would drag the norm tables and
     // every intermediate through bf16 rounding and move each processed element by an ulp.
-    ref_latent_raw = enc_vae.encode(pixels).to(at::kFloat);
+    ref_latent_raw = enc_vae.encode(pixels).to(DType::Float);
     if (dump_steps != nullptr) {
       std::map<std::string, Tensor> ref_dump;
-      ref_dump.emplace("pixels", compat::from_aten(pixels.cpu()));
-      ref_dump.emplace("mu", compat::from_aten(ref_latent_raw.cpu()));
-      ref_dump.emplace("ctx_pos", compat::from_aten(ctx_pos.cpu()));
-      ref_dump.emplace("ctx_neg", compat::from_aten(ctx_neg.cpu()));
+      ref_dump.emplace("pixels", pixels.cpu());
+      ref_dump.emplace("mu", ref_latent_raw.cpu());
+      ref_dump.emplace("ctx_pos", ctx_pos.cpu());
+      ref_dump.emplace("ctx_neg", ctx_neg.cpu());
       save_safetensors(std::string(dump_steps) + "/ref_stage.safetensors", ref_dump);
     }
   } else {
     pos_ids = tokenize_prompt(tok_, params.prompt);
     neg_ids = tokenize_prompt(tok_, params.negative);
     auto [pos_out, neg_out] = te_->encode_pair(pos_ids, neg_ids);
-    ctx_pos = compat::to_aten(te_slice_context(pos_out.hidden, pos_ids));
-    ctx_neg = compat::to_aten(te_slice_context(neg_out.hidden, neg_ids));
+    ctx_pos = te_slice_context(pos_out.hidden, pos_ids);
+    ctx_neg = te_slice_context(neg_out.hidden, neg_ids);
   }
   res.te_ms = ms_since(t0);
   // DiT + sampling phase. The DiT build (6.9 GB copy + WT transpose) is part of this
@@ -249,14 +248,14 @@ GenResult Pipeline::generate(const SampleParams &params) {
   enter(Stage::DIT);  // builds the DiT: the 6.9 GB copy + WT transpose happen here
   // denoise=1 starts at sigma_max=1.0 with the raw noise (samplers.py:1223 skips the
   // empty-latent shift), so sampling runs in the VAE's own latent space (D1).
-  at::Tensor noise =
-      compat::to_aten(make_noise(params.seed, IntArrayRef(std::vector<int64_t>{1, 64, lh, lw})))
+  Tensor noise =
+      make_noise(params.seed, IntArrayRef(std::vector<int64_t>{1, 64, lh, lw}))
           .to(device_);
   const std::vector<double> sigmas = simple_sigmas(0.69, params.steps);
   // model_base.py:2633-2637: extra_conds runs process_latent_in on each reference; the
   // diffusion model consumes it cast like everything else.
-  std::vector<at::Tensor> ref_latents;
-  if (has_ref) ref_latents.push_back(QwenImage21Latent::process_in(ref_latent_raw).to(at::kBFloat16));
+  std::vector<Tensor> ref_latents;
+  if (has_ref) ref_latents.push_back(QwenImage21Latent::process_in(ref_latent_raw).to(DType::BFloat16));
   // One prefix-KV slot per CFG branch (model_base.py's current_patcher keeps one PoseBranchCache
   // slot per distinct conditioning for the sampling run): the contexts are distinct
   // allocations that live through generate(), so the data pointer tells the branches
@@ -265,50 +264,46 @@ GenResult Pipeline::generate(const SampleParams &params) {
   // The sampler's denoise closure is draw::-typed; the qwen DiT stays on the ATen
   // types until the family moves, so the boundary borrows zero-copy both ways.
   auto denoise = [&](const Tensor &x, double sigma, const Tensor &ctx) {
-    at::Tensor t = draw::create_tensor(
-        {sigma}, at::TensorOptions().dtype(compat::to_aten_dtype(x.scalar_type()))
-                     .device(compat::to_aten_device(x.device())));
-    at::Tensor xa = compat::to_aten(x);
-    at::Tensor ca = compat::to_aten(ctx);
+    Tensor t = tensor(std::vector<float>{static_cast<float>(sigma)},
+                      TensorOptions().dtype_(x.scalar_type()).device_(x.device()));
+    Tensor xa = x;
+    Tensor ca = ctx;
     PrefixKV &cache =
         ca.const_data_ptr() == ctx_pos.const_data_ptr() ? pos_cache : neg_cache;
-    at::Tensor out = dit_->forward(xa.to(at::kBFloat16), t,
-                                   ca.to(at::kBFloat16), ref_latents,
-                                   slots, &cache);
+    Tensor out = dit_->forward(xa.to(DType::BFloat16), t, ca.to(DType::BFloat16),
+                               ref_latents, slots, &cache);
     if (dump_steps != nullptr) {
       const std::string tag = std::to_string(forward_index);
       std::map<std::string, Tensor> tensors;
-      tensors.emplace("x", compat::from_aten(xa.cpu()));
-      tensors.emplace("t", compat::from_aten(t.cpu()));
-      tensors.emplace("ctx", compat::from_aten(compat::to_aten(ctx).cpu()));
-      tensors.emplace("out", compat::from_aten(out.cpu()));
-      if (!ref_latents.empty()) tensors.emplace("ref", compat::from_aten(ref_latents[0].cpu()));
+      tensors.emplace("x", xa.cpu());
+      tensors.emplace("t", t.cpu());
+      tensors.emplace("ctx", ctx.cpu());
+      tensors.emplace("out", out.cpu());
+      if (!ref_latents.empty()) tensors.emplace("ref", ref_latents[0].cpu());
       tensors.emplace("slots",
-                      tensor(slots, TensorOptions().dtype_(DType::Int)));
+                      tensor(std::vector<int32_t>(slots.begin(), slots.end()),
+                             TensorOptions().dtype_(DType::Int)));
       save_safetensors(std::string(dump_steps) + "/fwd_" + tag + ".safetensors", tensors);
     }
     forward_index++;
-    return compat::from_aten(xa - out.to(at::kFloat) * sigma);  // CONST.calculate_denoised
+    return xa - out.to(DType::Float) * sigma;  // CONST.calculate_denoised
   };
-  res.latent_raw = sample(denoise,
-                          compat::from_aten(ctx_pos), compat::from_aten(ctx_neg),
-                          compat::from_aten(noise), sigmas, params.cfg);
+  res.latent_raw = sample(denoise, ctx_pos, ctx_neg, noise, sigmas, params.cfg);
   // The creation-family profile must print while the CUDA context is alive; the
   // process-exit destructor runs after ATen teardown and loses the event times.
   if (std::getenv("DRAW_PROFILE") != nullptr) draw::create_profile_dump();
   if (dump_steps != nullptr) {
     std::map<std::string, Tensor> latent_dump;
-    latent_dump.emplace("latent_raw", compat::from_aten(compat::to_aten(res.latent_raw).cpu()));
+    latent_dump.emplace("latent_raw", res.latent_raw.cpu());
     save_safetensors(std::string(dump_steps) + "/latent_raw.safetensors", latent_dump);
   }
   res.latent =
-      compat::from_aten(QwenImage21Latent::process_out(compat::to_aten(res.latent_raw)));
+      QwenImage21Latent::process_out(res.latent_raw);
   res.sample_ms = ms_since(t0);
   // VAE phase.
   t0 = std::chrono::steady_clock::now();
   enter(Stage::VAE);
-  at::Tensor img =
-      vae_->decode(compat::to_aten(res.latent)).to(at::kFloat).cpu();
+  Tensor img = vae_->decode(res.latent).to(DType::Float).cpu();
   res.vae_ms = ms_since(t0);
   release_all();
   img = img.add_(1.0).div_(2.0).clamp_(0.0, 1.0);  // sd.py:513 process_output, in place

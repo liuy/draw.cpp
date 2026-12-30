@@ -119,6 +119,14 @@ class IntArrayRef {
   const int64_t *begin() const { return data_; }
   const int64_t *end() const { return data_ + n_; }  // NOLINT(modernize-return-braced-init-list)
   std::vector<int64_t> vec() const { return {data_, data_ + n_}; }
+  bool operator==(const IntArrayRef &o) const {
+    if (n_ != o.n_) return false;
+    for (size_t i = 0; i < n_; i++) {
+      if (data_[i] != o.data_[i]) return false;
+    }
+    return true;
+  }
+  bool operator!=(const IntArrayRef &o) const { return !(*this == o); }
 
  private:
   std::shared_ptr<void> store_;  // keeps braced-list storage alive
@@ -326,8 +334,20 @@ class Tensor {
   Tensor() = default;
   Tensor(const Tensor &) = default;
   Tensor(Tensor &&) = default;
-  Tensor &operator=(const Tensor &) = default;
-  Tensor &operator=(Tensor &&) = default;
+  // ATen TensorBody.h's ref-qualified pair: an lvalue assignment rebinds the
+  // handle; an rvalue assignment (a temporary view - `out.slice(...) = v`)
+  // writes through the view via copy_, the idiom the model files use for
+  // their in-place row splices.
+  Tensor &operator=(const Tensor &) & = default;
+  Tensor &operator=(Tensor &&) & = default;
+  Tensor &operator=(const Tensor &rhs) && {
+    copy_(rhs);
+    return *this;
+  }
+  Tensor &operator=(Tensor &&rhs) && {
+    copy_(rhs);
+    return *this;
+  }
 
   // -- metadata -------------------------------------------------------------
   bool defined() const { return storage_ != nullptr; }
@@ -481,7 +501,9 @@ class Tensor {
   }
   Tensor clamp(double lo, double hi) const { return be().clamp(*this, lo, hi); }
   Tensor clamp_min(double lo) const { return be().clamp_min(*this, lo); }
+  Tensor clamp_max(double hi) const { return be().clamp(*this, std::nullopt, hi); }
   Tensor eq(double v) const { return be().eq_s(*this, v); }
+  Tensor operator==(double v) const { return eq(v); }
   Tensor operator+(const Tensor &o) const { return add(o); }
   Tensor operator+(double v) const { return add(v); }
   Tensor operator-(const Tensor &o) const { return sub(o); }
@@ -795,6 +817,16 @@ Tensor zero_centered_rms(const Tensor &x, const Tensor &w, double eps);
 Tensor rms_norm_fp32(const Tensor &x, const Tensor &w, double eps);
 Tensor vae_rms_norm(const Tensor &x, const Tensor &gamma, double dim);
 
+/** CUDA graph capture pool protocol (the ATen CUDAGraph walk): begin routes
+ *  allocations made on `capture_stream` into the private pool during capture;
+ *  end closes the scope; mark flips the allocator's capture state; release
+ *  returns the pool id once every capture using it is destroyed. */
+using MempoolId = std::pair<uint64_t, uint64_t>;
+void graph_pool_begin(Device device, const MempoolId &pool, void *capture_stream);
+void graph_pool_end(Device device, const MempoolId &pool);
+void graph_pool_mark_capture_begin(Device device);
+void graph_pool_release(Device device, const MempoolId &pool);
+
 // Streams / pool (the fence protocol and the phase-boundary drain; opaque
 // handles, the CUDA interpretation lives in the backend).
 inline void *current_stream() { return tb().current_stream(); }
@@ -819,6 +851,7 @@ const AllocatorStats &allocator_stats();
  *  stats live behind the backend; this crosses the layer boundary). */
 long fenced_reuse_guards();
 std::atomic<long> &fenced_reuse_guards_counter();
+Tensor from_rodata(const void *data, const IntArrayRef &sizes, DType dtype);
 std::vector<int64_t> contiguous_strides(const IntArrayRef& sizes);
 std::vector<int64_t> channels_last_strides(const IntArrayRef& sizes);
 

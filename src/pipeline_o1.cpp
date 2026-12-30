@@ -26,11 +26,11 @@ double ms_since(std::chrono::steady_clock::time_point t) {
 
 }  // namespace
 
-at::Tensor o1_pixels(const at::Tensor &latent_raw) {
+Tensor o1_pixels(const Tensor &latent_raw) {
   // VAE.decode (sd.py:1424-1466) on the identity PixelspaceConversionVAE: per-batch
   // .to(vae_dtype) on the vae_device, identity decode, .to(output_device, fp32, copy),
   // then sd.py:540's process_output. The bf16 leg is the load-bearing rounding.
-  at::Tensor img = latent_raw.cpu().to(at::kBFloat16).to(at::kFloat);
+  Tensor img = latent_raw.cpu().to(DType::BFloat16).to(DType::Float);
   return img.add_(1.0).div_(2.0).clamp_(0.0, 1.0);
 }
 
@@ -43,8 +43,8 @@ int64_t py_round(double v) { return static_cast<int64_t>(std::nearbyint(v)); }
 // pre-halving loop, the four round/floor candidates, the bicubic leg, and the
 // center-crop mirror the reference one for one; at the anchor's exactly-4MP ref it all
 // degenerates to the identity (torch proved same-size bicubic bit-exact).
-at::Tensor o1_resize_tensor(const at::Tensor &img_t, int64_t image_size, int64_t m) {
-  at::Tensor t = img_t;
+Tensor o1_resize_tensor(const Tensor &img_t, int64_t image_size, int64_t m) {
+  Tensor t = img_t;
   while (std::min(t.size(-2), t.size(-1)) >= 2 * image_size) {
     t = draw::pool_avg2d(t, {2, 2}, {2, 2});
   }
@@ -97,7 +97,7 @@ std::pair<int64_t, int64_t> o1_cond_dims(int64_t max_size, double ratio) {
 
 }  // namespace
 
-O1Ref o1_prepare_ref(const at::Tensor &ref_image, at::Device device) {
+O1Ref o1_prepare_ref(const Tensor &ref_image, Device device) {
   // The official edit subgraph: ImageScaleToTotalPixels(lanczos, 4.0MP, steps 1) feeds
   // GetImageSize -> floor(a/32)*32 -> EmptyHiDreamO1LatentImage, while
   // HiDreamO1ReferenceImages rides the RAW decoded image - so only the scale MATH
@@ -124,22 +124,22 @@ O1Ref o1_prepare_ref(const at::Tensor &ref_image, at::Device device) {
 
   // prepare_ref_images (conditioning.py:42-58): clamp -> CHW fp32, the 32-patch stream
   // through resize_tensor at ref_max_size(max target dim, 1).
-  at::Tensor t = ref_image.select(0, 0).clamp(0.0, 1.0).permute({2, 0, 1}).unsqueeze(0)
+  Tensor t = ref_image.select(0, 0).clamp(0.0, 1.0).permute({2, 0, 1}).unsqueeze(0)
                     .contiguous()
-                    .to(at::kFloat);
+                    .to(DType::Float);
   const int64_t max_size = std::max(out.target_w, out.target_h);
   t = o1_resize_tensor(t, max_size, 32);
-  at::Tensor t_norm = (t.squeeze(0) - 0.5) / 0.5;
+  Tensor t_norm = (t.squeeze(0) - 0.5) / 0.5;
   out.ref_hp = t_norm.size(-2) / 32;
   out.ref_wp = t_norm.size(-1) / 32;
-  at::Tensor patches =
+  Tensor patches =
       t_norm.reshape({3, out.ref_hp, 32, out.ref_wp, 32})
           .permute({1, 3, 0, 2, 4})
           .reshape({out.ref_hp * out.ref_wp, int64_t{3} * 32 * 32});
   // The conds' cast to the inference dtype rounds both ref streams through bf16 before
   // the model boundary (calc_cond's dtype conversion), so that single cast is what the
   // tower and the x_embedder see.
-  out.patches = patches.unsqueeze(0).to(device).to(at::kBFloat16);
+  out.patches = patches.unsqueeze(0).to(device, DType::BFloat16);
 
   // The ViT leg (conditioning.py:60-82): 384px aspect fit, lanczos, then the Qwen2-VL
   // preprocessing (which for an already 32-aligned input skips its own bilinear leg).
@@ -147,9 +147,9 @@ O1Ref o1_prepare_ref(const at::Tensor &ref_image, at::Device device) {
   vcfg.deepstack_indexes = {};
   auto [cond_w, cond_h] = o1_cond_dims(
       384, static_cast<double>(t.size(-1)) / static_cast<double>(t.size(-2)));
-  at::Tensor t_v = flux3_lanczos(t, std::max<int64_t>(cond_w, 32), std::max<int64_t>(cond_h, 32));
+  Tensor t_v = flux3_lanczos(t, std::max<int64_t>(cond_w, 32), std::max<int64_t>(cond_h, 32));
   auto [pv, grid] = vision_preprocess(t_v.permute({0, 2, 3, 1}), vcfg, 0, 1000000000000LL);
-  out.pixel_values = pv.to(device).to(at::kBFloat16);
+  out.pixel_values = pv.to(device, DType::BFloat16);
   out.grid = grid.to(device);
   out.vit_gh = grid[0][1].item<int64_t>() / 2;
   out.vit_gw = grid[0][2].item<int64_t>() / 2;
@@ -182,7 +182,7 @@ GenResult Pipeline::generate_o1(const SampleParams &params) {
   // tower forward once the DiT stage is loaded (its output is constant across steps).
   auto t0 = std::chrono::steady_clock::now();
   O1Ref ref;
-  if (has_ref) ref = o1_prepare_ref(compat::to_aten(params.ref_image), device_);
+  if (has_ref) ref = o1_prepare_ref(params.ref_image, device_);
   std::vector<int32_t> tokens = has_ref ? o1_tokenize_ref(tok_, params.prompt, ref.vit_tokens)
                                         : o1_tokenize(tok_, params.prompt);
   const int64_t txt_len = static_cast<int64_t>(tokens.size());
@@ -192,36 +192,32 @@ GenResult Pipeline::generate_o1(const SampleParams &params) {
   // (ModelSamplingDiscreteFlow shift 3.0 / ModelNoiseScale 7.6 / SamplerLCM clip 2.5),
   // the prefix-KV cache riding one cold + 27 hot forwards.
   enter(Stage::DIT);
-  at::Tensor position_ids = compat::to_aten(
+  Tensor position_ids =
       has_ref ? o1_position_ids_ref(txt_len, ref.vit_gh, ref.vit_gw, H / 32, W / 32,
-                                    ref.ref_hp, ref.ref_wp, compat::from_aten_device(device_))
-              : o1_position_ids(txt_len, H / 32, W / 32, compat::from_aten_device(device_)));
-  at::Tensor image_embeds;
+                                    ref.ref_hp, ref.ref_wp, device_)
+              : o1_position_ids(txt_len, H / 32, W / 32, device_);
+  Tensor image_embeds;
   if (has_ref) image_embeds = o1_dit_->vision_embeds(ref.pixel_values, ref.grid);
   // t2i's conditioning is a tokenizer-only stub (no phase to time); i2i's carries the
   // ref chain plus the ViT tower, worth a line of its own.
   if (has_ref) res.te_ms = ms_since(t0);
   t0 = std::chrono::steady_clock::now();
-  at::Tensor noise =
-      compat::to_aten(make_noise(params.seed, IntArrayRef(std::vector<int64_t>{1, 3, H, W})))
-          .to(device_);
+  Tensor noise =
+      make_noise(params.seed, IntArrayRef(std::vector<int64_t>{1, 3, H, W})).to(device_);
   const std::vector<double> sigmas = normal_sigmas(3.0, params.steps);
   O1Cache cache;
   const auto denoise = [&](const Tensor &x, double sigma) {
     // _apply_model feeds the timestep sigma*1000 (a CUDA mul.Scalar) while
     // calculate_denoised rescales by sigma itself; the two conversions stay separate -
     // tensor({sigma*1000}) would round differently.
-    at::Tensor ts = draw::create_tensor(
-        {sigma}, at::TensorOptions().dtype(compat::to_aten_dtype(x.scalar_type()))
-                     .device(compat::to_aten_device(x.device())));
-    at::Tensor t = ts.mul(1000.0);
-    at::Tensor out = o1_dit_->forward(compat::to_aten(x).to(at::kBFloat16), t, tokens,
-                                      position_ids, txt_len - 1, &cache, ref.patches,
-                                      image_embeds);
-    return compat::from_aten(compat::to_aten(x) - out.to(at::kFloat) * ts.view({1, 1, 1, 1}));
+    Tensor ts = tensor(std::vector<float>{static_cast<float>(sigma)},
+                       TensorOptions().dtype_(x.scalar_type()).device_(x.device()));
+    Tensor t = ts.mul(1000.0);
+    Tensor out = o1_dit_->forward(x.to(DType::BFloat16), t, tokens, position_ids, txt_len - 1,
+                                  &cache, ref.patches, image_embeds);
+    return x - out.to(DType::Float) * ts.view({1, 1, 1, 1});
   };
-  res.latent_raw = sample_lcm(denoise, compat::from_aten(noise), sigmas, params.seed, 7.6, 2.5,
-                              compat::from_aten_device(device_));
+  res.latent_raw = sample_lcm(denoise, noise, sigmas, params.seed, 7.6, 2.5, device_);
   // HiDreamO1Pixel.process_out is identity: the sampler state IS the [-1,1] pixel latent.
   res.latent = res.latent_raw;
   res.sample_ms = ms_since(t0);
@@ -229,7 +225,7 @@ GenResult Pipeline::generate_o1(const SampleParams &params) {
   // The decode phase is the CPU-only bf16->fp32 detour plus [0,1] mapping; PNG encode
   // happens after it, outside the timing, like every family.
   auto t1 = std::chrono::steady_clock::now();
-  at::Tensor img = o1_pixels(compat::to_aten(res.latent_raw));
+  Tensor img = o1_pixels(res.latent_raw);
   res.vae_ms = ms_since(t1);
   res.png = encode_png(img, 4, /*truncate=*/true, params.png_text);
   return res;

@@ -345,6 +345,10 @@ template <typename T>
 struct Vec4 {
   T val[4];
 };
+template <typename T>
+struct Vec8 {
+  T val[8];
+};
 
 template <typename T, int N>
 struct VecTrait;
@@ -359,6 +363,10 @@ struct VecTrait<T, 2> {
 template <typename T>
 struct VecTrait<T, 4> {
   using type = Vec4<T>;
+};
+template <typename T>
+struct VecTrait<T, 8> {
+  using type = Vec8<T>;
 };
 
 // memory::load_vector<offset>(data, idx): reads the idx-th N-wide vector.
@@ -388,6 +396,9 @@ struct ReduceOp {
   int *semaphores;
   int noutputs;
   int64_t element_stride;
+  // Row length in elements for the multi-row Norm form (row pitch decoding);
+  // unused (0) for the Fastest layout and the single-row Norm callers.
+  int64_t row_elems;
 
   template <int N>
   struct arg_vec_t {
@@ -395,11 +406,20 @@ struct ReduceOp {
   };
 
   // Byte offset of an output element's input row. Fastest: the row begins at
-  // output_idx * num_inputs elements; Norm: at output_idx elements.
+  // output_idx * num_inputs elements; single-row Norm: at output_idx elements;
+  // multi-row Norm ([rows, C, M] input, (rows*M) outputs): output_idx splits
+  // into (row, column) at the [C, M] slab pitch - per-row accumulation order
+  // and the config are identical to the single-row form.
   __device__ int64_t byte_row_start(int output_idx) const {
-    return element_stride == 1
-               ? static_cast<int64_t>(output_idx) * config.num_inputs * sizeof(scalar_t)
-               : static_cast<int64_t>(output_idx) * sizeof(scalar_t);
+    if (element_stride == 1) {
+      return static_cast<int64_t>(output_idx) * config.num_inputs * sizeof(scalar_t);
+    }
+    if (row_elems > 0 && config.num_outputs > row_elems) {
+      const int64_t row = output_idx / row_elems;
+      const int64_t col = output_idx % row_elems;
+      return (row * config.num_inputs * row_elems + col) * sizeof(scalar_t);
+    }
+    return static_cast<int64_t>(output_idx) * sizeof(scalar_t);
   }
 
   template <int output_vec_size>
@@ -799,7 +819,8 @@ __global__ void reduce_kernel(ReduceOp<scalar_t, arg_t, out_t, OPS, vt0, input_v
 template <typename scalar_t, typename arg_t, typename out_t, typename OPS, int vt0,
           int input_vec_size>
 void launch(const ReduceConfig &config, const void *src, char *dst0, char *dst1,
-            int64_t element_stride, int noutputs, OPS ops, cudaStream_t stream) {
+            int64_t element_stride, int noutputs, OPS ops, cudaStream_t stream,
+            int64_t row_elems = 0) {
   char *cta_buf = nullptr;
   int *semaphores = nullptr;
   const int64_t gmem = config.global_memory_size();
@@ -814,7 +835,7 @@ void launch(const ReduceConfig &config, const void *src, char *dst0, char *dst1,
 
   ReduceOp<scalar_t, arg_t, out_t, OPS, vt0, input_vec_size> red{
       ops, config, static_cast<const char *>(src), {dst0, dst1}, cta_buf, semaphores, noutputs,
-      element_stride};
+      element_stride, row_elems};
 
   const dim3 block = config.block();
   const dim3 grid = config.grid();
@@ -911,3 +932,40 @@ void draw_reduce_argmin_f32(const void *in, void *out_i64, int64_t n, cudaStream
 }
 
 }  // extern "C"
+
+// MeanOps (SharedReduceOps.h): acc + value in fp32, project = acc * factor -
+// the factor folds num_output/numel so a dim reduction divides by the reduce
+// length exactly the way ATen's mean_kernel_impl does (ReduceMomentKernel.cu).
+struct MeanOpsF {
+  float factor;
+  __device__ float ident() const { return 0; }
+  __device__ float reduce(float acc, float data) const { return acc + data; }
+  __device__ float combine(float a, float b) const { return a + b; }
+  __device__ void project(float acc, float *res0, float *) const { *res0 = acc * factor; }
+  __device__ float warp_shfl_down(float acc, int offset) const {
+    return warp_shfl_down_f(acc, offset);
+  }
+};
+
+struct MeanOpsBF16 {
+  float factor;
+  __device__ float ident() const { return 0; }
+  __device__ float reduce(float acc, __nv_bfloat16 data) const {
+    return acc + __bfloat162float(data);
+  }
+  __device__ float combine(float a, float b) const { return a + b; }
+  __device__ void project(float acc, float *res0, float *) const { *res0 = acc * factor; }
+  __device__ float warp_shfl_down(float acc, int offset) const {
+    return warp_shfl_down_f(acc, offset);
+  }
+};
+
+// at::mean over dim 0 of the [C, M] strided view (the avg_down form): bf16 in
+// and out, the ATen bf16 instantiation uses vt0=4 with input_vec_size=8.
+void draw_reduce_mean_strided(const void *in, void *out, int64_t C, int64_t M,
+                              int64_t row_stride_elems, int64_t rows, cudaStream_t stream) {
+  ReduceConfig config = set_reduce_config<4>(4, M * rows, C, Layout::Norm);
+  MeanOpsBF16 ops{static_cast<float>(1.0 / static_cast<double>(C))};
+  launch<__nv_bfloat16, float, uint16_t, MeanOpsBF16, 4, 8>(
+      config, in, static_cast<char *>(out), nullptr, row_stride_elems, 1, ops, stream, M);
+}

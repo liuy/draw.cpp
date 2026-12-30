@@ -22,8 +22,23 @@ void copy_into(Tensor &dst, const Tensor &src);
 /** at::to(x, options): returns x itself when nothing changes (to_will_alias). */
 Tensor to_copy(const Tensor &x, std::optional<Device> device, std::optional<DType> dtype);
 
+/** The elementwise-family output allocation: ATen's empty_like(Preserve) walk -
+ *  a dense non-overlapping input keeps its own strides (a transposed view
+ *  gets a transposed-strided output), else infer_dense_strides. Stride-
+ *  sensitive downstream ops (the SDPA math reduction order) see the layout
+ *  the ATen reference would have produced. */
+Tensor ew_out_like(const Tensor &x);
+
 /** at::clone(x[, memory_format]): always materializes. */
 Tensor clone_copy(const Tensor &x, std::optional<MemoryFormat> mf);
+
+/** at::index_put_(self[{idx}, :] = src) along dim 0 (fp32 CUDA rows, unique
+ *  indices - the O1 ViT embed scatter; one byte move per row). */
+void index_put_rows(Tensor &self, const Tensor &idx, const Tensor &src);
+
+/** at::repeat(x, sizes): the tile gather over the expanded view (stride-0
+ *  dims) - a pure byte move, so the copy_nd gather is bitwise ATen. */
+Tensor repeat_tile(const Tensor &x, const IntArrayRef &sizes);
 
 /** at::fill_(x, v) / at::zero_(x). */
 void fill_copy(Tensor &x, double v);

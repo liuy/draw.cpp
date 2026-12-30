@@ -52,7 +52,7 @@ TEST_CASE("hidream-o1 end to end reproduces the anchor PNG bytes") {
   // The anchor PNG carries SaveImage's tEXt prompt chunk; the gate is byte equality
   // over the whole file.
   p.png_text = {{"prompt", prompt_meta}};
-  draw::Pipeline pipeline(MODELS_DIR, TOK_DIR, at::kCUDA, "hidream-o1");
+  draw::Pipeline pipeline(MODELS_DIR, TOK_DIR, draw::kCUDA, "hidream-o1");
   const auto t0 = std::chrono::steady_clock::now();
   const draw::GenResult r = pipeline.generate(p);
   const double wall_ms = std::chrono::duration<double, std::milli>(
@@ -97,7 +97,7 @@ TEST_CASE("hidream-o1 i2i end to end reproduces the edit-mode anchor PNG bytes")
   p.seed = 7;
   p.ref_image = draw::load_png_rgb(REF_IMAGE);
   p.png_text = {{"prompt", prompt_meta}};
-  draw::Pipeline pipeline(MODELS_DIR, TOK_DIR, at::kCUDA, "hidream-o1");
+  draw::Pipeline pipeline(MODELS_DIR, TOK_DIR, draw::kCUDA, "hidream-o1");
   const auto t0 = std::chrono::steady_clock::now();
   const draw::GenResult r = pipeline.generate(p);
   const double wall_ms = std::chrono::duration<double, std::milli>(

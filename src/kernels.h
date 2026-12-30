@@ -10,7 +10,9 @@
 /** Byte-array kernel parameter for the creation family: per-dim sizes / byte
  *  strides (max 8 dims), passed by value through the launch signature. */
 struct CreateArr8 {
-  int64_t v[8];
+  // 16 slots: the permuted 9-D vision preprocess reshape materializes through
+  // the gather with all nine dims live.
+  int64_t v[16];
 };
 
 extern "C" {
@@ -283,6 +285,16 @@ void draw_reduce_norm2(const void *in, void *out, int elem_size, int64_t C, int6
                        int64_t row_stride_elems, cudaStream_t stream);
 
 /** Exact order-free reductions: bool -> int64 count, fp32 first-min argmin. */
+/** at::mean(dim) over dim 0 of a [C, M] strided bf16 view (avg_down's block
+ *  mean): fp32 accumulation, project = acc * (1/C), one bf16 round. */
+/** self[0, idx[j], :] = src[0, j, :] over unique j (the O1 ViT scatter). */
+void draw_index_put_rows(void *self, const void *idx, const void *src, int64_t n, int64_t hidden,
+                         cudaStream_t stream);
+/** The dtype-free form: elem_bytes = sizeof the row element (4 = fp32, 2 = bf16). */
+void draw_index_put_rows_eb(void *self, const void *idx, const void *src, int64_t n, int64_t hidden,
+                            int elem_bytes, cudaStream_t stream);
+void draw_reduce_mean_strided(const void *in, void *out, int64_t C, int64_t M,
+                              int64_t row_stride_elems, int64_t rows, cudaStream_t stream);
 void draw_reduce_sum_bool(const void *in, void *out_i64, int64_t n, cudaStream_t stream);
 void draw_reduce_argmin_f32(const void *in, void *out_i64, int64_t n, cudaStream_t stream);
 
@@ -294,6 +306,58 @@ void draw_copy_cast_nd(const void *src, const int64_t *src_strides_bytes, void *
                        const int64_t *dst_strides_bytes, const int64_t *sizes, int ndim,
                        int src_elem, int dst_elem, int64_t total, int src_dtype, int dst_dtype,
                        cudaStream_t stream);
+
+/** Consolidated dtype-dispatch wrappers (elem_size 2 = bf16, 4 = fp32). */
+void draw_elt_silu(const void *in, void *out, int64_t n, int elem_size, cudaStream_t stream);
+void draw_elt_silu_mul(const void *g, const void *u, void *out, int64_t n, int elem_size,
+                       cudaStream_t stream);
+void draw_elt_gelu(const void *in, void *out, int64_t n, int tanh, int elem_size,
+                   cudaStream_t stream);
+void draw_elt_tanh(const void *in, void *out, int64_t n, cudaStream_t stream);
+void draw_elt_add(const void *a, const void *b, void *out, int64_t n, int elem_size,
+                  cudaStream_t stream);
+void draw_elt_add_code(const void *a, const void *b, void *out, int64_t n, int code,
+                       cudaStream_t stream);
+void draw_elt_where(const void *mask, const void *a, const void *b, void *out, int64_t bn,
+                    int64_t rows, int64_t d, cudaStream_t stream);
+
+/** The elementwise extension (closing round): elem_size 4 = fp32, 2 = bf16
+ *  (opmath fp32, one round). Unary op codes: cos/sin/exp/sqrt/rsqrt/abs/neg/
+ *  round/floor = 0..8. Scalar op codes: add/sub/mul/div/rsub/clamp_min/
+ *  clamp_max/eq = 0..7 (eq writes uint8 0/1). Both are pure per-element
+ *  formulas over dense buffers - in-place calls pass out == in. */
+void draw_elt_unary(const void *in, void *out, int64_t n, int op, int elem_size,
+                    cudaStream_t stream);
+void draw_elt_scalar(const void *in, void *out, int64_t n, double s, int op, int elem_size,
+                     cudaStream_t stream);
+
+/** kitchen_gn's normalize fold: out[i] = fma(t1[i], t2[i/hw], self[i/hw]) over
+ *  a dense fp32 (BT,C,H,W) as t1; the addend self and t2 ride (BT,C,1,1) -
+ *  at::addcmul(shift_bc, y_dense, scale_bc), the ATen addcmul value=1
+ *  single-rounding FMA branch. */
+void draw_addcmul_bc_f32(const void *self, const void *t1, const void *t2, void *out,
+                         int64_t total, int64_t chw, int64_t hw, cudaStream_t stream);
+/** out[i] = a[i] * b[i % c] over a dense fp32 (BT,C). */
+void draw_mul_col_bc_f32(const void *a, const void *b, void *out, int64_t total, int64_t c,
+                         cudaStream_t stream);
+/** out[i*m+j] = a[i]*b[j] over dense fp32 - at::outer's mul. */
+void draw_mul_outer_f32(const void *a, const void *b, void *out, int64_t n, int64_t m,
+                        cudaStream_t stream);
+/** dtype-dispatched elementwise (code: 4=f32, 8=bf16, 9=f16): unary ops
+ *  0..8 = cos/sin/exp/sqrt/rsqrt/abs/neg/round/floor; scalar ops 0..7 =
+ *  add/sub/mul/div/rsub/clamp_min/clamp_max/eq; binary 0..3 = add/sub/mul/div
+ *  with da/db in {1, n}. */
+void draw_ew_unary(const void *in, void *out, int64_t n, int op, int code, cudaStream_t stream);
+void draw_ew_scalar(const void *in, void *out, int64_t n, double s, int op, int code,
+                    cudaStream_t stream);
+void draw_ew_binary(const void *a, const void *b, void *out, int64_t n, int64_t da, int64_t db,
+                    int op, int code, cudaStream_t stream);
+/** out[i] = a[i] * b[i / spatial] - the (B,C,1...,1) gamma broadcast. */
+void draw_ew_binary_gamma(const void *a, const void *b, void *out, int64_t n, int64_t b_numel,
+                          int64_t spatial, int op, int code, cudaStream_t stream);
+/** self[0, idx[j], :] += src[0, j, :] over unique j (fp32, dim-1 scatter). */
+void draw_index_add_rows(void *self, const void *idx, const void *src, int64_t n, int64_t hidden,
+                         cudaStream_t stream);
 
 
 

@@ -56,6 +56,15 @@ at::TensorOptions mkopts(DType dtype, Device device) {
 
 at::IntArrayRef aref(const IntArrayRef &v) { return {v.data(), v.size()}; }
 
+/** Binary-op claims want both sides CUDA: a 0-dim CPU operand rides a device
+ *  copy (ATen's wrapped-scalar promotion is the same byte move). */
+Tensor to_cuda_operand(const Tensor &t, const Tensor &other) {
+  if (t.is_cpu() && t.numel() == 1 && other.is_cuda()) {
+    return t.to(t.options().device_(other.device()));
+  }
+  return t;
+}
+
 long pool_device_allocs() {
   long total = 0;
   if (!draw::cudapool::get()->initialized()) return total;
@@ -95,6 +104,8 @@ c10::DataPtr pool_allocate(int64_t nbytes) {
     return draw::cudapool::get()->allocate(static_cast<size_t>(nbytes));
   }
 }
+
+void index_add_rows(Tensor &self, const Tensor &idx, const Tensor &src);
 
 struct BackendState {
   std::mutex mu;  // serializes lazy init and the stats counters
@@ -167,144 +178,334 @@ class CUDABackend final : public TensorBackend {
   int64_t item_int64(const Tensor &x) override { return item_as_int64(x); }
   float item_float(const Tensor &x) override { return item_as_float(x); }
 
-  // -- elementwise ---------------------------------------------------------
+  // -- elementwise ----------------------------------------------------------
+  // CPU tensors keep the exact ATen walk (the CPU chains - the contract tests
+  // and the tokenizer-side tables - were bitwise-pinned under ATen's vectorized
+  // CPU kernels; the closing round's own kernels cover the CUDA paths).
+#define DRAW_CPU_ELEMENTWISE(name, expr)                                                  \
+  if (x.is_cpu()) {                                                                       \
+    return compat::from_aten(expr);                                                       \
+  }
   Tensor silu(const Tensor &x) override {
-    return compat::from_aten(::draw::elt_silu(compat::to_aten(x)));
+    DRAW_CPU_ELEMENTWISE(silu, at::silu(compat::to_aten(x)));
+    if (x.is_cuda() && x.is_contiguous() &&
+        (x.scalar_type() == DType::Float || x.scalar_type() == DType::BFloat16)) {
+      return fam::silu(x);
+    }
+    return compat::from_aten(at::silu(compat::to_aten(x)));
   }
   Tensor silu_mul(const Tensor &g, const Tensor &u) override {
-    return compat::from_aten(::draw::elt_silu_mul(compat::to_aten(g), compat::to_aten(u)));
+    if (g.is_cpu()) return compat::from_aten(at::silu(compat::to_aten(g)) * compat::to_aten(u));
+    return fam::silu_mul(g, u);
   }
   Tensor gelu_erf(const Tensor &x) override {
-    return compat::from_aten(::draw::elt_gelu_erf(compat::to_aten(x)));
+    DRAW_CPU_ELEMENTWISE(gelu, at::gelu(compat::to_aten(x)));
+    if (x.is_cuda() && x.is_contiguous() &&
+        (x.scalar_type() == DType::Float || x.scalar_type() == DType::BFloat16)) {
+      return fam::gelu_erf(x);
+    }
+    return compat::from_aten(at::gelu(compat::to_aten(x)));
   }
   Tensor gelu_tanh(const Tensor &x) override {
-    return compat::from_aten(::draw::elt_gelu_tanh(compat::to_aten(x)));
+    DRAW_CPU_ELEMENTWISE(gelu_tanh, at::gelu(compat::to_aten(x), "tanh"));
+    if (x.is_cuda() && x.is_contiguous() &&
+        (x.scalar_type() == DType::Float || x.scalar_type() == DType::BFloat16)) {
+      return fam::gelu_tanh(x);
+    }
+    return compat::from_aten(at::gelu(compat::to_aten(x), "tanh"));
   }
   Tensor tanh(const Tensor &x) override {
-    return compat::from_aten(::draw::elt_tanh(compat::to_aten(x)));
+    DRAW_CPU_ELEMENTWISE(tanh, at::tanh(compat::to_aten(x)));
+    if (x.is_cuda() && x.is_contiguous() &&
+        (x.scalar_type() == DType::Float || x.scalar_type() == DType::BFloat16)) {
+      return fam::tanh(x);
+    }
+    return compat::from_aten(at::tanh(compat::to_aten(x)));
   }
   Tensor cos(const Tensor &x) override {
-    return compat::from_aten(at::cos(compat::to_aten(x)));
+    DRAW_CPU_ELEMENTWISE(cos, at::cos(compat::to_aten(x)));
+    return fam::unary(x, fam::UOp::Cos);
   }
   Tensor sin(const Tensor &x) override {
-    return compat::from_aten(at::sin(compat::to_aten(x)));
+    DRAW_CPU_ELEMENTWISE(sin, at::sin(compat::to_aten(x)));
+    return fam::unary(x, fam::UOp::Sin);
   }
   Tensor exp(const Tensor &x) override {
-    return compat::from_aten(at::exp(compat::to_aten(x)));
+    DRAW_CPU_ELEMENTWISE(exp, at::exp(compat::to_aten(x)));
+    return fam::unary(x, fam::UOp::Exp);
   }
   Tensor sqrt(const Tensor &x) override {
-    return compat::from_aten(at::sqrt(compat::to_aten(x)));
+    DRAW_CPU_ELEMENTWISE(sqrt, at::sqrt(compat::to_aten(x)));
+    return fam::unary(x, fam::UOp::Sqrt);
   }
   Tensor rsqrt(const Tensor &x) override {
-    return compat::from_aten(at::rsqrt(compat::to_aten(x)));
+    DRAW_CPU_ELEMENTWISE(rsqrt, at::rsqrt(compat::to_aten(x)));
+    return fam::unary(x, fam::UOp::Rsqrt);
   }
   Tensor abs(const Tensor &x) override {
-    return compat::from_aten(at::abs(compat::to_aten(x)));
+    DRAW_CPU_ELEMENTWISE(abs, at::abs(compat::to_aten(x)));
+    return fam::unary(x, fam::UOp::Abs);
   }
   Tensor neg(const Tensor &x) override {
-    return compat::from_aten(at::neg(compat::to_aten(x)));
+    DRAW_CPU_ELEMENTWISE(neg, at::neg(compat::to_aten(x)));
+    return fam::unary(x, fam::UOp::Neg);
   }
   Tensor round(const Tensor &x) override {
-    return compat::from_aten(at::round(compat::to_aten(x)));
+    DRAW_CPU_ELEMENTWISE(round, at::round(compat::to_aten(x)));
+    return fam::unary(x, fam::UOp::Round);
   }
   Tensor floor(const Tensor &x) override {
-    return compat::from_aten(at::floor(compat::to_aten(x)));
+    DRAW_CPU_ELEMENTWISE(floor, at::floor(compat::to_aten(x)));
+    return fam::unary(x, fam::UOp::Floor);
   }
+#undef DRAW_CPU_ELEMENTWISE
   Tensor pow_tt(const Tensor &base, const Tensor &e) override {
-    return compat::from_aten(at::pow(compat::to_aten(base), compat::to_aten(e)));
+    if (base.is_cpu() && e.is_cpu()) {
+      return compat::from_aten(at::pow(compat::to_aten(base), compat::to_aten(e)));
+    }
+    if (base.is_cuda() && e.is_cuda() && base.is_contiguous() && e.is_contiguous() &&
+        base.numel() == 1 && base.scalar_type() == DType::Float &&
+        e.scalar_type() == DType::Float) {
+      // The scalar-base pow rides the kernel's base argument - fetch the 0-dim
+      // value host-side first (a device pointer cannot be read here).
+      const float bv = item_as_float(base);
+      Tensor out = this->empty(e.sizes(), e.scalar_type(), e.device(), std::nullopt);
+      draw_ew_scalar(e.const_data_ptr(), out.data_ptr(), e.numel(), bv, 10, 4,
+                     static_cast<cudaStream_t>(current_stream()));
+      return out;
+    }
+    throw std::runtime_error("pow(tensor, tensor): unsupported form (claimed: fp32 CPU/CUDA 0-dim)");
   }
   Tensor pow_st(double base, const Tensor &e) override {
-    return compat::from_aten(at::pow(base, compat::to_aten(e)));
+    // The rope table's theta^scale: production keeps this a per-element powf
+    // walk; CUDA rides the same formula through the generic scalar kernel.
+    if (e.is_cpu()) {
+      return compat::from_aten(at::pow(base, compat::to_aten(e)));
+    }
+    if (e.is_cuda() && e.is_contiguous() &&
+        (e.scalar_type() == DType::Float || e.scalar_type() == DType::Double)) {
+      Tensor out = this->empty(e.sizes(), e.scalar_type(), e.device(), std::nullopt);
+      draw_ew_scalar(e.const_data_ptr(), out.data_ptr(), e.numel(), base, 10,
+                     e.scalar_type() == DType::Double ? 6 : 4,
+                     static_cast<cudaStream_t>(current_stream()));
+      return out;
+    }
+    throw std::runtime_error("pow(scalar, tensor): unsupported form (claimed: fp32/f64 CPU/CUDA)");
   }
   Tensor add(const Tensor &a, const Tensor &b) override {
-    return compat::from_aten(::draw::elt_add(compat::to_aten(a), compat::to_aten(b)));
+    if (a.is_cpu()) return compat::from_aten(compat::to_aten(a) + compat::to_aten(b));
+    if (a.is_cuda() && b.is_cuda() && a.is_contiguous() && b.is_contiguous() &&
+        a.scalar_type() == b.scalar_type() &&
+        (a.numel() == b.numel() || b.numel() == 1)) {
+      return fam::add(a, b);
+    }
+    return compat::from_aten(compat::to_aten(a) + compat::to_aten(b));
   }
+  // Non-fp CUDA dtypes (the int index tensors of the vision interpolate walk)
+  // keep the ATen walk: their semantics are exact integer arithmetic, no
+  // rounding contract to replicate.
   Tensor add_s(const Tensor &a, double b) override {
-    return compat::from_aten(compat::to_aten(a) + b);
+    if (!a.is_cpu() && a.scalar_type() != DType::Float && a.scalar_type() != DType::BFloat16 &&
+        a.scalar_type() != DType::Half) {
+      return compat::from_aten(compat::to_aten(a) + b);
+    }
+    if (a.is_cpu()) return compat::from_aten(compat::to_aten(a) + b);
+    return fam::scalar_op(a, b, fam::SOp::Add);
   }
   Tensor sub(const Tensor &a, const Tensor &b) override {
-    return compat::from_aten(::draw::elt_sub_f32(compat::to_aten(a), compat::to_aten(b)));
+    if (a.is_cpu()) return compat::from_aten(compat::to_aten(a) - compat::to_aten(b));
+    if (a.is_cuda() && b.is_cuda() && a.is_contiguous() && b.is_contiguous() &&
+        a.scalar_type() == b.scalar_type() &&
+        (a.numel() == b.numel() || b.numel() == 1)) {
+      return fam::sub_t(a, b);
+    }
+    return compat::from_aten(compat::to_aten(a) - compat::to_aten(b));
   }
   Tensor sub_s(const Tensor &a, double b) override {
-    return compat::from_aten(compat::to_aten(a) - b);
+    if (!a.is_cpu() && a.scalar_type() != DType::Float && a.scalar_type() != DType::BFloat16 &&
+        a.scalar_type() != DType::Half) {
+      return compat::from_aten(compat::to_aten(a) - b);
+    }
+    if (a.is_cpu()) return compat::from_aten(compat::to_aten(a) - b);
+    return fam::scalar_op(a, b, fam::SOp::Sub);
   }
   Tensor rsub_s(const Tensor &a, double b) override {
-    return compat::from_aten(at::rsub(compat::to_aten(a), b));
+    if (!a.is_cpu() && a.scalar_type() != DType::Float && a.scalar_type() != DType::BFloat16 &&
+        a.scalar_type() != DType::Half) {
+      return compat::from_aten(at::rsub(compat::to_aten(a), b));
+    }
+    if (a.is_cpu()) return compat::from_aten(at::rsub(compat::to_aten(a), b));
+    return fam::scalar_op(a, b, fam::SOp::Rsub);
   }
   Tensor mul(const Tensor &a, const Tensor &b) override {
-    return compat::from_aten(::draw::elt_mul_f32(compat::to_aten(a), compat::to_aten(b)));
+    if (a.is_cpu() && b.is_cpu()) {
+      return compat::from_aten(compat::to_aten(a) * compat::to_aten(b));
+    }
+    const Tensor ca = to_cuda_operand(a, b), cb = to_cuda_operand(b, a);
+    if (ca.is_cuda() && cb.is_cuda() && ca.is_contiguous() && cb.is_contiguous() &&
+        ca.scalar_type() == cb.scalar_type() &&
+        (ca.numel() == cb.numel() || cb.numel() == 1)) {
+      return fam::mul_t(ca, cb);
+    }
+    return compat::from_aten(compat::to_aten(a) * compat::to_aten(b));
   }
   Tensor mul_s(const Tensor &a, double b) override {
-    return compat::from_aten(::draw::elt_mul_scalar_f32(compat::to_aten(a), b));
+    if (!a.is_cpu() && a.scalar_type() != DType::Float && a.scalar_type() != DType::BFloat16 &&
+        a.scalar_type() != DType::Half) {
+      return compat::from_aten(compat::to_aten(a) * b);
+    }
+    if (a.is_cpu()) return compat::from_aten(compat::to_aten(a) * b);
+    return fam::scalar_op(a, b, fam::SOp::Mul);
   }
   Tensor div(const Tensor &a, const Tensor &b) override {
-    return compat::from_aten(::draw::elt_div_f32(compat::to_aten(a), compat::to_aten(b)));
+    if (a.is_cpu() && b.is_cpu()) {
+      return compat::from_aten(compat::to_aten(a) / compat::to_aten(b));
+    }
+    if (a.is_cuda() && b.is_cuda() && a.is_contiguous() && b.is_contiguous() &&
+        a.scalar_type() == b.scalar_type() &&
+        (b.numel() == 1 || b.numel() == a.numel() ||
+         (a.dim() == b.dim() && b.size(1) == 1))) {
+      return fam::div_t(a, b);
+    }
+    return compat::from_aten(compat::to_aten(a) / compat::to_aten(b));
   }
   Tensor div_s(const Tensor &a, double b) override {
-    return compat::from_aten(compat::to_aten(a) / b);
+    // div.Scalar wraps the scalar into a 0-dim tensor and redispatches
+    // (BinaryOps.cpp:888) - true division, never a reciprocal fold.
+    if (!a.is_cpu() && a.scalar_type() != DType::Float && a.scalar_type() != DType::BFloat16 &&
+        a.scalar_type() != DType::Half) {
+      return compat::from_aten(compat::to_aten(a) / b);
+    }
+    if (a.is_cpu()) return compat::from_aten(compat::to_aten(a) / b);
+    return fam::scalar_op(a, b, fam::SOp::Div);
   }
   Tensor rdiv_s(const Tensor &a, double b) override {
-    // ATen spells scalar/tensor as a wrapped 0-dim scalar over the tensor - the
-    // reciprocal fold the sigma tables rely on stays exactly that ATen walk.
-    at::Tensor scalar = at::scalar_tensor(b, compat::to_aten(a).options());
-    return compat::from_aten(scalar / compat::to_aten(a));
+    // scalar / tensor: ATen wraps the scalar (0-dim) and runs the broadcast div -
+    // a true division whose direction flips (the rope table's 1/omega).
+    if (a.is_cpu()) {
+      at::Tensor scalar = at::scalar_tensor(b, compat::to_aten(a).options());
+      return compat::from_aten(scalar / compat::to_aten(a));
+    }
+    if (a.is_cuda() && a.scalar_type() == DType::Double) {
+      Tensor out = fam::scalar_op(a, b, fam::SOp::Rdiv);
+      return a.dim() == 0 ? out.reshape({}) : out;
+    }
+    Tensor out = fam::scalar_op(a, b, fam::SOp::Rdiv);
+    return a.dim() == 0 ? out.reshape({}) : out;
   }
   Tensor addcmul(const Tensor &self, const Tensor &t1, const Tensor &t2) override {
-    return compat::from_aten(
-        ::draw::elt_addcmul(compat::to_aten(self), compat::to_aten(t1), compat::to_aten(t2)));
+    return fam::addcmul(self, t1, t2);
   }
   Tensor clamp(const Tensor &x, std::optional<double> lo, std::optional<double> hi) override {
-    at::Tensor a = compat::to_aten(x);
     if (lo.has_value()) {
-      a = a.clamp(*lo, hi.value_or(std::numeric_limits<double>::infinity()));
-    } else if (hi.has_value()) {
-      a = a.clamp_max(*hi);
+      const double top = hi.has_value() ? *hi : std::numeric_limits<double>::infinity();
+      // min(max(x, lo), hi) through the scalar kernel: clamp_min then clamp_max
+      // (the ATen two-scalar walk applies the same two min/max rounds).
+      Tensor t = fam::scalar_op(x, *lo, fam::SOp::ClampMin);
+      if (hi.has_value()) t = fam::scalar_op(t, top, fam::SOp::ClampMax);
+      return t;
     }
-    return compat::from_aten(a);
+    if (hi.has_value()) return fam::scalar_op(x, *hi, fam::SOp::ClampMax);
+    return x;
   }
   Tensor clamp_t(const Tensor &x, const Tensor &lo, const Tensor &hi) override {
-    return compat::from_aten(
-        ::draw::elt_clamp_f32(compat::to_aten(x), compat::to_aten(lo), compat::to_aten(hi)));
+    return fam::clamp_t(x, lo, hi);
   }
   Tensor clamp_min(const Tensor &x, double lo) override {
-    return compat::from_aten(at::clamp_min(compat::to_aten(x), lo));
+    if (!x.is_cpu() && x.scalar_type() != DType::Float && x.scalar_type() != DType::BFloat16 &&
+        x.scalar_type() != DType::Half) {
+      return compat::from_aten(compat::to_aten(x).clamp_min(lo));
+    }
+    if (x.is_cpu()) return compat::from_aten(compat::to_aten(x).clamp_min(lo));
+    return fam::scalar_op(x, lo, fam::SOp::ClampMin);
   }
   Tensor where(const Tensor &mask, const Tensor &a, const Tensor &b) override {
-    return compat::from_aten(
-        ::draw::elt_where(compat::to_aten(mask), compat::to_aten(a), compat::to_aten(b)));
+    return fam::where(mask, a, b);
   }
   Tensor eq_s(const Tensor &x, double v) override {
-    return compat::from_aten(compat::to_aten(x) == v);
+    if (!x.is_cpu() && x.scalar_type() != DType::Float && x.scalar_type() != DType::BFloat16 &&
+        x.scalar_type() != DType::Half) {
+      return compat::from_aten(compat::to_aten(x) == v);
+    }
+    if (x.is_cpu()) return compat::from_aten(compat::to_aten(x) == v);
+    return fam::scalar_op(x, v, fam::SOp::Eq);
   }
-
   // -- in-place (writes go through views onto the self storage) -------------
-  void add_(Tensor &self, const Tensor &o) override {
-    at::Tensor a = compat::to_aten(self);
-    ::draw::elt_add_into(a, compat::to_aten(o));
+  void add_(Tensor &self, const Tensor &o) override { fam::add_into(self, o); }
+  void add_s_(Tensor &self, double v) override {
+    if (self.is_cpu()) {
+      compat::to_aten(self).add_(v);
+      return;
+    }
+    fam::scalar_op_into(self, v, fam::SOp::Add);
   }
-  void add_s_(Tensor &self, double v) override { compat::to_aten(self).add_(v); }
-  void mul_s_(Tensor &self, double v) override { compat::to_aten(self).mul_(v); }
-  void div_s_(Tensor &self, double v) override { compat::to_aten(self).div_(v); }
+  void mul_s_(Tensor &self, double v) override {
+    if (self.is_cpu()) {
+      compat::to_aten(self).mul_(v);
+      return;
+    }
+    fam::mul_scalar_into(self, v);
+  }
+  void div_s_(Tensor &self, double v) override {
+    if (self.is_cpu()) {
+      compat::to_aten(self).div_(v);
+      return;
+    }
+    fam::div_scalar_into(self, v);
+  }
   void div_t_(Tensor &self, const Tensor &v) override {
-    compat::to_aten(self).div_(compat::to_aten(v));
+    if (self.is_cpu()) {
+      compat::to_aten(self).div_(compat::to_aten(v));
+      return;
+    }
+    fam::div_tensor_into(self, v);
   }
-  void round_(Tensor &self) override { compat::to_aten(self).round_(); }
+  void round_(Tensor &self) override {
+    if (self.is_cpu()) {
+      compat::to_aten(self).round_();
+      return;
+    }
+    Tensor r = fam::unary(self, fam::UOp::Round);
+    Tensor alias = self;
+    copy_into(alias, r);
+  }
   void clamp_s_(Tensor &self, double lo, double hi) override {
-    compat::to_aten(self).clamp_(lo, hi);
+    if (self.is_cpu()) {
+      compat::to_aten(self).clamp_(lo, hi);
+      return;
+    }
+    Tensor t = fam::scalar_op(self, lo, fam::SOp::ClampMin);
+    t = fam::scalar_op(t, hi, fam::SOp::ClampMax);
+    Tensor alias = self;
+    copy_into(alias, t);
   }
   void addcmul_(Tensor &self, const Tensor &t1, const Tensor &t2) override {
-    at::Tensor a = compat::to_aten(self);
-    ::draw::elt_addcmul_into(a, compat::to_aten(t1), compat::to_aten(t2));
+    if (!self.is_contiguous()) {
+      compat::to_aten(self).addcmul_(compat::to_aten(t1), compat::to_aten(t2));
+      return;
+    }
+    fam::addcmul_into(self, t1, t2);
   }
   void index_add_(Tensor &self, int64_t dim, const Tensor &idx, const Tensor &src) override {
-    compat::to_aten(self).index_add_(dim, compat::to_aten(idx), compat::to_aten(src));
+    // The TE deepstack injection: unique vision rows scatter into the hidden
+    // stream along dim 1; one contribution per output element, so any
+    // sequential order is exact.
+    if (dim != 1) throw std::runtime_error("index_add_: claimed dim 1 only");
+    Tensor out = self;
+    index_add_rows(out, idx, src);
   }
 
   // -- reductions ----------------------------------------------------------
   Tensor sum(const Tensor &x) override { return reduce_sum(x); }
   Tensor argmin(const Tensor &x) override { return reduce_argmin(x); }
   Tensor norm_l2(const Tensor &x, int64_t dim, bool keepdim) override {
-    if (dim == 1 && keepdim) return reduce_norm2_channels(x);
+    if (dim == 1 && keepdim) {
+      // Contiguous rides the ported reduction; the strip-narrowed encoder form
+      // keeps the ATen walk (its TensorIterator config differs on the narrowed
+      // strides, and the fixtures pin those bits).
+      if (x.is_contiguous()) return reduce_norm2_channels(x);
+      return compat::from_aten(compat::to_aten(x).norm(2, 1, true));
+    }
     throw std::runtime_error("norm_l2: unsupported form (claimed: norm(2, 1, keepdim) 5-D)");
   }
   Tensor std(const Tensor &x) override { return reduce_std(x); }
@@ -389,7 +590,7 @@ class CUDABackend final : public TensorBackend {
     return compat::from_aten(compat::to_aten(x).repeat_interleave(repeats, dim));
   }
   Tensor repeat(const Tensor &x, const IntArrayRef &sizes) override {
-    return compat::from_aten(compat::to_aten(x).repeat(aref(sizes)));
+    return repeat_tile(x, sizes);
   }
 
   // -- GEMM family ---------------------------------------------------------
@@ -548,6 +749,17 @@ CUDABackend *cuda_backend() {
   return &b;
 }
 
+void index_add_rows(Tensor &self, const Tensor &idx, const Tensor &src) {
+  const int64_t hidden = self.size(2);
+  if (self.dim() != 3 || self.size(0) != 1 || idx.dim() != 1 || src.numel() != idx.numel() * hidden ||
+      self.scalar_type() != DType::Float || !self.is_contiguous() || !src.is_contiguous() ||
+      !idx.is_contiguous()) {
+    throw std::runtime_error("index_add_: unsupported form (claimed: [1,S,H] fp32 CUDA rows)");
+  }
+  draw_index_add_rows(self.data_ptr(), idx.const_data_ptr(), src.const_data_ptr(),
+                      idx.numel(), hidden, static_cast<cudaStream_t>(current_stream()));
+}
+
 }  // namespace
 
 TensorBackend &tb() { return *cuda_backend(); }
@@ -556,6 +768,33 @@ TensorBackend &tb() { return *cuda_backend(); }
 // Storage foundation: the pool front end (verbatim from the pre-Tensor
 // tensor.cpp) plus the family allocation path.
 // ---------------------------------------------------------------------------
+
+/** The CUDA interpretation of the graph pool protocol: the filter matches the
+ *  one capture stream, mirroring ATen's captureIdMayInitCtx equality check. */
+void graph_pool_begin(Device device, const MempoolId &pool, void *capture_stream) {
+  pool_lazy_init();
+  const int dev = device.index >= 0 ? device.index : 0;
+  cudaStream_t stream = static_cast<cudaStream_t>(capture_stream);
+  draw::cudapool::get()->beginAllocateToPool(
+      static_cast<c10::DeviceIndex>(dev), pool,
+      [stream](cudaStream_t s) { return s == stream; });
+}
+
+void graph_pool_end(Device device, const MempoolId &pool) {
+  const int dev = device.index >= 0 ? device.index : 0;
+  draw::cudapool::get()->endAllocateToPool(static_cast<c10::DeviceIndex>(dev), pool);
+}
+
+void graph_pool_mark_capture_begin(Device device) {
+  const int dev = device.index >= 0 ? device.index : 0;
+  draw::cudapool::get()->markCaptureBegin(static_cast<c10::DeviceIndex>(dev));
+}
+
+void graph_pool_release(Device device, const MempoolId &pool) {
+  const int dev = device.index >= 0 ? device.index : 0;
+  draw::cudapool::get()->releasePool(static_cast<c10::DeviceIndex>(dev), pool);
+}
+
 
 Storage alloc_storage(int64_t nbytes, int device_index) {
   Storage s = std::make_shared<StorageImpl>();

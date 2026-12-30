@@ -18,6 +18,7 @@ namespace {
 // doctest's CHECK is a macro, so a braced initializer list with commas has to live
 // behind a function call rather than inline in the assertion.
 std::vector<int64_t> sizes(const at::Tensor &t) { return t.sizes().vec(); }
+std::vector<int64_t> sizes(const draw::Tensor &t) { return t.sizes().vec(); }
 
 }  // namespace
 
@@ -49,7 +50,7 @@ TEST_CASE("_int_mm runs on int8 and returns int32") {
 
   if (at::cuda::is_available()) {
     at::Tensor yc = at::_int_mm(a.to(at::kCUDA), b.to(at::kCUDA));
-    CHECK(at::equal(y, yc.to(at::kCPU)));
+    CHECK(at::equal(y, yc.cpu()));
   }
 }
 

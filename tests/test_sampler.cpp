@@ -18,6 +18,7 @@ using namespace drawtest;
 namespace {
 
 std::vector<int64_t> sizes(const at::Tensor &t) { return t.sizes().vec(); }
+std::vector<int64_t> sizes(const draw::Tensor &t) { return t.sizes().vec(); }
 
 const char *DIT_PATH = "/home/yliu/apps/ComfyUI/models/diffusion_models/"
                         "qwen_image_2.1_int8_convrot.safetensors";
@@ -139,12 +140,12 @@ TEST_CASE("cfg combines the two denoised predictions, and cfg 1.0 skips the nega
 
 TEST_CASE("the latent format normalizes and inverts exactly") {
   at::Tensor z = at::randn({1, 64, 8, 8}, at::kFloat);
-  at::Tensor back = draw::QwenImage21Latent::process_out(draw::QwenImage21Latent::process_in(z));
+  at::Tensor back = A(draw::QwenImage21Latent::process_out(draw::QwenImage21Latent::process_in(D(z))));
   CHECK(drawtest::rel_err(back, z, 1e-6) <= 1e-5);
 
   // The constants are per channel and match ComfyUI's first/last entries.
-  at::Tensor mean = draw::QwenImage21Latent::mean(at::kCPU, at::kFloat);
-  at::Tensor sd = draw::QwenImage21Latent::std(at::kCPU, at::kFloat);
+  at::Tensor mean = A(draw::QwenImage21Latent::mean(draw::kCPU, draw::DType::Float));
+  at::Tensor sd = A(draw::QwenImage21Latent::std(draw::kCPU, draw::DType::Float));
   CHECK(sizes(mean) == std::vector<int64_t>({1, 64, 1, 1}));
   CHECK(sizes(sd) == std::vector<int64_t>({1, 64, 1, 1}));
   CHECK_EQ(mean[0][0][0][0].item<float>(), 0.5126f);
@@ -158,7 +159,7 @@ TEST_CASE("the latent format normalizes and inverts exactly") {
   // it would move the start point, which is why that branch exists.
   at::Tensor zero = at::zeros({1, 64, 8, 8}, at::kFloat);
   CHECK_EQ(torch::count_nonzero(zero).item<int64_t>(), 0);
-  CHECK_NE(drawtest::max_abs(draw::QwenImage21Latent::process_in(zero), zero), 0.0);
+  CHECK_NE(drawtest::max_abs(A(draw::QwenImage21Latent::process_in(D(zero))), zero), 0.0);
 }
 
 namespace {
@@ -178,7 +179,7 @@ at::Tensor one_real_step(const std::string &latent_path, int64_t seed, double cf
 
   draw::SafeFile weights(DIT_PATH);
   draw::DiTConfig cfg_dit;
-  draw::DiT dit(cfg_dit, at::Device(at::kCUDA), weights);
+  draw::DiT dit(cfg_dit, drawtest::Dev(at::Device(at::kCUDA)), weights);
 
   at::Tensor noise = A(draw::make_noise(seed, {1, 64, 64, 64}));
   const std::vector<double> sigmas = draw::simple_sigmas(0.69, 1);
@@ -187,8 +188,8 @@ at::Tensor one_real_step(const std::string &latent_path, int64_t seed, double cf
   std::function<at::Tensor(const at::Tensor &, double, const at::Tensor &)> denoise = [&](const at::Tensor &x, double sigma, const at::Tensor &context) {
     calls++;
     at::Tensor t = at::tensor({sigma}, x.options());
-    at::Tensor out = dit.forward(x.to(at::kBFloat16).to(at::kCUDA), t.to(at::kCUDA),
-                                 context.to(at::kCUDA));
+    at::Tensor out = A(dit.forward(D(x.to(at::kBFloat16).to(at::kCUDA)), D(t.to(at::kCUDA)),
+                                   D(context.to(at::kCUDA))));
     // CONST.calculate_denoised on the fp32 x, exactly the way the plan's D1 spells it.
     return x - out.to(at::kFloat).cpu() * sigma;
   };

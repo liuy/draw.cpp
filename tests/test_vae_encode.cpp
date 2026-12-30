@@ -15,6 +15,7 @@ using namespace drawtest;
 
 namespace {
 std::vector<int64_t> sizes(const at::Tensor &t) { return t.sizes().vec(); }
+std::vector<int64_t> sizes(const draw::Tensor &t) { return t.sizes().vec(); }
 }  // namespace
 
 TEST_CASE("the VAE encoder reproduces the reference latent") {
@@ -27,7 +28,7 @@ TEST_CASE("the VAE encoder reproduces the reference latent") {
 
   draw::VAEConfig cfg;
   draw::SafeFile weights("/home/yliu/apps/ComfyUI/models/vae/qwen_image_2.1_vae_bf16.safetensors");
-  draw::VAE vae(cfg, at::Device(at::kCUDA), weights);
+  draw::VAE vae(cfg, drawtest::Dev(at::Device(at::kCUDA)), weights);
 
   // VAE.encode: HWC 0-1 -> CHW, RGB padded with opaque alpha, shifted to [-1, 1]
   // (sd.py:511-513 + the pad_channel_value=1.0 branch at sd.py:1150-1158).
@@ -35,7 +36,7 @@ TEST_CASE("the VAE encoder reproduces the reference latent") {
   pixels = at::constant_pad_nd(pixels, {0, 0, 0, 0, 0, cfg.image_channels - pixels.size(1)}, 1.0);
   pixels = pixels * 2.0 - 1.0;
 
-  at::Tensor mu = vae.encode(pixels);
+  at::Tensor mu = A(vae.encode(D(pixels)));
   REQUIRE(sizes(mu) == sizes(want));
   // The python reference is bit-reproducible (three independent reruns measured 0.0:
   // fixture vs fullref ref_latent, fresh python encode vs fixture, sampler run-to-run;
@@ -67,7 +68,7 @@ TEST_CASE("the staged encode matches the python hook dump stage by stage") {
 
   draw::VAEConfig cfg;
   draw::SafeFile weights("/home/yliu/apps/ComfyUI/models/vae/qwen_image_2.1_vae_bf16.safetensors");
-  draw::VAE vae(cfg, at::Device(at::kCUDA), weights);
+  draw::VAE vae(cfg, drawtest::Dev(at::Device(at::kCUDA)), weights);
   draw::SafeFile ref(ref_path);
 
   at::Tensor pixels = image_vl.permute({2, 0, 1}).unsqueeze(0).to(at::kCUDA);
@@ -101,7 +102,7 @@ TEST_CASE("the staged encode matches the python hook dump stage by stage") {
       bad++;
     }
   };
-  vae.encode(pixels, sink);
+  vae.encode(D(pixels), [&sink](const std::string &n, const draw::Tensor &t) { sink(n, A(t)); });
   for (const draw::SafeTensor &st : ref.tensors()) {
     // "ref_latent" is the fp32 pipeline-level capture; the rest must all fire.
     if (st.key == "ref_latent") continue;

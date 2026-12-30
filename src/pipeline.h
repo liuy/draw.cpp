@@ -38,20 +38,20 @@ std::pair<int64_t, int64_t> ref_target_size(int64_t width, int64_t height);
 /** SaveImage's PNG bytes: (1, C in {3, 4}, H, W) fp32 in [0, 1] -> an RGB(A) 8-bit PNG
  *  identical to PIL's (nodes.py rounding + PngImagePlugin/ZipEncode.c compression).
  *  Exported so the fixture tests can gate on md5 equality, not just SSIM. */
-std::vector<uint8_t> encode_png(const at::Tensor &img01);
+std::vector<uint8_t> encode_png(const Tensor &img01);
 
 /** The full SaveImage form: compress_level (SaveImage passes 4), truncate (the current
  *  nodes.py does 255*image -> clip -> astype(uint8), no round), and tEXt chunks (the
  *  prompt metadata PngInfo). The 1-arg call is the qwen21 fixture form (level 6, round,
  *  no text). */
-std::vector<uint8_t> encode_png(const at::Tensor &img01, int compress_level, bool truncate,
+std::vector<uint8_t> encode_png(const Tensor &img01, int compress_level, bool truncate,
                                 const std::vector<std::pair<std::string, std::string>> &text = {});
 
 /** comfy/utils.py:1131-1146's torch>=2.12 branch for 3-channel, no-alpha images: lanczos
  *  resampling runs on the CPU in float32 (aten's _upsample_lanczos2d_aa, the kernel
  *  torch.nn.functional.interpolate(mode="lanczos") dispatches to) and clamps to [0, 1].
  *  Shared by the flux3 reference chain and the O1 edit-mode ViT leg. */
-at::Tensor flux3_lanczos(const at::Tensor &samples, int64_t width, int64_t height);
+Tensor flux3_lanczos(const Tensor &samples, int64_t width, int64_t height);
 
 /** HiDream-O1's VAEDecode on the pixel-space checkpoint: the latent IS RGB in [-1,1]
  *  (HiDreamO1Pixel process_out is identity) and the "VAE" is the identity
@@ -59,7 +59,7 @@ at::Tensor flux3_lanczos(const at::Tensor &samples, int64_t width, int64_t heigh
  *  the [bf16, fp32] default, so vae_dtype picks bf16 on Ada and the pixels round
  *  through bf16 before landing back in fp32 for sd.py:540's (x+1)/2 clamp. Exported
  *  because that bf16 detour is load-bearing for the PNG md5 gate. */
-at::Tensor o1_pixels(const at::Tensor &latent_raw);
+Tensor o1_pixels(const Tensor &latent_raw);
 
 /** sampler.h's VaeDecodeMode from the --vae-decode word; throws listing the vocabulary. */
 VaeDecodeMode parse_vae_decode(const std::string &mode);
@@ -72,14 +72,14 @@ VaeDecodeMode parse_vae_decode(const std::string &mode);
  *  subgraph's single LoadImage slot the anchor renders. */
 struct O1Ref {
   int64_t target_w = 0, target_h = 0;  // floor32 of the scaled ref (EmptyHiDreamO1LatentImage)
-  at::Tensor patches;                  // (1, N, 3*32*32) bf16 CUDA, the ref pixel stream
-  at::Tensor pixel_values;             // (grid_h*grid_w, 1536) bf16 CUDA, the ViT input
-  at::Tensor grid;                     // (1, 3) long CUDA, row = (t, gh, gw) patch grid
+  Tensor patches;                  // (1, N, 3*32*32) bf16 CUDA, the ref pixel stream
+  Tensor pixel_values;             // (grid_h*grid_w, 1536) bf16 CUDA, the ViT input
+  Tensor grid;                     // (1, 3) long CUDA, row = (t, gh, gw) patch grid
   int64_t vit_gh = 0, vit_gw = 0;      // merged grid = grid / 2
   int64_t vit_tokens = 0;              // vit_gh * vit_gw image_pad rows per ref
   int64_t ref_hp = 0, ref_wp = 0;      // the 32-patch grid of the patch stream
 };
-O1Ref o1_prepare_ref(const at::Tensor &ref_image, at::Device device);
+O1Ref o1_prepare_ref(const Tensor &ref_image, Device device);
 
 // draw_core's sampler.h carries SampleParams and GenResult on the fat Tensor (same
 // namespace); the legacy pipelines consume them directly until the qwen/o1 families
@@ -98,7 +98,7 @@ O1Ref o1_prepare_ref(const at::Tensor &ref_image, at::Device device);
  * are fixed in this build (see AGENTS.md). */
 class Pipeline {
  public:
-     Pipeline(std::string models_dir, const std::string &tokenizer_dir, at::Device device,
+     Pipeline(std::string models_dir, const std::string &tokenizer_dir, Device device,
             std::string model = "qwen21");
 
      GenResult generate(const SampleParams &params);
@@ -113,7 +113,7 @@ class Pipeline {
   std::string models_dir_;
   std::string tokenizer_dir_;
   std::string model_;
-  at::Device device_;
+  Device device_;
   Qwen2Tokenizer tok_;
   // The mmaps stay for the page cache across generations; only the GPU components cycle.
   std::unique_ptr<SafeFile> te_file_, dit_file_, vae_file_;

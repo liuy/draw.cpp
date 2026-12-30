@@ -275,11 +275,66 @@ Tensor Tensor::view(const IntArrayRef &sizes) const {
   return out;
 }
 
+// ATen TensorUtils.cpp computeStride_impl verbatim: oldshape splits into
+// contiguous chunks (oldstride[i] == oldshape[i+1] * oldstride[i+1] closes a
+// chunk); newshape must split into the same chunk count with matching numel.
+// Returns nullopt when the reshape cannot be a view (at::reshape then
+// materializes through contiguous + view).
+static std::optional<std::vector<int64_t>> compute_view_strides(
+    const std::vector<int64_t> &oldshape, const std::vector<int64_t> &oldstride,
+    const std::vector<int64_t> &newshape) {
+  if (oldshape.empty()) return std::vector<int64_t>(newshape.size(), 1);
+  int64_t numel = 1;
+  for (const int64_t sz : oldshape) numel *= sz;
+  const bool zero_numel = numel == 0;
+  if (zero_numel && oldshape == newshape) return oldstride;
+  std::vector<int64_t> newstride(newshape.size());
+  if (zero_numel) {
+    for (int64_t view_d = static_cast<int64_t>(newshape.size()) - 1; view_d >= 0; view_d--) {
+      newstride[static_cast<size_t>(view_d)] =
+          view_d == static_cast<int64_t>(newshape.size()) - 1
+              ? 1
+              : std::max<int64_t>(newshape[static_cast<size_t>(view_d + 1)], 1) *
+                    newstride[static_cast<size_t>(view_d + 1)];
+    }
+    return newstride;
+  }
+  int64_t view_d = static_cast<int64_t>(newshape.size()) - 1;
+  int64_t chunk_base_stride = oldstride.back();
+  int64_t tensor_numel = 1;
+  int64_t view_numel = 1;
+  for (int64_t tensor_d = static_cast<int64_t>(oldshape.size()) - 1; tensor_d >= 0; tensor_d--) {
+    tensor_numel *= oldshape[static_cast<size_t>(tensor_d)];
+    if (tensor_d == 0 || (oldshape[static_cast<size_t>(tensor_d - 1)] != 1 &&
+                          oldstride[static_cast<size_t>(tensor_d - 1)] !=
+                              tensor_numel * chunk_base_stride)) {
+      while (view_d >= 0 &&
+             (view_numel < tensor_numel || newshape[static_cast<size_t>(view_d)] == 1)) {
+        newstride[static_cast<size_t>(view_d)] = view_numel * chunk_base_stride;
+        view_numel *= newshape[static_cast<size_t>(view_d)];
+        view_d--;
+      }
+      if (view_numel != tensor_numel) return std::nullopt;
+      if (tensor_d > 0) {
+        chunk_base_stride = oldstride[static_cast<size_t>(tensor_d - 1)];
+        tensor_numel = 1;
+        view_numel = 1;
+      }
+    }
+  }
+  if (view_d != -1) return std::nullopt;
+  return newstride;
+}
+
 Tensor Tensor::reshape(const IntArrayRef &sizes) const {
   auto resolved_opt = resolve_sizes(sizes_, sizes);
   if (!resolved_opt.has_value()) return contiguous().view(sizes);
   std::vector<int64_t> resolved = *std::move(resolved_opt);
-  auto st = view_strides(sizes_, strides_, resolved);
+  // at::reshape's decision is the STRICT computeStride (TensorUtils.cpp), not
+  // view()'s greedy matcher: a channels-last (B,C,1,H,W) does NOT fold into
+  // (B*C, H, W), it materializes - and a strided reshape result would hand
+  // downstream convs a different cudnn engine (the reduction order moves).
+  auto st = compute_view_strides(sizes_, strides_, resolved);
   if (st.has_value()) {
     Tensor out;
     out.storage_ = storage_;
@@ -953,6 +1008,21 @@ Tensor rms_norm_fp32(const Tensor &x, const Tensor &w, double eps) {
 Tensor vae_rms_norm(const Tensor &x, const Tensor &gamma, double dim) {
   Tensor n = x.norm(1, true);
   return div(x, clamp_min(n, 1e-12)) * std::sqrt(dim) * gamma.to(x.scalar_type());
+}
+
+Tensor from_rodata(const void *data, const IntArrayRef &sizes, DType dtype) {
+
+  // A CPU storage that borrows the caller's bytes (the from_blob role for
+  // .rodata constant tables); the deleter is a no-op.
+  Storage s = std::make_shared<StorageImpl>();
+  int64_t total = 1;
+  for (const int64_t sz : sizes) total *= sz;
+  s->nbytes = total * static_cast<int64_t>(element_size(dtype));
+  s->device = kCPU;
+  s->backend = &tb();
+  s->handle = std::shared_ptr<void>(const_cast<void *>(data), [](void *) {});
+  s->data = const_cast<void *>(data);
+  return Tensor::make(std::move(s), sizes.vec(), contig_strides(sizes), dtype);
 }
 
 std::vector<int64_t> contiguous_strides(const IntArrayRef &sizes) { return contig_strides(sizes); }

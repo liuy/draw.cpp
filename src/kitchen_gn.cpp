@@ -1,74 +1,131 @@
-// Line-by-line port of comfy_kitchen/backends/eager/group_norm_pad3d.py (Apache-2.0),
-// the backend the anchor decode actually dispatches to (see kitchen_gn.h). The normalize
-// step keeps the reference's exact rounding choreography: per-(frame, channel) fp32
-// scale/shift folded into one addcmul, rounded once to fp16 like group_norm's output.
 #include "kitchen_gn.h"
 
 #include <algorithm>
 #include <stdexcept>
+
+#include <cuda_runtime.h>
+
+#include "elt.h"
+#include "kernels.h"
+#include "reduce.h"
 
 namespace draw {
 namespace {
 
 constexpr int64_t kFrontMax = 0;  // the fused VAE path never pads frames
 
-}  // namespace
+cudaStream_t stream() { return static_cast<cudaStream_t>(current_stream()); }
 
-at::Tensor kitchen_group_norm_stats3d(const at::Tensor &x, int64_t num_groups, double eps) {
-  TORCH_CHECK(x.dim() == 5, "kitchen_group_norm_stats3d needs a 5-D input");
-  // group_norm_pad3d.py:14-16
-  at::Tensor frames = x.permute({0, 2, 1, 3, 4})
-                          .reshape({x.size(0) * x.size(2), num_groups, -1})
-                          .to(at::kFloat);
-  auto var_mean = at::var_mean(frames, at::IntArrayRef{-1}, /*unbiased=*/false, /*keepdim=*/false);
-  return at::stack({std::get<1>(var_mean),
-                    at::rsqrt(std::get<0>(var_mean) + eps)},
-                   /*dim=*/-1);
+Tensor require_cuda(const Tensor &t, const char *what) {
+  if (!t.is_cuda()) throw std::runtime_error(std::string(what) + ": CUDA tensor required");
+  return t;
 }
 
-at::Tensor kitchen_group_norm_silu_pad3d(const at::Tensor &x_in, const at::Tensor &weight_in,
-                                         const at::Tensor &bias_in, int64_t num_groups, double eps,
-                                         std::array<int64_t, 5> pad, bool silu, bool zero_pad,
-                                         const at::Tensor &stats_in) {
-  TORCH_CHECK(x_in.dim() == 5, "kitchen_group_norm_silu_pad3d needs a 5-D input");
+}  // namespace
+
+Tensor kitchen_group_norm_stats3d(const Tensor &x_in, int64_t num_groups, double eps) {
+  if (x_in.dim() != 5) {
+    throw std::runtime_error("kitchen_group_norm_stats3d needs a 5-D input");
+  }
+  require_cuda(x_in, "stats3d");
+  // group_norm_pad3d.py:14-16: reshape materializes the permuted view
+  // contiguously, then the fp32 cast; var_mean over the last dim rides the
+  // ported Welford reduction (fp32, correction 0, no sqrt).
+  Tensor frames = x_in.permute(IntArrayRef({0, 2, 1, 3, 4}))
+                      .reshape({x_in.size(0) * x_in.size(2), num_groups, -1})
+                      .to(DType::Float);
+  auto [var, mean] = reduce_var_mean_lastdim(frames);
+  Tensor rstd = fam::unary(var + eps, fam::UOp::Rsqrt);
+  return stack({mean, rstd}, -1);
+}
+
+Tensor kitchen_group_norm_silu_pad3d(const Tensor &x_in, const Tensor &weight_in,
+                                     const Tensor &bias_in, int64_t num_groups, double eps,
+                                     std::array<int64_t, 5> pad, bool silu, bool zero_pad,
+                                     const Tensor &stats_in) {
+  if (x_in.dim() != 5) {
+    throw std::runtime_error("kitchen_group_norm_silu_pad3d needs a 5-D input");
+  }
+  require_cuda(x_in, "silu_pad3d");
   const auto [left, right, top, bottom, front] = pad;
   const int64_t b = x_in.size(0), c = x_in.size(1), t = x_in.size(2), h = x_in.size(3),
                 w = x_in.size(4);
-  TORCH_CHECK(std::min({left, right, top, bottom, front}) >= 0, "negative padding");
-  TORCH_CHECK(front == kFrontMax, "front frame padding is not ported (the fused VAE path "
-                                  "never pads frames)");
-  const bool has_norm = weight_in.defined();
-  TORCH_CHECK(zero_pad, "reflect padding is not ported (the fused VAE path is zero_pad)");
-  at::Tensor x = x_in;
-  if (has_norm) {
-    // group_norm_pad3d.py:39-55: the affine params may be fp32; the scale/shift fold runs
-    // in fp32 and rounds once to x's dtype.
-    at::Tensor weight = weight_in.to(x.dtype());
-    at::Tensor bias = bias_in.defined() ? bias_in.to(x.dtype()) : at::Tensor();
-    at::Tensor y = x.permute({0, 2, 1, 3, 4}).reshape({b * t, c, h, w});
-    const bool given_stats = stats_in.defined();
-    TORCH_CHECK(given_stats, "the fused VAE strips always carry whole-frame stats");
-    TORCH_CHECK(stats_in.sizes() == (at::IntArrayRef{b * t, num_groups, 2}),
-                "stats must be [B*T, num_groups, 2]");
-    const int64_t cpg = c / num_groups;
-    at::Tensor scale = stats_in.index({"...", 1}).repeat_interleave(cpg, /*dim=*/1) *
-                       weight.to(at::kFloat);
-    at::Tensor shift = -stats_in.index({"...", 0}).repeat_interleave(cpg, /*dim=*/1) * scale;
-    if (bias.defined()) {
-      shift = shift + bias.to(at::kFloat);
-    }
-    y = at::addcmul(shift.unsqueeze(2).unsqueeze(2), y.to(at::kFloat),
-                    scale.unsqueeze(2).unsqueeze(2))
-            .to(x.dtype());
-    x = y.view({b, t, c, h, w}).permute({0, 2, 1, 3, 4});
+  if (std::min({left, right, top, bottom, front}) < 0) {
+    throw std::runtime_error("negative padding");
   }
+  if (front != kFrontMax) {
+    throw std::runtime_error("front frame padding is not ported (the fused VAE path "
+                             "never pads frames)");
+  }
+  if (!zero_pad) {
+    throw std::runtime_error("reflect padding is not ported (the fused VAE path is zero_pad)");
+  }
+  Tensor x = x_in;
+  if (!weight_in.defined()) {
+    // normless strips only need silu + pad.
+    if (silu) {
+      x = fam::silu(x.contiguous());
+    }
+    if (left || right || top || bottom) {
+      x = constant_pad_nd(x, IntArrayRef(std::vector<int64_t>{left, right, top, bottom, 0, 0}),
+                          0.0);
+    }
+    return x.contiguous(MemoryFormat::ChannelsLast3d);
+  }
+  // group_norm_pad3d.py:39-55: the affine params may be fp32; the scale/shift fold runs
+  // in fp32 and rounds once to x's dtype.
+  Tensor weight = weight_in.to(x.scalar_type());
+  Tensor bias = bias_in.defined() ? bias_in.to(x.scalar_type()) : Tensor();
+  Tensor y = x.permute(IntArrayRef({0, 2, 1, 3, 4}))
+                 .reshape({b * t, c, h, w});
+  if (!stats_in.defined() || stats_in.dim() != 3 || stats_in.size(0) != b * t ||
+      stats_in.size(1) != num_groups || stats_in.size(2) != 2) {
+    throw std::runtime_error("stats must be [B*T, num_groups, 2]");
+  }
+  require_cuda(stats_in, "silu_pad3d");
+  const int64_t cpg = c / num_groups;
+  // group_norm_pad3d.py:50-57: [..., 1] and [..., 0] columns, each channel index
+  // repeated cpg times along dim 1 (the repeat_interleave walk = an index_select
+  // over the expanded arange, both pure byte moves).
+  Tensor idx = arange(0, num_groups, 1, TensorOptions().dtype_(DType::Long).device_(kCPU))
+                   .unsqueeze(1)
+                   .expand({num_groups, cpg})
+                   .reshape({num_groups * cpg})
+                   .to(x.device());
+  Tensor weight_f32 = weight.to(DType::Float).contiguous();
+  Tensor rep_mean = index_select(stats_in.select(-1, 0), 1, idx);
+  Tensor rep_rstd = index_select(stats_in.select(-1, 1), 1, idx);
+  // group_norm_pad3d.py:52-53: scale = rstd.broadcast * weight; shift =
+  // -mean.broadcast * SCALE (not weight - the scale factor carries the rstd).
+  Tensor scale = fam::mul_col_bc(rep_rstd, weight_f32);
+  Tensor shift = fam::mul_col_bc(fam::unary(rep_mean, fam::UOp::Neg), scale);
+  if (bias.defined()) {
+    shift = fam::add(shift, bias.to(DType::Float).contiguous());
+  }
+  // group_norm_pad3d.py:60-62: shift + y * scale in ONE rounding - ATen's addcmul
+  // value=1 branch (std::fma(tensor1, tensor2, self)) with the (BT,C,1,1) addend
+  // and scale broadcasts over the dense (BT,C,H,W) frames.
+  const Tensor yf = y.to(DType::Float).contiguous();
+  const int64_t chw = c * h * w;
+  Tensor folded = empty(yf.sizes(), yf.options());
+  Tensor shift_bc = shift.unsqueeze(2).unsqueeze(2).contiguous();
+  Tensor scale_bc = scale.unsqueeze(2).unsqueeze(2).contiguous();
+  draw_addcmul_bc_f32(shift_bc.const_data_ptr(), yf.const_data_ptr(), scale_bc.const_data_ptr(),
+                      folded.data_ptr(), yf.numel(), chw, h * w, stream());
+  x = folded.to(x_in.scalar_type())
+          .view({b, t, c, h, w})
+          .permute(IntArrayRef({0, 2, 1, 3, 4}));
   if (silu) {
-    x = at::silu(x);
+    // The reference silus the strided view; the per-element values are layout
+    // free, and the final ChannelsLast3d materialization below normalizes the
+    // layout the conv family dispatches on.
+    x = fam::silu(x.contiguous());
   }
   if (left || right || top || bottom) {
-    x = at::constant_pad_nd(x, {left, right, top, bottom, 0, 0}, 0.0);
+    x = constant_pad_nd(x, IntArrayRef(std::vector<int64_t>{left, right, top, bottom, 0, 0}),
+                        0.0);
   }
-  return x.contiguous(at::MemoryFormat::ChannelsLast3d);
+  return x.contiguous(MemoryFormat::ChannelsLast3d);
 }
 
 }  // namespace draw

@@ -165,10 +165,9 @@ class Flux2VAE::Impl {
     if (scale > 1) {
       r = up_nearest2d(r, IntArrayRef(std::vector<int64_t>{r.size(2) * 2, r.size(3) * 2}));
     }
-    Tensor padded = compat::from_aten(kitchen_group_norm_silu_pad3d(
-        compat::to_aten(r.unsqueeze(2)), compat::to_aten(norm_w), compat::to_aten(norm_b),
-        groups, eps, {1, 1, top, bottom, 0}, norm_w.defined(),
-        /*zero_pad=*/true, compat::to_aten(stats)));
+    Tensor padded = kitchen_group_norm_silu_pad3d(
+        r.unsqueeze(2), norm_w, norm_b, groups, eps, {1, 1, top, bottom, 0},
+        norm_w.defined(), /*zero_pad=*/true, stats);
     return conv2d(conv, padded.squeeze(2), 0);
   }
 
@@ -179,8 +178,7 @@ class Flux2VAE::Impl {
                         Tensor *out, bool accumulate) const {
     Tensor stats;
     if (norm_w.defined()) {
-      stats = compat::from_aten(
-          kitchen_group_norm_stats3d(compat::to_aten(x.unsqueeze(2)), groups, eps));
+      stats = kitchen_group_norm_stats3d(x.unsqueeze(2), groups, eps);
     }
     const int64_t size = x.size(2);
     const int64_t out_elems = x.size(0) * conv.out_channels() * x.size(2) * x.size(3) * scale * scale;
@@ -236,8 +234,7 @@ class Flux2VAE::Impl {
     Tensor h = empty({x.size(0), out_ch, x.size(2), x.size(3)}, x.options(),
                      MemoryFormat::ChannelsLast);
     Tensor out = empty_like(h, MemoryFormat::ChannelsLast);
-    const Tensor stats = compat::from_aten(
-        kitchen_group_norm_stats3d(compat::to_aten(x.unsqueeze(2)), groups_, eps_));
+    const Tensor stats = kitchen_group_norm_stats3d(x.unsqueeze(2), groups_, eps_);
     const int64_t rows = x.size(2);
     const int64_t n_strips = (x.numel() + kStripElems - 1) / kStripElems;
     const int64_t step = (rows + n_strips - 1) / n_strips;
@@ -245,11 +242,10 @@ class Flux2VAE::Impl {
       const int64_t b = std::min(rows, a + step);
       const int64_t lo = std::max<int64_t>(0, a - 1);
       const int64_t hi = std::min(rows, b + 1);
-      Tensor padded = compat::from_aten(kitchen_group_norm_silu_pad3d(
-          compat::to_aten(x.narrow(2, lo, hi - lo).unsqueeze(2)), compat::to_aten(r.norm1_w),
-          compat::to_aten(r.norm1_b), groups_, eps_,
+      Tensor padded = kitchen_group_norm_silu_pad3d(
+          x.narrow(2, lo, hi - lo).unsqueeze(2), r.norm1_w, r.norm1_b, groups_, eps_,
           {1, 1, lo == 0 ? 1 : 0, hi == rows ? 1 : 0, 0}, /*silu=*/true, /*zero_pad=*/true,
-          compat::to_aten(stats)));
+          stats);
       Tensor h_rows = conv2d(r.conv1, padded.squeeze(2), 0);
       // nin_shortcut runs on the raw rows (1x1, no norm, no pad).
       Tensor out_rows = conv2d(r.nin_shortcut, x.narrow(2, a, b - a), 0);
@@ -359,10 +355,10 @@ class Flux2VAE::Impl {
     for (int64_t a = 0; a < rows; a += step) {
       const int64_t b = std::min(rows, a + step);
       const int64_t hi = std::min(x.size(2), 2 * b + 1);
-      Tensor padded = compat::from_aten(kitchen_group_norm_silu_pad3d(
-          compat::to_aten(x.narrow(2, 2 * a, hi - 2 * a).unsqueeze(2)), at::Tensor(),
-          at::Tensor(), 1, 0.0, {0, 1, 0, hi == x.size(2) ? 1 : 0, 0}, /*silu=*/false,
-          /*zero_pad=*/true));
+      Tensor padded = kitchen_group_norm_silu_pad3d(
+          x.narrow(2, 2 * a, hi - 2 * a).unsqueeze(2), Tensor(), Tensor(), 1, 0.0,
+          {0, 1, 0, hi == x.size(2) ? 1 : 0, 0}, /*silu=*/false, /*zero_pad=*/true,
+          Tensor());
       Tensor y = conv2d(padded.squeeze(2), conv.w,
                         conv.b.defined() ? std::optional<Tensor>(conv.b) : std::nullopt,
                         /*stride=*/2, IntArrayRef(std::vector<int64_t>{0, 0}));

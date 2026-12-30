@@ -8,7 +8,7 @@
 
 #include <vector>
 
-#include <torch/torch.h>
+#include "tensor.h"
 
 #include "quant.h"
 #include "safetensors.h"
@@ -43,19 +43,19 @@ struct O1Config {
  *  consumed by every later one. The reference keys entries by input_ids/position_ids/ref_id
  *  and keeps two; the C++ caller owns one slot per branch instead. */
 struct O1Cache {
-  std::vector<std::pair<at::Tensor, at::Tensor>> kv;  // per layer, [1, kv_heads, len, head_dim]
+  std::vector<std::pair<Tensor, Tensor>> kv;  // per layer, [1, kv_heads, len, head_dim]
   int64_t cache_len = 0;
   bool valid = false;
 };
 
 class HiDreamO1DiT {
  public:
-  HiDreamO1DiT(const O1Config &config, at::Device device, const SafeFile &weights);
+  HiDreamO1DiT(const O1Config &config, Device device, const SafeFile &weights);
 
   /** The ref-image ViT (model.py:192-207): pixel_values [N, 1536] bf16 + grid (1,3)
    *  long -> merged embeds (N_merged, hidden) bf16, ready to scatter into the
    *  <|image_pad|> rows. Constant across sampling steps; the caller computes it once. */
-  at::Tensor vision_embeds(const at::Tensor &pixel_values, const at::Tensor &grid) const;
+  Tensor vision_embeds(const Tensor &pixel_values, const Tensor &grid) const;
 
   /** x [B,3,H,W] bf16 (pixel latent, RGB in [-1,1]), timestep [B] fp32 (sigma*1000),
    *  tokens the chat-template ids (txt_len, with the ref's image_pad rows spliced in
@@ -65,11 +65,11 @@ class HiDreamO1DiT {
    *  reference makes between step 1 and steps 2..n. i2i additionally carries the
    *  32-patch ref stream (concat'ed after the target patches, model.py:187) and the
    *  ViT embeds (scattered over the image_pad rows of the text segment). */
-  at::Tensor forward(const at::Tensor &x, const at::Tensor &timestep,
-                     const std::vector<int32_t> &tokens, const at::Tensor &position_ids,
+  Tensor forward(const Tensor &x, const Tensor &timestep,
+                     const std::vector<int32_t> &tokens, const Tensor &position_ids,
                      int64_t ar_len, O1Cache *cache = nullptr,
-                     const at::Tensor &ref_patches = {},
-                     const at::Tensor &image_embeds = {}) const;
+                     const Tensor &ref_patches = {},
+                     const Tensor &image_embeds = {}) const;
 
  private:
   struct Layer {
@@ -77,22 +77,22 @@ class HiDreamO1DiT {
     // CombinedLinear pairs stay unprepared and each projection quantizes separately
     // (llama.py:892-898 fallback): q, k, v, o, then the MLP trio, no packing.
     QuantLinear q, k, v, o, gate, up, down;
-    at::Tensor ln1, ln2, qn, kn;
+    Tensor ln1, ln2, qn, kn;
   };
 
   /** make_two_pass_attention's body (attention.py:18-42) in heads-major layout: AR rows
    *  causal, gen rows full; `total` is the full sequence length the cached K/V extends
    *  to. The caller does the transpose/reshape merge the python closure ends with. */
-  at::Tensor two_pass_attention(const at::Tensor &q, const at::Tensor &k, const at::Tensor &v,
+  Tensor two_pass_attention(const Tensor &q, const Tensor &k, const Tensor &v,
                                 int64_t ar_len, int64_t q_len, int64_t total) const;
 
   O1Config config_;
-  at::Device device_;
-  at::Tensor embed_q_, embed_scale_;
+  Device device_;
+  Tensor embed_q_, embed_scale_;
   QuantLinear t_in1_, t_in2_;  // t_embedder1.mlp.{0,2}, int8 + bias
   QuantLinear x_proj1_, x_proj2_;  // x_embedder.proj1 (no bias), proj2 (bias)
   QuantLinear final_;              // final_layer2.linear, int8 + bias
-  at::Tensor final_norm_;
+  Tensor final_norm_;
   std::vector<Layer> layers_;
   // model.visual.*: the ref-image tower (QWEN3VL_VISION_DEFAULTS with the deepstack
   // mergers dropped, model.py:75-87). NativeBf16: bf16 blocks + int8 convrot merger.

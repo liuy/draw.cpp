@@ -1,62 +1,67 @@
-// The elementwise C family (de-libtorch round 6): the ATen pointwise/activation ops
-// the sampler loop and the DiT blocks spend their GPU time on, executed by the raw-ptr
-// kernels in kernels.cu instead of TensorIterator. Every function is bitwise the ATen
-// call it replaces inside the claimed regime (documented per function) and falls back
-// to that exact ATen call outside it. DRAW_OPS_ELEM=0 routes everything to ATen
-// (production escape hatch, read per call like the other DRAW_* flags).
+// The elementwise family (de-libtorch round 6 + the closing round's
+// extension): the pointwise/activation ops behind Tensor's math methods,
+// executed by the raw-ptr kernels in kernels.cu. Every function is bitwise
+// the ATen call it replaces inside the claimed regime (the functor receipts
+// live in kernels.cu and docs/de-libtorch.md); a claim rejection throws -
+// the closing round has no ATen fallback to hand unverifiable forms to.
+// CPU operands run through host loops with the same per-element IEEE
+// formulas (vectorization width does not enter the value).
 #pragma once
 
-#include <torch/torch.h>
+#include "tensor.h"
 
 namespace draw {
 
-/** at::addcmul(self, tensor1, tensor2) with the default value=1: bf16 CUDA, self and
- *  tensor1 contiguous with identical sizes [B, mid, d], tensor2 contiguous [., 1, d]
- *  holding B*d elements (the modulation-gate broadcast). Bitwise: ATen's
- *  pointwise_op_impl takes the explicit std::fma(tensor1, tensor2, self) branch - one
- *  rounding over the whole expression, which mul+add cannot reproduce. */
-at::Tensor elt_addcmul(const at::Tensor &self, const at::Tensor &tensor1,
-                       const at::Tensor &tensor2);
-/** The in-place addcmul_ form on a dense (slice-view) self: writes self's storage. */
-void elt_addcmul_into(at::Tensor &self, const at::Tensor &tensor1, const at::Tensor &tensor2);
+// The elementwise implementation surface (backend_cuda dispatches here; the
+// plain-named Tensor API in tensor.h is the public face).
+namespace fam {
 
-/** at::silu: bf16 or fp32 CUDA contiguous. ATen: x / (1 + exp(-x)) in opmath fp32. */
-at::Tensor elt_silu(const at::Tensor &x);
+Tensor addcmul(const Tensor &self, const Tensor &t1, const Tensor &t2);
+void addcmul_into(Tensor &self, const Tensor &t1, const Tensor &t2);
 
-/** at::silu(gate).mul_(up) with gate/up separate contiguous same-shape tensors (the
- *  o1 llama MLP and the TE MLP forms): keeps ATen's two roundings (the silu store,
- *  then the mul store). bf16 or fp32. */
-at::Tensor elt_silu_mul(const at::Tensor &gate, const at::Tensor &up);
+Tensor silu(const Tensor &x);
+Tensor silu_mul(const Tensor &gate, const Tensor &up);
+Tensor gelu_erf(const Tensor &x);
+Tensor gelu_tanh(const Tensor &x);
+Tensor tanh(const Tensor &x);
 
-/** at::gelu (erf approximation) and at::gelu(x, "tanh"): bf16 or fp32 CUDA
- *  contiguous. */
-at::Tensor elt_gelu_erf(const at::Tensor &x);
-at::Tensor elt_gelu_tanh(const at::Tensor &x);
+/** Dense same-shape bf16/fp32 CUDA add (and the in-place form). */
+Tensor add(const Tensor &a, const Tensor &b);
+void add_into(Tensor &self, const Tensor &other);
 
-/** at::tanh on bf16 CUDA contiguous (the qwen modulation gates). */
-at::Tensor elt_tanh(const at::Tensor &x);
+/** fp32 tensor forms with a [1]-broadcast second operand (the sampler). */
+Tensor sub_t(const Tensor &a, const Tensor &b);
+Tensor mul_t(const Tensor &a, const Tensor &b);
+Tensor div_t(const Tensor &a, const Tensor &b);
+Tensor mul_scalar(const Tensor &a, double s);
+/** out[i] = a[i] * b[i % c] over dense fp32 (BT, C) - the kitchen_gn scale
+ *  fold's column broadcast (ATen broadcasts (C,) across the leading dim). */
+Tensor mul_col_bc(const Tensor &a, const Tensor &b);
+/** at::outer(a, b) for dense fp32 CUDA 1-D operands: out[r][c] = a[r] * b[c]. */
+Tensor mul_outer(const Tensor &a, const Tensor &b);
 
-/** at::add for dense same-shape bf16/fp32 CUDA contiguous operands. */
-at::Tensor elt_add(const at::Tensor &a, const at::Tensor &b);
-/** The h.add_(other) form: writes h's storage. */
-void elt_add_into(at::Tensor &self, const at::Tensor &other);
+/** min/max-only clamp with device [1] bounds. */
+Tensor clamp_t(const Tensor &x, const Tensor &lo, const Tensor &hi);
 
-/** The sampler's fp32 binary ops. The second operand of mul/div may be a [1]
- *  broadcast (the 0-dim sigma / clip tensors); a CPU-scalar second operand stays on
- *  the ATen callers - the reciprocal fold is a different numeric there. */
-at::Tensor elt_sub_f32(const at::Tensor &a, const at::Tensor &b);
-at::Tensor elt_mul_f32(const at::Tensor &a, const at::Tensor &b);
-at::Tensor elt_div_f32(const at::Tensor &a, const at::Tensor &b);
-at::Tensor elt_mul_scalar_f32(const at::Tensor &a, double s);
-at::Tensor elt_clamp_f32(const at::Tensor &x, const at::Tensor &lo, const at::Tensor &hi);
+/** where(mask, a, b) for the o1 <|tms|> injection form. */
+Tensor where(const Tensor &mask, const Tensor &broadcast_a, const Tensor &b);
 
-/** at::where(mask, a, b) for the o1 <|tms|> injection: b dense [B, mid, d] bf16 CUDA
- *  contiguous, a contiguous [., 1, d] holding B*d elements, mask contiguous [B, mid]
- *  bool holding B*mid elements. Pure select - bitwise by construction. */
-at::Tensor elt_where(const at::Tensor &mask, const at::Tensor &broadcast_a, const at::Tensor &b);
+// -- the closing round's extension ------------------------------------------
 
-/** Routing counters so tests can pin that the kernels are actually taken (a silent
- *  ATen fallback would pass every bitwise comparison). */
+enum class UOp { Cos, Sin, Exp, Sqrt, Rsqrt, Abs, Neg, Round, Floor };
+Tensor unary(const Tensor &x, UOp op);
+
+enum class SOp { Add, Sub, Mul, Div, Rsub, ClampMin, ClampMax, Eq, Pow, Rdiv, PowSB };
+// The enum values ARE the draw_ew_scalar kernel op codes (kEltAdd..kEltPowSB in
+// kernels.cu) - keep the two tables in lockstep.
+Tensor scalar_op(const Tensor &x, double s, SOp op);
+void scalar_op_into(Tensor &x, double s, SOp op);
+
+/** Tensor-operand in-place forms riding the binary kernels. */
+void mul_scalar_into(Tensor &x, double s);
+void div_scalar_into(Tensor &x, double s);
+void div_tensor_into(Tensor &x, const Tensor &v);
+
 struct EltRouteStats {
   long addcmul = 0;
   long silu = 0;
@@ -70,7 +75,10 @@ struct EltRouteStats {
   long mul_scalar = 0;
   long clamp = 0;
   long where = 0;
-  long fallback = 0;  // any ATen route, including DRAW_OPS_ELEM=0
+  long unary = 0;
+  long scalar = 0;
+  long cpu = 0;
 };
-const EltRouteStats &elt_route_stats();
+const EltRouteStats &route_stats();
+}  // namespace fam
 }  // namespace draw

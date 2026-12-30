@@ -28,7 +28,7 @@ TEST_CASE("the flux3-klein-base family registers with the base checkpoint set") 
   // rejecting the family name (unknown model) is exactly the failure mode this pins.
   // The base-vs-dev checkpoint selection itself is proven byte-level by the anchor
   // test below - the base weights render differently.
-  draw::Pipeline pipeline(MODELS_DIR, TOK_DIR, at::kCUDA, "flux3-klein-base");
+  draw::Pipeline pipeline(MODELS_DIR, TOK_DIR, draw::kCUDA, "flux3-klein-base");
   MESSAGE("flux3-klein-base pipeline constructed");
 }
 
@@ -58,7 +58,7 @@ TEST_CASE("flux3-klein end to end reproduces the anchor PNG bytes") {
   // The anchor PNG carries SaveImage's tEXt prompt chunk; the gate is md5 over the file.
   p.png_text = {{"prompt", png_meta["prompt_text"].get<std::string>()}};
 
-  draw::Pipeline pipeline(MODELS_DIR, TOK_DIR, at::kCUDA, "flux3-klein");
+  draw::Pipeline pipeline(MODELS_DIR, TOK_DIR, draw::kCUDA, "flux3-klein");
   const auto t0 = std::chrono::steady_clock::now();
   const draw::GenResult r = pipeline.generate(p);
   const double wall_ms = std::chrono::duration<double, std::milli>(
@@ -108,7 +108,7 @@ TEST_CASE("flux3-klein-base end to end reproduces the anchor PNG bytes") {
   p.seed = meta["seed"].get<int64_t>();
   p.png_text = {{"prompt", prompt_text}};
 
-  draw::Pipeline pipeline(MODELS_DIR, TOK_DIR, at::kCUDA, "flux3-klein-base");
+  draw::Pipeline pipeline(MODELS_DIR, TOK_DIR, draw::kCUDA, "flux3-klein-base");
   const auto t0 = std::chrono::steady_clock::now();
   const draw::GenResult r = pipeline.generate(p);
   const double wall_ms = std::chrono::duration<double, std::milli>(

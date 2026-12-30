@@ -122,10 +122,10 @@ int serve(const std::string &models_dir, const std::string &tokenizer_dir,
   std::signal(SIGINT, on_signal);
 
   log_line("draw serve " + std::string(kVersion) + ", weights from " + models_dir);
-  Pipeline pipeline(models_dir, tokenizer_dir, at::kCUDA);
+  Pipeline pipeline(models_dir, tokenizer_dir, kCUDA);
   // The caching allocator initializes lazily; /health reads stats before any generation,
   // so touch the device once or getDeviceStats throws "Invalid device argument".
-  at::Tensor warm = draw::create_empty({1}, at::TensorOptions().dtype(at::kFloat).device(at::kCUDA));
+  Tensor warm = empty({1}, TensorOptions().dtype_(DType::Float).device_(kCUDA));
 
   httplib::Server http;
   http.set_tcp_nodelay(true);

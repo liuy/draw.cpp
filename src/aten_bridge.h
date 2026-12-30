@@ -13,6 +13,7 @@
 #include "draw_core/sampler.h"
 #include "te.h"
 #include "text_encode.h"
+#include "elt.h"
 
 namespace draw {
 
@@ -149,5 +150,64 @@ inline at::Tensor sample_lcm(
       compat::from_aten(noise), sigmas, seed, noise_scale, clip_std,
       compat::from_aten_device(device)));
 }
+
+}  // namespace draw
+
+
+namespace draw {
+// -- elt.h (the closing round moved the family to draw::Tensor in draw::fam;
+//    these adapters keep the ATen-typed A/B tests literally the comparisons
+//    they were) --------------------------------------------------------------
+inline at::Tensor elt_addcmul(const at::Tensor &s, const at::Tensor &a, const at::Tensor &b) {
+  return compat::to_aten(fam::addcmul(compat::from_aten(s), compat::from_aten(a),
+                                      compat::from_aten(b)));
+}
+inline void elt_addcmul_into(at::Tensor &s, const at::Tensor &a, const at::Tensor &b) {
+  Tensor ts = compat::from_aten(s);
+  fam::addcmul_into(ts, compat::from_aten(a), compat::from_aten(b));
+}
+inline at::Tensor elt_add(const at::Tensor &a, const at::Tensor &b) {
+  return compat::to_aten(fam::add(compat::from_aten(a), compat::from_aten(b)));
+}
+inline void elt_add_into(at::Tensor &s, const at::Tensor &o) {
+  Tensor ts = compat::from_aten(s);
+  fam::add_into(ts, compat::from_aten(o));
+}
+inline at::Tensor elt_sub_f32(const at::Tensor &a, const at::Tensor &b) {
+  return compat::to_aten(fam::sub_t(compat::from_aten(a), compat::from_aten(b)));
+}
+inline at::Tensor elt_mul_f32(const at::Tensor &a, const at::Tensor &b) {
+  return compat::to_aten(fam::mul_t(compat::from_aten(a), compat::from_aten(b)));
+}
+inline at::Tensor elt_div_f32(const at::Tensor &a, const at::Tensor &b) {
+  return compat::to_aten(fam::div_t(compat::from_aten(a), compat::from_aten(b)));
+}
+inline at::Tensor elt_mul_scalar_f32(const at::Tensor &a, double s) {
+  return compat::to_aten(fam::mul_scalar(compat::from_aten(a), s));
+}
+inline at::Tensor elt_clamp_f32(const at::Tensor &x, const at::Tensor &lo, const at::Tensor &hi) {
+  return compat::to_aten(fam::clamp_t(compat::from_aten(x), compat::from_aten(lo),
+                                      compat::from_aten(hi)));
+}
+inline at::Tensor elt_where(const at::Tensor &m, const at::Tensor &a, const at::Tensor &b) {
+  return compat::to_aten(fam::where(compat::from_aten(m), compat::from_aten(a),
+                                    compat::from_aten(b)));
+}
+inline at::Tensor elt_silu(const at::Tensor &x) {
+  return compat::to_aten(fam::silu(compat::from_aten(x)));
+}
+inline at::Tensor elt_silu_mul(const at::Tensor &g, const at::Tensor &u) {
+  return compat::to_aten(fam::silu_mul(compat::from_aten(g), compat::from_aten(u)));
+}
+inline at::Tensor elt_gelu_erf(const at::Tensor &x) {
+  return compat::to_aten(fam::gelu_erf(compat::from_aten(x)));
+}
+inline at::Tensor elt_gelu_tanh(const at::Tensor &x) {
+  return compat::to_aten(fam::gelu_tanh(compat::from_aten(x)));
+}
+inline at::Tensor elt_tanh(const at::Tensor &x) {
+  return compat::to_aten(fam::tanh(compat::from_aten(x)));
+}
+inline fam::EltRouteStats elt_route_stats() { return fam::route_stats(); }
 
 }  // namespace draw

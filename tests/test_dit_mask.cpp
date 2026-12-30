@@ -19,6 +19,7 @@ using namespace drawtest;
 namespace {
 
 std::vector<int64_t> sizes(const at::Tensor &t) { return t.sizes().vec(); }
+std::vector<int64_t> sizes(const draw::Tensor &t) { return t.sizes().vec(); }
 
 // QwenImage2_1ContractTests.swift:7-11: (image?, length, sourceOffset, height, width).
 struct Seg {
@@ -45,7 +46,7 @@ TEST_CASE("the block-causal mask satisfies Draw Things' independent predicate") 
   int64_t length = 0, pos = 0;
   for (const Seg &s : segs) {
     ranges.emplace_back(length, length + s.length);
-    masks.push_back(s.image ? at::Tensor() : draw::segment_mask(length, length + s.length, at::kCPU));
+    masks.push_back(s.image ? at::Tensor() : A(draw::segment_mask(length, length + s.length, drawtest::Dev(at::Device(at::kCPU)))));
     length += s.length;
     pos += s.image ? std::max(s.height, s.width) : s.length;
   }
@@ -77,9 +78,9 @@ TEST_CASE("the block-causal mask satisfies Draw Things' independent predicate") 
 
 TEST_CASE("image rope ids are centred, and pos advances by max(h,w) not h*w") {
   // QwenImage2_1ContractTests.swift:23-35: text(2), image(2x4), text(1).
-  at::Tensor t0 = draw::text_ids(0, 2, at::kCPU);
-  at::Tensor im = draw::image_ids(2, 2, 4, 2, 4, at::kCPU);
-  at::Tensor t1 = draw::text_ids(2 + std::max<int64_t>(2, 4), 1, at::kCPU);
+  at::Tensor t0 = A(draw::text_ids(0, 2, drawtest::Dev(at::Device(at::kCPU))));
+  at::Tensor im = A(draw::image_ids(2, 2, 4, 2, 4, drawtest::Dev(at::Device(at::kCPU))));
+  at::Tensor t1 = A(draw::text_ids(2 + std::max<int64_t>(2, 4), 1, drawtest::Dev(at::Device(at::kCPU))));
   CHECK(sizes(im) == std::vector<int64_t>({8, 3}));
 
   at::Tensor ids = at::cat({t0, im, t1}, 0);
@@ -107,7 +108,7 @@ TEST_CASE("image rope ids are centred, and pos advances by max(h,w) not h*w") {
 }
 
 TEST_CASE("a 64x64 target's image ids run exactly -32..31 on both spatial axes") {
-  at::Tensor im = draw::image_ids(52, 64, 64, 64, 64, at::kCPU);
+  at::Tensor im = A(draw::image_ids(52, 64, 64, 64, 64, drawtest::Dev(at::Device(at::kCPU))));
   REQUIRE(sizes(im) == std::vector<int64_t>({4096, 3}));
 
   at::Tensor pos_axis = im.select(1, 0), h_axis = im.select(1, 1), w_axis = im.select(1, 2);
@@ -125,7 +126,7 @@ TEST_CASE("a 64x64 target's image ids run exactly -32..31 on both spatial axes")
   // A reference grid of the other parity is offset by half a token (model.py:283).
   // arange(63) - (63 - 31) + 0.5*(1 - 0) = arange(63) - 31.5: half a token off the target's
   // -32..31 grid, which is what "centres on the target" means for an odd side.
-  at::Tensor odd = draw::image_ids(52, 63, 64, 64, 64, at::kCPU);
+  at::Tensor odd = A(draw::image_ids(52, 63, 64, 64, 64, drawtest::Dev(at::Device(at::kCPU))));
   CHECK_EQ(odd.select(1, 1).min().item<double>(), -31.5);
   CHECK_EQ(odd.select(1, 1).max().item<double>(), 30.5);
   CHECK_EQ(odd.select(1, 2).min().item<double>(), -32.0);
@@ -148,26 +149,26 @@ TEST_CASE("build_sequence's mask and rope table match the tensors ComfyUI dumped
   // build_sequence needs the real projections; the fixture only carries activations.
   draw::SafeFile weights("/home/yliu/apps/ComfyUI/models/diffusion_models/"
                          "qwen_image_2.1_int8_convrot.safetensors");
-  draw::DiT dit(cfg, at::kCPU, weights);
-  auto seq = dit.build_sequence(x, context, {}, {});
+  draw::DiT dit(cfg, drawtest::Dev(at::Device(at::kCPU)), weights);
+  auto seq = dit.build_sequence(D(x), D(context), {}, {});
 
-  CHECK(sizes(seq.hidden) == meta["hidden_shape"].get<std::vector<int64_t>>());
-  CHECK(sizes(seq.pe) == sizes(want_pe));
+  CHECK(sizes(A(seq.hidden)) == meta["hidden_shape"].get<std::vector<int64_t>>());
+  CHECK(sizes(A(seq.pe)) == sizes(want_pe));
   REQUIRE(seq.segments.size() == 2);
   CHECK_EQ(seq.segments[0].start, 0);
   CHECK_EQ(seq.segments[0].end, meta["context_shape"].get<std::vector<int64_t>>()[1]);
   CHECK(seq.segments[1].mask.defined() == false);
   CHECK_EQ(seq.prefix_len, seq.segments[0].end);
 
-  CHECK(sizes(seq.segments[0].mask) == sizes(want_mask));
-  CHECK(at::equal(seq.segments[0].mask, want_mask));
+  CHECK(sizes(A(seq.segments[0].mask)) == sizes(want_mask));
+  CHECK(at::equal(A(seq.segments[0].mask), want_mask));
 
   // The rope table stays fp32 on both sides: apply_rope1 upcasts q/k to it, it is never
   // rounded to the compute dtype.
-  CHECK(drawtest::rel_err(seq.pe, want_pe, 1e-6) <= 1e-6);
+  CHECK(drawtest::rel_err(A(seq.pe), want_pe, 1e-6) <= 1e-6);
   // And the ids behind it: the 8x8 fixture target's image rows carry the centred grid
   // -4..3 (arange(8) - (8 - 8//2)); a wrong centring formula moves the first/last cosine.
-  at::Tensor pe_f = seq.pe.to(at::kFloat);
+  at::Tensor pe_f = A(seq.pe).to(at::kFloat);
   const int64_t s0 = seq.segments[0].end;
   CHECK(std::abs(pe_f[0][s0][0][8][0][0].item<double>() - std::cos(-4.0)) < 1e-3);
   CHECK(std::abs(pe_f[0][s0 + 63][0][8][0][0].item<double>() - std::cos(3.0)) < 1e-3);

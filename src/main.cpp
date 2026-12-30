@@ -21,7 +21,6 @@
 #include "cli.h"
 #include "image.h"
 #include "pipeline.h"
-#include "compat.h"
 #include "rng.h"
 #include "safetensors.h"
 #include "serve.h"
@@ -135,7 +134,7 @@ void cmd_gen(const GenArgs &a) {
     p.height = static_cast<int>(p.ref_image.size(1));
   }
   draw::Pipeline pipeline(models_dir(a.models), tokenizer_dir(models_dir(a.models)),
-                          at::Device(a.device == "cpu" ? at::kCPU : at::kCUDA), a.model);
+                          draw::Device(a.device == "cpu" ? draw::DeviceType::CPU : draw::DeviceType::CUDA));
   const draw::GenResult r = pipeline.generate(p);
   const std::string &path = a.out;
   std::ofstream f(path, std::ios::binary);
@@ -177,7 +176,7 @@ void cmd_dump_te(const GenArgs &a, const nlohmann::json &prompts, const std::str
   const std::string m = models_dir(a.models);
   draw::SafeFile wf(draw::weights_root(m) + "/text_encoders/qwen3vl_8b_int8_convrot.safetensors");
   draw::TEConfig cfg;
-  draw::Qwen3VL8B te(cfg, draw::compat::from_aten_device(at::kCUDA), wf);
+  draw::Qwen3VL8B te(cfg, draw::kCUDA, wf);
   draw::Qwen2Tokenizer tok(tokenizer_dir(m));
   const auto pos_ids = draw::tokenize_prompt(tok, prompts["prompt"]);
   const auto neg_ids = draw::tokenize_prompt(tok, prompts["negative"]);
@@ -197,31 +196,31 @@ void cmd_dump_dit(const GenArgs &a, const nlohmann::json &prompts, const std::st
   draw::SafeFile tw(root + "/text_encoders/qwen3vl_8b_int8_convrot.safetensors");
   draw::SafeFile dw(root + "/diffusion_models/qwen_image_2.1_int8_convrot.safetensors");
   draw::TEConfig tcfg;
-  draw::Qwen3VL8B te(tcfg, draw::compat::from_aten_device(at::kCUDA), tw);
+  draw::Qwen3VL8B te(tcfg, draw::kCUDA, tw);
   draw::Qwen2Tokenizer tok(tokenizer_dir(m));
   const auto pos_ids = draw::tokenize_prompt(tok, prompts["prompt"]);
-  at::Tensor context = draw::compat::to_aten(draw::te_slice_context(te.encode(pos_ids).hidden,
-                                                                   pos_ids))
-                            .to(at::kBFloat16);
+  const draw::Tensor context =
+      draw::te_slice_context(te.encode(pos_ids).hidden, pos_ids).to(draw::DType::BFloat16);
 
   const int64_t side = a.side;
   draw::DiTConfig cfg;
-  draw::DiT dit(cfg, at::kCUDA, dw);
-  at::manual_seed(99);
-  at::Tensor x = draw::rng_randn_cpu({1, 64, side, side})
-                     .to(at::kBFloat16)
-                     .to(at::kCUDA);
-  at::Tensor t = draw::create_full({1}, 1.0, at::TensorOptions().dtype(at::kFloat).device(at::kCUDA));
-  at::Tensor out = dit.forward(x, t, context);
+  draw::DiT dit(cfg, draw::kCUDA, dw);
+  draw::manual_seed(99);
+  draw::Tensor x = draw::randn_cpu({1, 64, side, side})
+                     .to(draw::DType::BFloat16)
+                     .to(draw::kCUDA);
+  draw::Tensor t =
+      draw::full({1}, 1.0, draw::TensorOptions().dtype_(draw::DType::Float).device_(draw::kCUDA));
+  draw::Tensor out = dit.forward(x, t, context);
   auto seq = dit.build_sequence(x, context, {}, {});
   std::map<std::string, draw::Tensor> dit_dump;
-  dit_dump.emplace("x", draw::compat::from_aten(x.cpu()));
-  dit_dump.emplace("timesteps", draw::compat::from_aten(t.cpu().to(at::kBFloat16)));
-  dit_dump.emplace("context", draw::compat::from_aten(context.cpu()));
-  dit_dump.emplace("out", draw::compat::from_aten(out.cpu()));
-  dit_dump.emplace("pe", draw::compat::from_aten(seq.pe.cpu()));
-  dit_dump.emplace("hidden", draw::compat::from_aten(seq.hidden.cpu()));
-  dit_dump.emplace("mask0", draw::compat::from_aten(seq.segments[0].mask.to(at::kByte).cpu()));
+  dit_dump.emplace("x", x.cpu());
+  dit_dump.emplace("timesteps", t.cpu().to(draw::DType::BFloat16));
+  dit_dump.emplace("context", context.cpu());
+  dit_dump.emplace("out", out.cpu());
+  dit_dump.emplace("pe", seq.pe.cpu());
+  dit_dump.emplace("hidden", seq.hidden.cpu());
+  dit_dump.emplace("mask0", seq.segments[0].mask.to(draw::DType::Byte).cpu());
   draw::save_safetensors(a.out_dir + "/dit_step.safetensors", dit_dump);
   std::printf("wrote %s/dit_step.safetensors\n", a.out_dir.c_str());
 }
@@ -230,13 +229,13 @@ void cmd_dump_vae(const GenArgs &a, const std::string &models) {
   const std::string m = models_dir(a.models);
   draw::SafeFile f(draw::weights_root(m) + "/vae/qwen_image_2.1_vae_bf16.safetensors");
   draw::VAEConfig cfg;
-  draw::VAE vae(cfg, at::kCUDA, f);
-  at::manual_seed(42);
-  at::Tensor latent = draw::rng_randn_cpu({1, 64, a.side, a.side});
-  at::Tensor image = vae.decode(latent).to(at::kFloat).cpu();
+  draw::VAE vae(cfg, draw::kCUDA, f);
+  draw::manual_seed(42);
+  draw::Tensor latent = draw::randn_cpu({1, 64, a.side, a.side});
+  draw::Tensor image = vae.decode(latent).to(draw::DType::Float).cpu();
   std::map<std::string, draw::Tensor> vae_dump;
-  vae_dump.emplace("latent", draw::compat::from_aten(latent));
-  vae_dump.emplace("image", draw::compat::from_aten(image));
+  vae_dump.emplace("latent", latent);
+  vae_dump.emplace("image", image);
   draw::save_safetensors(a.out_dir + "/vae.safetensors", vae_dump);
   std::printf("wrote %s/vae.safetensors\n", a.out_dir.c_str());
 }
@@ -251,7 +250,7 @@ void cmd_dump_sample(const GenArgs &a, const nlohmann::json &prompts, const std:
   p.steps = a.steps;
   p.cfg = a.cfg;
   p.seed = a.seed;
-  draw::Pipeline pipeline(models_dir(a.models), tokenizer_dir(models_dir(a.models)), at::kCUDA);
+  draw::Pipeline pipeline(models_dir(a.models), tokenizer_dir(models_dir(a.models)), draw::kCUDA);
   const draw::GenResult r = pipeline.generate(p);
   const std::string png = a.out_dir + "/sample.png";
   std::ofstream f(png, std::ios::binary);

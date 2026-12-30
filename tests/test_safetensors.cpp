@@ -33,6 +33,7 @@ void require_weights() {
 }
 
 std::vector<int64_t> sizes(const at::Tensor &t) { return t.sizes().vec(); }
+std::vector<int64_t> sizes(const draw::Tensor &t) { return t.sizes().vec(); }
 // The SafeFile loads are draw:: views; borrow into the ATen helpers above.
 using drawtest::A;
 

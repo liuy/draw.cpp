@@ -1,7 +1,7 @@
 // Ported from ComfyUI comfy/latent_formats.py:931-982 (QwenImage21, GPL-3.0).
 #pragma once
 
-#include <torch/torch.h>
+#include "tensor.h"
 
 namespace draw {
 
@@ -10,11 +10,11 @@ struct QwenImage21Latent {
   static constexpr int channels = 64;
   static constexpr int spatial_downscale = 16;
 
-  static at::Tensor mean(at::Device device, at::ScalarType dtype);
-  static at::Tensor std(at::Device device, at::ScalarType dtype);
+  static Tensor mean(Device device, DType dtype);
+  static Tensor std(Device device, DType dtype);
 
-  static at::Tensor process_in(const at::Tensor &latent);
-  static at::Tensor process_out(const at::Tensor &latent);
+  static Tensor process_in(const Tensor &latent);
+  static Tensor process_out(const Tensor &latent);
 };
 
 }  // namespace draw

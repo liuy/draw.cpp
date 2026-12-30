@@ -11,6 +11,7 @@ using namespace drawtest;
 
 namespace {
 std::vector<int64_t> sizes(const at::Tensor &t) { return t.sizes().vec(); }
+std::vector<int64_t> sizes(const draw::Tensor &t) { return t.sizes().vec(); }
 }  // namespace
 #include "safetensors.h"
 #include "te.h"
