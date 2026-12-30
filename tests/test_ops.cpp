@@ -281,3 +281,78 @@ TEST_CASE("the ported reductions are bitwise the ATen walks") {
   CHECK_EQ(drawtest::A(draw::argmin(drawtest::D(sig_cpu))).item<int64_t>(),
            sig_cpu.argmin().item<int64_t>());
 }
+
+TEST_CASE("the copy family is bitwise the ATen walk") {
+  if (!at::cuda::is_available()) return;
+  at::manual_seed(11);
+  const auto opts_f = at::TensorOptions().dtype(at::kFloat).device(at::kCUDA);
+  const auto opts_b = at::TensorOptions().dtype(at::kBFloat16).device(at::kCUDA);
+  // casts, both directions, contiguous and channels-last (Preserve layout)
+  at::Tensor x = at::randn({2, 3, 8, 8}, opts_f);
+  at::Tensor xcl = x.to(at::MemoryFormat::ChannelsLast);
+  at::Tensor xb = x.to(at::kBFloat16);
+  CHECK(at::equal(drawtest::A(drawtest::D(x).to(draw::DType::BFloat16)), xb.to(at::kBFloat16)));
+  CHECK(at::equal(drawtest::A(drawtest::D(xb).to(draw::DType::Float)), xb.to(at::kFloat)));
+  at::Tensor got_cl = drawtest::A(drawtest::D(xcl).to(draw::DType::BFloat16));
+  at::Tensor want_cl = xcl.to(at::kBFloat16);
+  CHECK(at::equal(got_cl, want_cl));
+  CHECK(got_cl.is_contiguous(at::MemoryFormat::ChannelsLast) ==
+        want_cl.is_contiguous(at::MemoryFormat::ChannelsLast));
+  CHECK(got_cl.strides().vec() == want_cl.strides().vec());
+  // CPU sides
+  at::Tensor xc = x.cpu(), xbc = xb.cpu();
+  CHECK(at::equal(drawtest::A(drawtest::D(xc).to(draw::DType::BFloat16)), xbc));
+  CHECK(at::equal(drawtest::A(drawtest::D(xbc).to(draw::DType::Float)), xbc.to(at::kFloat)));
+  // D2H cast
+  CHECK(at::equal(drawtest::A(drawtest::D(xb).to(draw::DType::Float)).cpu(), xb.cpu().to(at::kFloat)));
+  // H2D cast through a strided view target
+  at::Tensor dst = at::empty({2, 3, 8, 8}, opts_b).to(at::MemoryFormat::ChannelsLast);
+  dst.fill_(0);
+  at::Tensor dst_view = dst[1];
+  at::Tensor src_view = x[1];
+  draw::Tensor dsv = drawtest::D(dst_view);
+  draw::Tensor ssv = drawtest::D(src_view.to(at::kBFloat16));
+  dsv.copy_(ssv);
+  at::Tensor want_dst = at::empty({2, 3, 8, 8}, opts_b).to(at::MemoryFormat::ChannelsLast);
+  want_dst.fill_(0);
+  want_dst[1].copy_(src_view.to(at::kBFloat16));
+  CHECK(at::equal(dst, want_dst));
+  // clone preserves strides and materializes
+  at::Tensor cloned = drawtest::A(drawtest::D(xcl).clone());
+  CHECK(cloned.strides().vec() == xcl.strides().vec());
+  CHECK(at::equal(cloned, xcl));
+  // fill / zero
+  draw::Tensor f = drawtest::D(at::empty({2, 3, 8, 8}, opts_b));
+  f.fill_(2.0);
+  CHECK(at::equal(drawtest::A(f), at::full({2, 3, 8, 8}, 2.0, opts_b)));
+  f.zero_();
+  CHECK(at::equal(drawtest::A(f), at::zeros({2, 3, 8, 8}, opts_b)));
+  // item reads across dtypes/devices
+  at::Tensor one = at::tensor({0.25f}, opts_f);
+  CHECK(drawtest::D(one).item<double>() == one.item<double>());
+  at::Tensor oneb = at::tensor({0.25f}).to(opts_b);
+  CHECK(drawtest::D(oneb).item<double>() == oneb.item<double>());
+  at::Tensor oneh = at::tensor({2}).to(at::TensorOptions().dtype(at::kLong).device(at::kCUDA));
+  CHECK(drawtest::D(oneh).item<int64_t>() == 2);
+}
+
+TEST_CASE("cpu half conversions match c10 bit for bit") {
+  // Sweep normal values, subnormals, zero, inf, and the fp32->fp16 rounding
+  // boundary through both directions.
+  std::vector<uint16_t> bits;
+  for (uint32_t b = 0; b <= 0x7C00; b += 1) {
+    bits.push_back(static_cast<uint16_t>(b));
+    if (bits.size() >= 40000) break;
+  }
+  bits.push_back(0x7C00);   // inf
+  bits.push_back(0x8000);   // -0
+  bits.push_back(0x0400);   // smallest normal
+  at::Tensor h = at::from_blob(bits.data(), {static_cast<int64_t>(bits.size())},
+                               at::TensorOptions().dtype(at::kHalf));
+  at::Tensor want = h.to(at::kFloat);
+  at::Tensor got = drawtest::A(drawtest::D(h.clone()).to(draw::DType::Float));
+  CHECK(at::equal(got, want));
+  at::Tensor f = want.clone();
+  at::Tensor got16 = drawtest::A(drawtest::D(f).to(draw::DType::Half));
+  CHECK(at::equal(got16, h));
+}

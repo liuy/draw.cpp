@@ -286,6 +286,15 @@ void draw_reduce_norm2(const void *in, void *out, int elem_size, int64_t C, int6
 void draw_reduce_sum_bool(const void *in, void *out_i64, int64_t n, cudaStream_t stream);
 void draw_reduce_argmin_f32(const void *in, void *out_i64, int64_t n, cudaStream_t stream);
 
+/** dst[s] = cast(src[s]) over every logical position (<= 8 dims); the stride/
+ *  size arrays are device-resident, byte units; src/dst elements may differ.
+ *  c10::convert semantics per pair (fp32->bf16/fp16 RNE, int->float RN,
+ *  float->int truncation). */
+void draw_copy_cast_nd(const void *src, const int64_t *src_strides_bytes, void *dst,
+                       const int64_t *dst_strides_bytes, const int64_t *sizes, int ndim,
+                       int src_elem, int dst_elem, int64_t total, int src_dtype, int dst_dtype,
+                       cudaStream_t stream);
+
 
 
 /** Pinned tile config for a production shape, or -2 to let the one-shot autotune race.

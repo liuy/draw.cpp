@@ -616,8 +616,13 @@ bool Tensor::is_contiguous(std::optional<MemoryFormat> mf) const {
 }
 
 Tensor Tensor::contiguous(std::optional<MemoryFormat> mf) const {
-  if (is_contiguous(mf)) return *this;
-  return clone(mf);
+  // ATen's default argument is MemoryFormat::Contiguous - a materializing
+  // contiguous() never preserves the input's dense-but-transposed layout
+  // (clone(Preserve) would keep the strides and the caller's .view would
+  // still fail).
+  const MemoryFormat f = mf.value_or(MemoryFormat::Contiguous);
+  if (is_contiguous(f)) return *this;
+  return clone(f);
 }
 
 // -- item -------------------------------------------------------------------
@@ -631,8 +636,12 @@ T item_convert(const Tensor &t) {
   if (!t.is_cpu()) {
     switch (t.scalar_type()) {
       case DType::Double: return static_cast<T>(t.be().item_double(t));
-      case DType::Float: return static_cast<T>(t.be().item_float(t));
+      case DType::Float:
+      case DType::Half:
+      case DType::BFloat16: return static_cast<T>(t.be().item_float(t));
       case DType::Long: return static_cast<T>(t.be().item_int64(t));
+      case DType::Int: return static_cast<T>(static_cast<int32_t>(t.be().item_int64(t)));
+      case DType::Bool: return static_cast<T>(t.be().item_int64(t) != 0);
       default: throw std::runtime_error("item: unsupported CUDA dtype");
     }
   }

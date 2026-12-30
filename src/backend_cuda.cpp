@@ -24,6 +24,7 @@
 #include <mutex>
 
 #include "conv.h"
+#include "copy.h"
 #include "create.h"
 #include "elt.h"
 #include "kitchen_attn.h"
@@ -148,36 +149,23 @@ class CUDABackend final : public TensorBackend {
     return Tensor::make(std::move(st), sizes.vec(), strides.vec(), dtype);
   }
 
-  void copy_(Tensor &dst, const Tensor &src) override {
-    compat::to_aten(dst).copy_(compat::to_aten(src));
-  }
-  void fill_(Tensor &self, double v) override { compat::to_aten(self).fill_(v); }
-  void zero_(Tensor &self) override { compat::to_aten(self).zero_(); }
+  void copy_(Tensor &dst, const Tensor &src) override { copy_into(dst, src); }
+  void fill_(Tensor &self, double v) override { fill_copy(self, v); }
+  void zero_(Tensor &self) override { zero_copy(self); }
 
   Tensor to(const Tensor &x, std::optional<Device> device,
             std::optional<DType> dtype) override {
-    at::Tensor a = compat::to_aten(x);
-    if (device.has_value() && dtype.has_value()) {
-      a = a.to(d2a(*device), s2a(*dtype));
-    } else if (device.has_value()) {
-      a = a.to(d2a(*device));
-    } else if (dtype.has_value()) {
-      a = a.to(s2a(*dtype));
-    }
-    return compat::from_aten(a);
+    return to_copy(x, device, dtype);
   }
   Tensor clone(const Tensor &x, std::optional<MemoryFormat> mf) override {
     // clone() ALWAYS materializes (at::Tensor::clone), even for contiguous
     // inputs - delegating to contiguous() would alias the caller's storage and
     // every in-place op downstream would write through the "copy".
-    at::MemoryFormat f = at::MemoryFormat::Contiguous;
-    if (mf == MemoryFormat::ChannelsLast) f = at::MemoryFormat::ChannelsLast;
-    if (mf == MemoryFormat::ChannelsLast3d) f = at::MemoryFormat::ChannelsLast3d;
-    return compat::from_aten(compat::to_aten(x).clone(f));
+    return clone_copy(x, mf);
   }
-  double item_double(const Tensor &x) override { return compat::to_aten(x).item<double>(); }
-  int64_t item_int64(const Tensor &x) override { return compat::to_aten(x).item<int64_t>(); }
-  float item_float(const Tensor &x) override { return compat::to_aten(x).item<float>(); }
+  double item_double(const Tensor &x) override { return item_as_double(x); }
+  int64_t item_int64(const Tensor &x) override { return item_as_int64(x); }
+  float item_float(const Tensor &x) override { return item_as_float(x); }
 
   // -- elementwise ---------------------------------------------------------
   Tensor silu(const Tensor &x) override {

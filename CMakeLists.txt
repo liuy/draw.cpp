@@ -316,6 +316,8 @@ add_library(draw_ops STATIC
   src/elt.cpp
   src/norm.cpp
   src/conv.cpp
+  src/copy_kernels.cu
+  src/copy.cpp
   src/upsample.cpp
   src/pool.cpp
   src/reduce.cpp
