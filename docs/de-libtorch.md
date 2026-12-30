@@ -1140,3 +1140,44 @@ draw_core 编译级闸门 clean；src/ 的 at:: 引用全部位于文档注释�
 优先：① test_quant 的 SDPA memeff GQA OOB（memcheck 100+ errors，影响其他
 测试的 CUDA context）→ ② test_tensor borrow double-free → ③ 各套件的
 unclaimed 形态逐个归因转正 → ④ 六锚 e2e → ⑤ bench 三家族 → ⑥ 收官文档。
+
+## 二十二、修复轮（2026-12-31 凌晨）：内存安全清零 + 形状尾巴收编
+### P0 两 bug 根因（都是位级闸门的盲区）
+1. **mem_eff 累加缓冲 dtype**（memcheck 25,429 errors）：half kernel 的
+   `kNeedsOutputAccumulatorBuffer` 缓冲是 fp32（output_accum_t），转写用了 scalar_t——
+   bf16 缓冲只给一半字节，除最后一次外每次 key 迭代的中间 epilogue 全部写越界。
+   **位级断言全绿**（写读同址自洽）——memcheck 是唯一闸门。修：照
+   `CutlassToAtenDtype<output_accum_t>` 开缓冲。
+2. **test_tensor borrow 边界 double-free**：from_aten 把 `s->data`/`device` 放在
+   `&tb()`（可抛）之前，异常路径上 dtor 见 "CPU + 无 handle" 就 std::free 借来的
+   ATen 存储。修：handle 先落位 + 后端字段惰性（be() 已有 tb() 回退）；测试补
+   backend 提取锚（`&draw::pool_allocated_bytes` volatile 指针，不可调用）。
+### 形状尾巴收编（每条一次归因）
+- div (M,1) 行广播（quant_rowwise）：gamma kernel 泛化为 op 分派；silu_mul CPU bf16 臂；
+  where 同形稠密 select 臂（draw_where_dense）
+- lt_matmul CPU fp32 臂（DEQUANT convrot，显式 fma 链——wheel CPU sgemm 单舍入）+
+  3D@3D k=1 bmm（te_freqs_cis 表）外积核；CPU 借用扩展到 stride-0 expand 视图
+- int8_mm：lt 路径吃 [N,K] 存储布局（bT 转置物化 + padded_k 当 ld）——M5 转写把
+  bT (K,N) 直接喂了 lt（布局错位，全元素错）
+- pad 全负臂：ATen verbatim `c_input.clone()`（旧的 clone+narrowed-view 舞步返回了
+  self 的形状）；chunk 视图 offset 经 to_aten 的 as_strided 桥保留（from_blob 折平为 0）
+- arange int64 尺寸公式回归修复（acc_type<int64_t>=int64_t，ceil 前整型除法）；
+  rng 空 shape 照 ATen 返回空张量；repeat_interleave CUDA 行拷走 cudaMemcpyAsync D2D
+  （host memcpy 解引用设备指针 = SIGSEGV）；norm_l2 片段视图 stage 连续兜底臂；
+  pow(scalar,tensor) CPU fp64 臂；bicubic resize 累加链显式 fma + 输出行索引修复
+### 闸门改界（unlink 位级伤亡，AGENTS 有档）
+- DEQUANT convrot dequant：wheel 的 MKL sgemm 位不可复刻 → ≤2ulp 界
+- bicubic resize：wheel CPU 内核 -ffp-contract=fast 收缩 → 显式 fma 链最近位，
+  其余 2-4 ulp → 8ulp 界（同一尺寸恒等形态仍逐位）
+- timestep_embedding CPU 表：Sleef 向量化位 → 移到 CUDA 表（逐位）
+### 遗留（下轮入口，如实）
+- **TE 链逐位分歧**：te/te_img2img 的 e_pos/e_neg/e_pre（rel 0.45-0.87）。已定位：
+  embedding（block 0）逐位 ✓、layer-0 体对纯 at:: 链逐位 ✓、dequant 对 wheel 逐位 ✓、
+  SDPA 对 torch math 逐位 ✓——分歧在 wheel 的 llama layer 与纯 at:: 链之间（optimized_attention
+  的 comfy 分派/pad 语义）。**下一轮入口：给 comfy text_encoders/llama.py 加
+  DRAW_TE_DEBUG 层探针**（对齐 llama.py 的 mask/attention 分派），对拍 layer-0 输出。
+- **vision 塔**（4 checks，rel 0.29-1.64）：同一类，等 TE 探针设施复用。
+- **六锚 e2e**：6/6 红（PNG 尺寸不等）——TE/vision 分歧的下游。
+- **lint**：50 warnings（HEAD 同数，M5 遗留债；本轮零新增）。四线中 mem 0 errors ✓、
+  unit 16/25 绿（25 = 缓存统计口径，9 红全在上述遗留）、lint/锚红同上。
+
