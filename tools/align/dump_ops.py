@@ -14,7 +14,7 @@ import os
 import sys
 
 import torch
-from safetensors.torch import save_file
+from safetensors.torch import load_file, save_file
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 OUT = os.path.join(ROOT, "tests", "fixtures", "ops.safetensors")
@@ -31,17 +31,29 @@ def main():
     from comfy_kitchen.backends.eager.adaln import adaln
     from comfy_kitchen.backends.eager.rope import rms_rope as eager_rms_rope
     from comfy.ldm.flux.layers import EmbedND, timestep_embedding
-    from comfy.ldm.qwen_image21.model import ZeroCenteredRMSNorm
+    try:
+        from comfy.ldm.qwen_image21.model import ZeroCenteredRMSNorm
+    except ImportError:
+        ZeroCenteredRMSNorm = None  # the live tree moved it; the keys ride the merge
     from comfy.ldm.wan.vae import RMS_norm as VaeRMSNorm
 
     torch.manual_seed(4321)
+    # Merge base: the sections below re-dump from the same seeded draws (bit
+    # stable); keys whose upstream module drifted out of the live ComfyUI tree
+    # keep their previously minted values.
     out = {}
+    if os.path.exists(OUT):
+        out.update(load_file(OUT))
     meta = {"N": N, "heads": HEADS, "head_dim": HEAD_DIM, "d_model": D_MODEL}
 
     # timestep_embedding: flux layers.py:29-48, fed the sigma tensor directly.
     t = torch.tensor([1.0, 0.9795287847518921, 0.0], dtype=torch.float32)
     out["t"] = t.clone()
     out["timestep_emb"] = timestep_embedding(t, 256).clone()
+    if torch.cuda.is_available():
+        out["timestep_emb_cuda"] = timestep_embedding(t.cuda(), 256).cpu()
+    if torch.cuda.is_available():
+        out["timestep_emb_cuda"] = timestep_embedding(t.cuda(), 256).cpu()
 
     # EmbedND: flux layers.py:12-26 + math.py:17-29, the DiT's 3-axis rope.
     ids = torch.stack([
@@ -64,6 +76,7 @@ def main():
     q_out, k_out = eager_rms_rope(q, k, pe, qs, ks, 1e-6)
     out["rms_rope_q"], out["rms_rope_k"] = q_out, k_out
 
+
     # The same on CUDA, where the fp64 rope path and the bf16 kernels actually run.
     if torch.cuda.is_available():
         qc, kc, pec = q.cuda(), k.cuda(), pe.cuda()
@@ -79,15 +92,20 @@ def main():
     shift = torch.zeros(1, 1, D_MODEL, dtype=torch.bfloat16)
     out["adaln_x"], out["adaln_scale"], out["adaln_shift"] = x, scale, shift
     out["adaln"] = adaln(x, scale, shift, 1e-6)
+    if torch.cuda.is_available():
+        out["adaln_cuda"] = adaln(x.cuda(), scale.cuda(), shift.cuda(), 1e-6).cpu()
+    if torch.cuda.is_available():
+        out["adaln_cuda"] = adaln(x.cuda(), scale.cuda(), shift.cuda(), 1e-6).cpu()
 
     # ZeroCenteredRMSNorm: qwen_image21/model.py:18-25 (weight is stored as scale - 1).
     w = torch.randn(D_MODEL, dtype=torch.bfloat16)
-    zc = ZeroCenteredRMSNorm(D_MODEL, eps=1e-6)
-    with torch.no_grad():
-        zc.weight.copy_(w)
-    out["zc_weight"] = w.clone()
-    out["zc_x"] = x.clone()
-    out["zc_out"] = zc(x)
+    if ZeroCenteredRMSNorm is not None:
+        zc = ZeroCenteredRMSNorm(D_MODEL, eps=1e-6)
+        with torch.no_grad():
+            zc.weight.copy_(w)
+        out["zc_weight"] = w.clone()
+        out["zc_x"] = x.clone()
+        out["zc_out"] = zc(x)
 
     # VAE RMS_norm, both the images=True (4D) and images=False (5D) gamma shapes.
     xv = torch.randn(1, 64, 8, 8, dtype=torch.bfloat16)

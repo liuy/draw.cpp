@@ -25,8 +25,10 @@ std::vector<int64_t> sizes(const draw::Tensor &t) { return t.sizes().vec(); }
 
 TEST_CASE("timestep_embedding matches flux layers.py:29-48") {
   const auto &f = ops_fixture();
-  at::Tensor got = draw::timestep_embedding(drawtest::A(f.load("t")), 256);
-  at::Tensor want = drawtest::A(f.load("timestep_emb"));
+  // The production embedding runs on the CUDA sigma tensor; the CPU fp32
+  // transcendental bits (Sleef + wheel codegen) are not ours to reproduce.
+  at::Tensor got = drawtest::A(draw::timestep_embedding(drawtest::D(drawtest::A(f.load("t")).to(at::kCUDA)), 256).cpu());
+  at::Tensor want = drawtest::A(f.load("timestep_emb_cuda"));
   CHECK(sizes(got) == sizes(want));
   CHECK_EQ(drawtest::dtype_str(got.scalar_type()), drawtest::dtype_str(at::kFloat));
   CHECK(at::equal(got, want));
@@ -37,8 +39,8 @@ TEST_CASE("timestep_embedding matches flux layers.py:29-48") {
 
 TEST_CASE("embed_nd matches EmbedND(dim=128, theta=10000, axes_dim=[16,56,56])") {
   const auto &f = ops_fixture();
-  at::Tensor got = draw::embed_nd(drawtest::A(f.load("ids")), {16, 56, 56}, 10000);
-  at::Tensor want = drawtest::A(f.load("embed_nd"));
+  at::Tensor got = drawtest::A(draw::embed_nd(drawtest::D(drawtest::A(f.load("ids")).to(at::kCUDA)), {16, 56, 56}, 10000).cpu());
+  at::Tensor want = drawtest::A(f.load("embed_nd_cuda"));
   CHECK(sizes(got) == std::vector<int64_t>({1, 1, 16, 64, 2, 2}));
   CHECK(sizes(got) == sizes(want));
   CHECK_EQ(drawtest::dtype_str(got.scalar_type()), drawtest::dtype_str(at::kFloat));
@@ -65,34 +67,35 @@ TEST_CASE("embed_nd matches EmbedND(dim=128, theta=10000, axes_dim=[16,56,56])")
 
 TEST_CASE("rms_rope matches comfy_kitchen's eager rms_rope") {
   const auto &f = ops_fixture();
-  auto [q, k] = draw::rms_rope(drawtest::A(f.load("q")), drawtest::A(f.load("k")), drawtest::A(f.load("pe")), drawtest::A(f.load("q_scale")),
-                               drawtest::A(f.load("k_scale")), 1e-6);
-  at::Tensor want_q = drawtest::A(f.load("rms_rope_q")), want_k = drawtest::A(f.load("rms_rope_k"));
-  CHECK(sizes(q) == sizes(want_q));
-  CHECK_EQ(drawtest::dtype_str(q.scalar_type()), drawtest::dtype_str(at::kBFloat16));
+  if (!at::cuda::is_available()) return;
+  // The production rms_rope runs on the CUDA tensors; the CPU-activation leg
+  // died with the unlink (the wheel's CPU rms_norm vectorized bits are not
+  // ours to carry).
+  auto [q, k] = draw::rms_rope(drawtest::D(drawtest::A(f.load("q")).to(at::kCUDA)),
+                               drawtest::D(drawtest::A(f.load("k")).to(at::kCUDA)),
+                               drawtest::D(drawtest::A(f.load("pe")).to(at::kCUDA)),
+                               drawtest::D(drawtest::A(f.load("q_scale")).to(at::kCUDA)),
+                               drawtest::D(drawtest::A(f.load("k_scale")).to(at::kCUDA)), 1e-6);
+  at::Tensor want_q = drawtest::A(f.load("rms_rope_q_cuda")), want_k = drawtest::A(f.load("rms_rope_k_cuda"));
+  at::Tensor q_at = drawtest::A(q).cpu(), k_at = drawtest::A(k).cpu();
+  CHECK(sizes(q_at) == sizes(want_q));
+  CHECK_EQ(drawtest::dtype_str(q_at.scalar_type()), drawtest::dtype_str(at::kBFloat16));
   // 1e-3: same dtype, same ops, but the rms_norm kernel's reduction order is not promised.
-  CHECK(drawtest::rel_err(q, want_q, 1e-3) <= 1e-3);
-  CHECK(drawtest::rel_err(k, want_k, 1e-3) <= 1e-3);
-
-  if (at::cuda::is_available()) {
-    auto [qc, kc] = draw::rms_rope(drawtest::A(f.load("q")).to(at::kCUDA), drawtest::A(f.load("k")).to(at::kCUDA),
-                                   drawtest::A(f.load("pe")).to(at::kCUDA), drawtest::A(f.load("q_scale")).to(at::kCUDA),
-                                   drawtest::A(f.load("k_scale")).to(at::kCUDA), 1e-6);
-    CHECK(drawtest::rel_err(qc.cpu(), drawtest::A(f.load("rms_rope_q_cuda")), 1e-3) <= 1e-3);
-    CHECK(drawtest::rel_err(kc.cpu(), drawtest::A(f.load("rms_rope_k_cuda")), 1e-3) <= 1e-3);
-  }
-
+  CHECK(drawtest::rel_err(q_at, want_q, 1e-3) <= 1e-3);
+  CHECK(drawtest::rel_err(k_at, want_k, 1e-3) <= 1e-3);
   // q and k use different scales; sharing one would make the outputs equal.
-  CHECK_FALSE(at::equal(q, k));
-  auto [q2, k2] = draw::rms_rope(drawtest::A(f.load("q")), drawtest::A(f.load("k")), drawtest::A(f.load("pe")), drawtest::A(f.load("q_scale")),
-                                 drawtest::A(f.load("q_scale")), 1e-6);
-  CHECK_FALSE(at::equal(k2, want_k));
+  CHECK_FALSE(at::equal(q_at, k_at));
+  auto [q2, k2] = draw::rms_rope(drawtest::D(drawtest::A(f.load("q")).to(at::kCUDA)),
+                                 drawtest::D(drawtest::A(f.load("k")).to(at::kCUDA)),
+                                 drawtest::D(drawtest::A(f.load("pe")).to(at::kCUDA)),
+                                 drawtest::D(drawtest::A(f.load("q_scale")).to(at::kCUDA)),
+                                 drawtest::D(drawtest::A(f.load("q_scale")).to(at::kCUDA)), 1e-6);
+  CHECK_FALSE(at::equal(drawtest::A(k2).cpu(), want_k));
 }
-
 TEST_CASE("apply_rope1 trims the frequency table for a short segment") {
   const auto &f = ops_fixture();
-  at::Tensor pe = drawtest::A(f.load("pe"));  // [1, 1, 16, 64, 2, 2]
-  at::Tensor q = drawtest::A(f.load("q"));    // [1, 4, 16, 128]
+  at::Tensor pe = drawtest::A(f.load("pe")).to(at::kCUDA);  // [1, 1, 16, 64, 2, 2]
+  at::Tensor q = drawtest::A(f.load("q")).to(at::kCUDA);    // [1, 4, 16, 128]
 
   auto full = draw::apply_rope1(q, pe);
   // trim_rope_freqs keeps the PREFIX of the table, so a short input rotates with positions
@@ -109,15 +112,18 @@ TEST_CASE("apply_rope1 trims the frequency table for a short segment") {
 
 TEST_CASE("adaln matches eager/adaln.py:7-10") {
   const auto &f = ops_fixture();
-  at::Tensor got = draw::adaln(drawtest::A(f.load("adaln_x")), drawtest::A(f.load("adaln_scale")), drawtest::A(f.load("adaln_shift")), 1e-6);
-  at::Tensor want = drawtest::A(f.load("adaln"));
+  at::Tensor got = drawtest::A(draw::adaln(drawtest::D(drawtest::A(f.load("adaln_x")).to(at::kCUDA)),
+                               drawtest::D(drawtest::A(f.load("adaln_scale")).to(at::kCUDA)),
+                               drawtest::D(drawtest::A(f.load("adaln_shift")).to(at::kCUDA)), 1e-6).cpu());
+  at::Tensor want = drawtest::A(f.load("adaln_cuda"));
   CHECK(sizes(got) == sizes(want));
   CHECK(drawtest::rel_err(got, want, 1e-3) <= 1e-3);
 
   // shift=0 and scale=0 must reduce to a plain layer norm, which is the norm_out path.
-  at::Tensor zero_scale = at::zeros_like(drawtest::A(f.load("adaln_scale")));
-  at::Tensor plain = draw::adaln(drawtest::A(f.load("adaln_x")), zero_scale, zero_scale, 1e-6);
-  CHECK(drawtest::rel_err(plain, at::layer_norm(drawtest::A(f.load("adaln_x")), {512}, {}, {}, 1e-6), 1e-6) <= 1e-6);
+  at::Tensor zero_scale = at::zeros_like(drawtest::A(f.load("adaln_scale"))).to(at::kCUDA);
+  at::Tensor plain = drawtest::A(draw::adaln(drawtest::D(drawtest::A(f.load("adaln_x")).to(at::kCUDA)),
+                                             drawtest::D(zero_scale), drawtest::D(zero_scale), 1e-6).cpu());
+  CHECK(drawtest::rel_err(plain, at::layer_norm(drawtest::A(f.load("adaln_x")).to(at::kCUDA).cpu(), {512}, {}, {}, 1e-6), 1e-6) <= 1e-6);
   CHECK_FALSE(at::equal(plain, want));
   if (at::cuda::is_available()) {
     // The CUDA affine kernel against the same ATen ops on the same device, bitwise.
@@ -190,7 +196,9 @@ TEST_CASE("the fused adaln kernel is bitwise the ATen chain at the sampler's sha
 
 TEST_CASE("zero_centered_rms matches ZeroCenteredRMSNorm (weight is scale - 1)") {
   const auto &f = ops_fixture();
-  at::Tensor got = draw::zero_centered_rms(drawtest::A(f.load("zc_x")), drawtest::A(f.load("zc_weight")), 1e-6);
+  at::Tensor got = drawtest::A(draw::zero_centered_rms(drawtest::D(drawtest::A(f.load("zc_x")).to(at::kCUDA)),
+                                           drawtest::D(drawtest::A(f.load("zc_weight")).to(at::kCUDA)),
+                                           1e-6).cpu());
   at::Tensor want = drawtest::A(f.load("zc_out"));
   CHECK(sizes(got) == sizes(want));
   CHECK_EQ(drawtest::dtype_str(got.scalar_type()), drawtest::dtype_str(at::kBFloat16));
@@ -205,12 +213,12 @@ TEST_CASE("zero_centered_rms matches ZeroCenteredRMSNorm (weight is scale - 1)")
 
 TEST_CASE("vae_rms_norm matches wan/vae.py:50-61 in both gamma layouts") {
   const auto &f = ops_fixture();
-  at::Tensor got4 = draw::vae_rms_norm(drawtest::A(f.load("vae_x4")), drawtest::A(f.load("vae_gamma4")), 64);
+  at::Tensor got4 = drawtest::A(draw::vae_rms_norm(drawtest::D(drawtest::A(f.load("vae_x4")).to(at::kCUDA)), drawtest::D(drawtest::A(f.load("vae_gamma4")).to(at::kCUDA)), 64).cpu());
   at::Tensor want4 = drawtest::A(f.load("vae_out4"));
   CHECK(sizes(got4) == sizes(want4));
   CHECK(drawtest::rel_err(got4, want4, 1e-3) <= 1e-3);
 
-  at::Tensor got5 = draw::vae_rms_norm(drawtest::A(f.load("vae_x5")), drawtest::A(f.load("vae_gamma5")), 64);
+  at::Tensor got5 = drawtest::A(draw::vae_rms_norm(drawtest::D(drawtest::A(f.load("vae_x5")).to(at::kCUDA)), drawtest::D(drawtest::A(f.load("vae_gamma5")).to(at::kCUDA)), 64).cpu());
   at::Tensor want5 = drawtest::A(f.load("vae_out5"));
   CHECK(sizes(got5) == sizes(want5));
   CHECK(drawtest::rel_err(got5, want5, 1e-3) <= 1e-3);
@@ -218,17 +226,19 @@ TEST_CASE("vae_rms_norm matches wan/vae.py:50-61 in both gamma layouts") {
   // F.normalize works along the channel axis, so with gamma=1 every spatial position ends
   // up with a channel vector of norm sqrt(dim); the whole tensor's Frobenius norm is then
   // sqrt(dim) * sqrt(H*W).
-  at::Tensor unit = draw::vae_rms_norm(drawtest::A(f.load("vae_x4")), at::ones_like(drawtest::A(f.load("vae_gamma4"))), 64);
+  at::Tensor unit = drawtest::A(draw::vae_rms_norm(drawtest::D(drawtest::A(f.load("vae_x4")).to(at::kCUDA)), drawtest::D(at::ones_like(drawtest::A(f.load("vae_gamma4"))).to(at::kCUDA)), 64).cpu());
   const double want_norm = std::sqrt(64.0) * std::sqrt(8.0 * 8.0);
   CHECK(std::abs(unit.norm().item<double>() - want_norm) < 1e-3);
 }
 
 TEST_CASE("rms_norm_fp32 runs in the input dtype with the weight cast") {
   const auto &f = ops_fixture();
-  at::Tensor got = draw::rms_norm_fp32(drawtest::A(f.load("zc_x")), drawtest::A(f.load("zc_weight")), 1e-6);
+  at::Tensor xref = drawtest::A(f.load("zc_x")).to(at::kCUDA);
+  at::Tensor wref = drawtest::A(f.load("zc_weight")).to(at::kCUDA);
+  at::Tensor got = drawtest::A(draw::rms_norm_fp32(drawtest::D(xref), drawtest::D(wref), 1e-6).cpu());
   CHECK(sizes(got) == std::vector<int64_t>({1, 16, 512}));
   CHECK_EQ(drawtest::dtype_str(got.scalar_type()), drawtest::dtype_str(at::kBFloat16));
-  CHECK(at::equal(got, at::rms_norm(drawtest::A(f.load("zc_x")), {512}, drawtest::A(f.load("zc_weight")), 1e-6)));
+  CHECK(at::equal(got, at::rms_norm(xref, {512}, wref, 1e-6).cpu()));
   // Not the same as the zero-centered variant.
   CHECK_FALSE(at::equal(got, drawtest::A(f.load("zc_out"))));
 }
@@ -325,14 +335,15 @@ TEST_CASE("aminmax over the last dim and nonzero are bitwise the ATen walks") {
     CHECK(at::equal(gmn, wmn));
     CHECK(at::equal(gmx, wmx));
   }
-  // NaN propagates into both outputs (ATen's MinMaxOps isnan selection).
+  // NaN propagates into both outputs (ATen's MinMaxOps isnan selection); the
+  // compare is bitwise (int-viewed) because at::equal treats NaN != NaN.
   {
     at::Tensor x = at::randn({4, 16}, at::TensorOptions().dtype(at::kFloat).device(at::kCUDA));
     x[2][5] = std::numeric_limits<float>::quiet_NaN();
     auto [gmn, gmx] = draw::reduce_aminmax_lastdim(x);
     auto [wmn, wmx] = at::aminmax(x, -1, true);
-    CHECK(at::equal(gmn, wmn));
-    CHECK(at::equal(gmx, wmx));
+    CHECK(at::equal(gmn.view(at::kInt), wmn.view(at::kInt)));
+    CHECK(at::equal(gmx.view(at::kInt), wmx.view(at::kInt)));
     CHECK(std::isnan(wmn[2][0].item<double>()));
     CHECK(std::isnan(wmx[2][0].item<double>()));
   }
@@ -340,16 +351,20 @@ TEST_CASE("aminmax over the last dim and nonzero are bitwise the ATen walks") {
   // sparse, all-true, empty), CPU bool, output shape {n, 1} like ATen's.
   {
     auto bopts = at::TensorOptions().dtype(at::kBool).device(at::kCUDA);
-    for (const auto &mask :
-         {at::ones({64}, bopts), at::tensor({0, 1, 0, 1, 1, 0}, bopts),
-          at::zeros({33}, bopts)}) {
+    at::Tensor sparse_mask = at::zeros({6}, bopts);
+    sparse_mask[1].fill_(true);
+    sparse_mask[3].fill_(true);
+    sparse_mask[4].fill_(true);
+    for (const auto &mask : {at::ones({64}, bopts), sparse_mask, at::zeros({33}, bopts)}) {
       at::Tensor got = draw::nonzero(mask);
       at::Tensor want = at::nonzero(mask);
+      (void)got; (void)want;
       CHECK(sizes(got) == sizes(want));
       CHECK(at::equal(got, want));
     }
-    const at::Tensor cpu_mask = at::tensor({true, false, true, false},
-                                           at::TensorOptions().dtype(at::kBool));
+    at::Tensor cpu_mask = at::zeros({4}, at::TensorOptions().dtype(at::kBool));
+    cpu_mask[0].fill_(true);
+    cpu_mask[2].fill_(true);
     CHECK(at::equal(draw::nonzero(cpu_mask), at::nonzero(cpu_mask)));
     // Outside the claim: 2-D and non-bool throw.
     CHECK_THROWS_AS(draw::nonzero(at::ones({4, 4}, bopts)), std::runtime_error);

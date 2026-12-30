@@ -8,6 +8,8 @@
 
 #include <torch/torch.h>
 
+#include <type_traits>
+
 #include "aten_compat.h"
 #include "quant.h"
 #include "draw_core/sampler.h"
@@ -330,9 +332,29 @@ inline at::Tensor create_ones(at::IntArrayRef sizes, const at::TensorOptions &o)
   return compat::to_aten(draw::create_ones(IntArrayRef(sizes.data(), sizes.size()),
                                            opts_dtype(o), opts_device(o)));
 }
-inline at::Tensor create_full(at::IntArrayRef sizes, double value, const at::TensorOptions &o) {
-  return compat::to_aten(draw::create_full(IntArrayRef(sizes.data(), sizes.size()), value,
-                                           opts_dtype(o), opts_device(o)));
+// infer_full_options: without an explicit dtype the fill scalar's KIND picks it -
+// integral -> kLong, floating -> the default dtype. The kind is only visible in
+// the argument's type, so the overloads are constrained templates (an int
+// literal is equally convertible to double and int64_t - a plain pair would be
+// ambiguous).
+template <typename V>
+  requires std::is_floating_point_v<V>
+inline at::Tensor create_full(at::IntArrayRef sizes, V value, const at::TensorOptions &o) {
+  return compat::to_aten(draw::create_full(IntArrayRef(sizes.data(), sizes.size()),
+                                           static_cast<double>(value), opts_dtype(o),
+                                           opts_device(o)));
+}
+template <typename V>
+  requires std::is_integral_v<V>
+inline at::Tensor create_full(at::IntArrayRef sizes, V value, const at::TensorOptions &o) {
+  if (o.dtype_opt().has_value()) {
+    return compat::to_aten(draw::create_full(IntArrayRef(sizes.data(), sizes.size()),
+                                             static_cast<double>(value), opts_dtype(o),
+                                             opts_device(o)));
+  }
+  return compat::to_aten(draw::create_full(IntArrayRef(sizes.data(), sizes.size()),
+                                           static_cast<double>(value), DType::Long,
+                                           opts_device(o)));
 }
 inline at::Tensor create_zeros(at::IntArrayRef sizes, at::ScalarType dtype, at::Device device) {
   return compat::to_aten(draw::create_zeros(IntArrayRef(sizes.data(), sizes.size()),
