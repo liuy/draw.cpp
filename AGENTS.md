@@ -922,4 +922,4 @@ widget 值、缓存状态），必须显式 pin 语义或拒绝支持该形态�
 
 ## 性能验收规则
 
-迁移/优化轮的 bench 验收必须含**同命令全步口径的 on/off A/B**（完整 25/50 步 gen 各跑一次对比），e2e 车道（2 步锚）与 op 表探不到逐步热路径的回退——判例：creation 轮的 cat 非连续臂标量核慢 6.1 倍（41 vs 250 GB/s），op 表全平、e2e 车道墙钟一致，全步 A/B 才暴露 +4%。搬运类核的健全性检查 = 实测带宽对 memcpy 理论值（连续臂 ~250 GB/s @4060 Ti）。
+迁移/优化轮的 bench 验收必须含**同命令全步口径的 on/off A/B**（完整 25/50 步 gen 各跑一次对比），e2e 车道（2 步锚）与 op 表探不到逐步热路径的回退——判例：creation 轮的 cat 非连续臂标量核慢 6.1 倍（41 vs 250 GB/s），op 表全平、e2e 车道墙钟一致，全步 A/B 才暴露 +4%。搬运类核的健全性检查 = 实测带宽对 memcpy 理论值（连续臂 ~250 GB/s @4060 Ti）。带宽收满后拷贝仍热 = 拷贝不该存在：先查 ops 是否传播 memory format（ eltwise 走 `is_contiguous(ChannelsLast)` flat 快路径、H-narrow 条窗天然 CL 连续），纯布局移动不改字节，六锚逐字节即免费验证器；但 conv 权重的 load 期预转换只对"全部调用点都吃 CL 输入"的安全集做——suggest 看 input 和 weight，权重布局一换 cudnn 引擎就换（判例见 docs/de-libtorch.md §二十四）。

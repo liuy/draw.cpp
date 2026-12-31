@@ -1220,3 +1220,54 @@ draw_core 闸门 clean。
 flux3 vae 2154 / qwen vae 1531（目标 1400/1356）未达：余量 = 转置物化 150 GB/s 地板 +
 分条语义乘数 + 相入场（空 cache/上传/plan 首建 ~470 ms）三块无带宽可收的项，收口需动
 语义或持久化 plan 缓存——专项裁决，见 docs/bench.md 2026-12-31 节。
+
+## 二十四、布局传播轮（2026-12-31）：VAE 拷贝风暴根除
+### 判例：带宽修满 ≠ 拷贝合理——先问该不该存在，再问快不快
+修复轮 II 把 copy 族修到 memcpy 平价后，untiled 腿 VAE 窗口仍有 936ms 纯布局搬运
+（2435 次拷贝 ÷ ~60 conv ≈ 每 conv 40 次布局转换，conv 本体才 225ms）。根因不是带宽
+而是拷贝的存在本身：**ops 不传播 memory format**——eltwise/二元的核写回 NCHW 紧凑
+布局（或对 CL 输入走 gather→核→scatter 的 stage 舞步），CL 链每过一 op 断一次，下一个
+conv/gn 重新 `.contiguous(ChannelsLast)` 物化。ATen 时代 TensorIterator 保布局 +
+conv 直接吃 strided，零此开销。修复清单（位级由六锚逐字节免费验证——纯布局移动不改
+字节）：
+- **elt 族 CL 快路径**（elt.cpp）：`is_contiguous(ChannelsLast/3d)` 的 CUDA 张量
+  （含 H-narrow 条窗——c10 的 size-1 维跳过 stride 检查，条窗本来就是 CL 连续，这是
+  整个设计能成立的支点）直接以 flat 核走 CL 存储序，输出 `empty_like(x, CL)`；逐元素
+  IEEE op 的值与地址序无关，位级由构造保证。
+- **conv 偏置加**：`(1,C,1,1)` 广播在 CL flat 序里通道恰是 `i % C`，即核的 db 循环——
+  原 stage 舞步（3 pass）变 1 pass 原地。
+- **strip 累加**：`dst.add_(rows)`/`copy_(rows)` 两侧都是 CL 连续视图时是同一 flat 序的
+  常量偏移错位——flat 原地加 / `cudaMemcpyAsync` D2D 直通（无 sync，391 次排空判例）。
+- **kitchen_gn 体融合**：strip 窗口的 permute/cast/fold/silu/pad/CL3d-materialize 链
+  （~38B/元素流量）塌缩成单程核（4B）：norm 臂 = fma→fp16 舍入→silu→fp16 舍入
+  （ATen 值序列逐字，fold 与 silu 之间的 fp16 舍入是 load-bearing）+ pad 环零，CL3d
+  →CL3d；stats3d = CL3d→行序 fp32 线的 tile 核。
+- **conv 权重 load 期 KRSC 预转换**（安全集）：仅限所有调用点都吃 CL 输入的 conv
+  （conv_in/conv_out/conv1/conv2/upsample/downsample/quant_conv/enc 同名）；post_quant
+  （输入 NCHW z）、attn q/k/v/proj（group_norm 强制 NCHW）、nin_shortcut 保持 NCHW——
+  `cudnn_conv_suggest_memory_format` 看 input **和** weight，权重布局一换 suggest 就翻，
+  cudnn 引擎随布局走、归约序随引擎走，位级即红。这是"load 时一次转好"红线的边界：
+  **转不转由调用点的 suggest 全集决定，不由权重本身决定。**
+- **CPU 标量原地直走**：scalar_op_into 的 CPU strided 臂去掉 gather/stage/scatter
+  （每元素一次直接带步长访存，值同）。
+### 判例附注（本轮踩过的坑，各有一次归因）
+1. **grid 必须覆盖全部工作**（AGENTS 守则的复课）：ew_strided 首版无 grid-stride 循环，
+   32768 block × 256 线程盖不住 >8.4M 元素的 dup_up 加法，尾部静默不写——位级闸门抓到。
+2. **探针的输入模式要抗地址错位**：stats tile 核的 plane 少乘一个 W，首个自写探针用
+   1/-2 奇偶填充——错位地址的奇偶不变，探针全绿假阴性；换逐元素独立值后当场抓出。
+   布局类探针的填充值必须逐元素可区分，不能共享模式。
+3. **融合核的两版演化**：stats tile 首版 store 走 lane=c0（line 的 c0 是最外维，步长
+   HW×4B，全散）——改 lane=w（128B 连续）后仍 164ms；真正大头是 level0 的 cpg=4：
+   通道 run 只有 4 个元素，任何 c-lane 组织都只用 1/8 半区。终版单元改为 32-通道窗
+   （跨 g 连续），任意 cpg 满载，43ms 收口。教训：**CL 布局的连续 run 长度 = cpg，
+   tile 设计由它决定，不由"转置"这个抽象决定。**
+### 收口数字
+flux3 vae untiled 2154 → **1227-1296ms**（目标 ≤1400 收口）；VAE 窗口拷贝族
+936 → ~105ms；tiled 腿 10700 → 6450-6927（comfy 同款 3770，余量为每 tile ~600ms host
+停顿，专项轮）。锚钉出处复核（belt-and-suspenders）：dump_flux3.py 三腿（dev/base/base-i2i）
+重跑，terminal latent 对服务器锚 bitwise True max_abs 0.0；锚 PNG md5 表
+（klein_ref_s7_2step=609f1894、klein_base_ref_s7=ceab4e32、klein_base_i2i_s7=3290c41a、
+klein_ref_s7=d6a1cad8）与 fixtures 钉值逐一相符——钉子=comfy 字节非我们输出。
+qwen vae：8B TE 权重不在本机未重测；dup_up strip add_ 的 stage 舞步（3 pass）已换
+draw_ew_strided 单程（test_vae 位级绿），1531 里的拷贝大头（strip 重组 copy_ 与参照同价）
+不动。

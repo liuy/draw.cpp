@@ -38,27 +38,35 @@ adaln 全行 3250 + prefix 3200 次；分母 = e2e 锚点的 DiT 每样本预算
 ComfyUI 运行时禁用 cuda/triton 的现役状态对 eager(dispatch) 行生效（bench 进程不 import
 comfy 就不受限；可达性勘误见 AGENTS.md）。换卡/换 torch 版本需重跑 `make bench`。
 
-## 2026-12-31 基线（修复轮 II：copy 族带宽平价；覆盖前一节整机数字）
-环境同 2026-12-27 节。M5 摘链引入的 VAE/TE 回退由两步收束：`4cdfea0`（向量化 copy/cast 族）
-+ 本轮（copy 族寻址方式重排）。整机口径 = 同命令全步 gen（flux3 16 步 / qwen 25 步，各两轮
-取稳态）：
+## 2026-12-31 基线（布局传播轮：VAE 拷贝风暴根除；覆盖 2026-12-31 修复轮 II 的整机数字）
+环境同 2026-12-27 节。前一节把 copy 族带宽修到 memcpy 平价后，本轮问的是"拷贝该不该存在"：
+VAE 链的 ops（eltwise/二元的 stage 舞步、kitchen_gn 的 permute/cast/fold/silu/pad 链）不传播
+channels-last，每个 conv/gn 之后重新物化——nsys 实证 untiled 腿 VAE 窗口 936ms 纯布局搬运
+（copy_tiled 322/802 + copy_perm 297/665 + copy_cast_rows 252/766 + copy_rows 65/292）对
+conv 本体 225ms。本轮修复：elt 族 CL 快路径（flat 核直接走 CL 存储序，含 H-narrow 条窗——
+c10 的 size-1 维跳过 stride 检查故条窗本来就是 CL 连续）、kitchen_gn 体融合（stats3d 的
+CL3d→行序 fp32 tile 核 + normalize+silu+pad 单程 CL3d→CL3d 核）、strip 累加/copy_ 的 CL-flat
+直通、conv 权重 load 期 KRSC 预转换（安全集：仅全 CL 输入位点；post_quant/attn qkvp/
+nin_shortcut 保持 NCHW，否则 suggest 翻转换 cudnn 引擎动归约序）、CPU 标量原地直走。
 
 | 相 | 回退账目标 | 本轮稳态 | 判定 |
 |---|---|---|---|
-| flux3 te | ≤1750 ms | **1129 ms** | ✓ |
-| flux3 sample | ≤0.67 s/it | **0.59 s/it** | ✓ |
-| flux3 vae | ≤1400 ms | **2154 ms**（入账 11536，5.4×已收） | ✗ 余 1.54× |
-| qwen te | ≤2255 ms | **1748 ms** | ✓ |
-| qwen sample | ≤1.44 s/it | **1.42 s/it** | ✓ |
-| qwen vae | ≤1356 ms | **1531 ms**（入账 3078，2.0×已收） | ✗ 余 1.13× |
+| flux3 te | ≤1750 ms | **1143-1663 ms** | ✓ |
+| flux3 sample | ≤0.67 s/it | **0.59-0.61 s/it** | ✓ |
+| flux3 vae | ≤1400 ms | **1227-1296 ms**（untiled 基准腿） | ✓ 收口 |
+| qwen te / sample | ≤2255 / ≤1.44 | 不变（权重不在本机，未重测；qwen decode 的 dup_up strip add_ 同病已修，test_vae 位级绿） | — |
+| qwen vae | ≤1356 ms | 未重测（8B TE 权重缺）；上轮 1531 的拷贝大头是 strip 重组 copy_（与参照同价）+ dup_up stage 舞步（本轮已消） | — |
 
-vae 余量的实测归因（DRAW_COPY_PROFILE 形状×时长表 + nsys 分窗，全部复测过）：VAE 链的
-字节搬运已到 106-244 GB/s（ memcpy 平价 244；对照:ATen TensorIterator 对 5-D permute
-物化一般 ≤150），剩余无带宽可收的三块——① 转置物化（CL↔NCHW/CL3d + upsample 交错）稳定
-在 ~150 GB/s 平台（smem tile 的 load/store 双相已全对齐，重写无增益）；② strip_apply/分条
-语义乘数（STRIP_ELEMS=2^24 把整块 GN+conv 链乘 2-4 遍，字节账对得上，ATen 同付）；
-③ 相入场的空 cache + 权重 H2D + cudnn plan 首建（~470 ms，ATen 时代同付）。收口 VAE 余量
-需要动语义（减一次物化）或 plan 缓存持久化，均越位级/忠实红线，留给专项裁决。
+nsys after（untiled 腿 VAE 窗口，同口径）：拷贝族 936 → **~105ms**（tiled 4.3/66 + cast 3.6/480
++ memcpy 94/372——后者是 strip 重组语义拷贝 + 相入场 H2D/D2H）+ stats_cast 43ms（新核，
+NAIVE 首版 233ms 的教训：CL3d 的 c-run 只有 cpg 个元素，按 line 序逐元素写会把读打成一元素
+一 sector；终版每 warp 单元 = (帧, h, 32-w tile, 32-c 窗)，两侧全 64/128B 连续）。
+**untiled 是基准腿**：Auto/锚/bench 实测走的腿（staged VRAM 放得下；comfy 侧放不下是 comfy 的
+事，其 untiled 峰值 ~5.7GB）。tiled 腿 10700 → **6450-6927ms**（strip 链重物化是乘数，随本
+轮融合塌缩）；comfy 同款算法同卡实测 decode_tiled_(64,64,16) = **3770ms**（3 轮稳定，bit 确
+定）——我们余量 ~1.7×，nsys 归因 = 每 tile ~600ms 的 host 停顿（8 个 >100ms gap 共 3.98s，
+紧跟每 tile 像素 D2H 之后的 CPU fp32 累积/feather 路径；narrow.mul_ 的 staging 舞步已修但
+gap 未缩），收口需专项轮。
 ## 2026-12-27 基线（第二十七轮 K=4096 核预取调优 + TE 双 prompt 调度；第二十八轮刷新 e2e 口径，op 表未动）
 
 环境：RTX 4060 Ti 16GB / driver 580.178.04 / libtorch 2.14.0+cu126（venv214 torch 同版同核）/ zlib 1.2.11（系统与 venv 同版）。测量方法见「方法论」。第十八轮落地 rms_rope / adaln / swiglu 三个位级融合核；第二十二轮修复 rms_rope 融合核在 packed-qkv 分块视图上的 guard 失配；**第二十三轮实现 prefix-KV（1d61dcc3 语义：前缀单独前向 + 每 conditioning 一槽的跨步 K/V 缓存）并把位级锚整体迁移到新栈 ComfyUI（42fcf290）**——VAE 同步跟随 3c786618 的 t=1 conv2d 折叠与 encode 分条；**第二十四轮重写 swiglu 融合核为 B-寄存器管线（4414→1946µs，过 native 线）并给 K=4096 投影族补上融合 rotate→quant 核（全链 -13-14%）**；**第二十七轮给该核补 L2 行预取 + 32 行/块（653→517µs，N=4096 全链 2357→2298µs），TE 相改双 prompt 层锁步 + 侧流权重预取（txt2img TE 相 4.81→2.26s）**。
