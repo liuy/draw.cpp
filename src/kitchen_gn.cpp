@@ -41,6 +41,15 @@ Tensor repeat_idx(int64_t num_groups, int64_t cpg, Device dev) {
   return idx;
 }
 
+// The fused strip arms claim exactly the flux2 decode geometry: fp16 CUDA in
+// the CL3d storage order (the strip windows are H-narrows of CL tensors, which
+// c10 counts CL3d-contiguous - the size-1 batch/frame dims skip their stride
+// check). Everything else (tests, future layouts) takes the generic walk below.
+bool strip_claim(const Tensor &x) {
+  return x.dim() == 5 && x.is_cuda() && x.scalar_type() == DType::Half &&
+         x.numel() > 0 && x.is_contiguous(MemoryFormat::ChannelsLast3d);
+}
+
 }  // namespace
 
 Tensor kitchen_group_norm_stats3d(const Tensor &x_in, int64_t num_groups, double eps) {
@@ -51,6 +60,17 @@ Tensor kitchen_group_norm_stats3d(const Tensor &x_in, int64_t num_groups, double
   // group_norm_pad3d.py:14-16: reshape materializes the permuted view
   // contiguously, then the fp32 cast; var_mean over the last dim rides the
   // ported Welford reduction (fp32, correction 0, no sqrt).
+  if (strip_claim(x_in) && x_in.size(1) / num_groups <= 32) {
+    const int64_t b = x_in.size(0), c = x_in.size(1), t = x_in.size(2), h = x_in.size(3),
+                  w = x_in.size(4);
+    Tensor frames = empty({b * t, num_groups, (c / num_groups) * h * w},
+                          TensorOptions().dtype_(DType::Float).device_(x_in.device()));
+    draw_stats_cast_f16(x_in.const_data_ptr(), frames.data_ptr(), b, t, c, num_groups, h, w,
+                        frames.numel(), stream());
+    auto [var, mean] = reduce_var_mean_lastdim(frames);
+    Tensor rstd = fam::unary(var + eps, fam::UOp::Rsqrt);
+    return stack({mean, rstd}, -1);
+  }
   Tensor frames = x_in.permute(IntArrayRef({0, 2, 1, 3, 4}))
                       .reshape({x_in.size(0) * x_in.size(2), num_groups, -1})
                       .to(DType::Float);
@@ -79,6 +99,50 @@ Tensor kitchen_group_norm_silu_pad3d(const Tensor &x_in, const Tensor &weight_in
   }
   if (!zero_pad) {
     throw std::runtime_error("reflect padding is not ported (the fused VAE path is zero_pad)");
+  }
+  // The fused arm: one pass from the CL3d window to the padded CL3d window.
+  // scale/shift keep the reference construction bit for bit (mul_col_bc /
+  // neg / add on the tiny (BT, C) fp32 tables); the folded+silu+pad body moves
+  // into draw_gn_f16_silu_pad with the ATen value sequence (fma -> fp16 store
+  // -> silu -> fp16 store).
+  if (strip_claim(x_in)) {
+    const int64_t hp = h + top + bottom, wp = w + left + right;
+    Tensor out = empty({b, c, t, hp, wp}, TensorOptions().dtype_(DType::Half).device_(x_in.device()),
+                       MemoryFormat::ChannelsLast3d);
+    if (!weight_in.defined()) {
+      draw_silu_pad_f16(x_in.const_data_ptr(), out.data_ptr(), b, c, t, h, w, hp, wp, left, top,
+                        silu ? 1 : 0, out.numel(), stream());
+      return out;
+    }
+    if (!stats_in.defined() || stats_in.dim() != 3 || stats_in.size(0) != b * t ||
+        stats_in.size(1) != num_groups || stats_in.size(2) != 2) {
+      throw std::runtime_error("stats must be [B*T, num_groups, 2]");
+    }
+    require_cuda(stats_in, "silu_pad3d");
+    const int64_t cpg = c / num_groups;
+    // group_norm_pad3d.py:50-57: [..., 1] and [..., 0] columns, each channel index
+    // repeated cpg times along dim 1 (the repeat_interleave walk = an index_select
+    // over the expanded arange, both pure byte moves). The device index rides the
+    // (num_groups, cpg) cache - see repeat_idx.
+    Tensor idx = repeat_idx(num_groups, cpg, x_in.device());
+    Tensor weight = weight_in.to(x_in.scalar_type());
+    Tensor bias = bias_in.defined() ? bias_in.to(x_in.scalar_type()) : Tensor();
+    Tensor weight_f32 = weight.to(DType::Float).contiguous();
+    // The select columns ride the channels-last-3d stats layout: a strided view
+    // the gather claim can't take directly, so the columns materialize first -
+    // a value-neutral byte move (gather semantics don't read the source layout).
+    Tensor rep_mean = index_select(stats_in.select(-1, 0).contiguous(), 1, idx);
+    Tensor rep_rstd = index_select(stats_in.select(-1, 1).contiguous(), 1, idx);
+    // group_norm_pad3d.py:52-53: scale = rstd.broadcast * weight; shift =
+    // -mean.broadcast * SCALE (not weight - the scale factor carries the rstd).
+    Tensor scale = fam::mul_col_bc(rep_rstd, weight_f32);
+    Tensor shift = fam::mul_col_bc(fam::unary(rep_mean, fam::UOp::Neg), scale);
+    if (bias.defined()) {
+      shift = fam::add(shift, bias.to(DType::Float).contiguous());
+    }
+    draw_gn_f16_silu_pad(x_in.const_data_ptr(), scale.const_data_ptr(), shift.const_data_ptr(),
+                         out.data_ptr(), b, c, t, h, w, hp, wp, left, top, out.numel(), stream());
+    return out;
   }
   Tensor x = x_in;
   if (!weight_in.defined()) {

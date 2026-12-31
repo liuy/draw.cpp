@@ -3262,3 +3262,219 @@ extern "C" void draw_elt_addcmul_f32(const void *self_f32, const void *t1_f32, c
       static_cast<int>(mid), d, t2_form);
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
+
+// ---------------------------------------------------------------------------
+// The flux2 VAE strip-chain fusion: kitchen_gn's permute/cast/fold/silu/pad/
+// materialize chain collapses into one pass that reads the CL3d strip window
+// and writes the padded CL3d window directly. The per-element value sequence
+// is the ATen chain's verbatim: fma(y_f32, scale, shift) (one rounding) -> fp16
+// store (RN) -> silu in fp32 opmath on the ROUNDED value -> fp16 store (RN);
+// padded positions are zero. Consecutive threads walk consecutive channels
+// (the CL3d storage order), so loads, scale/shift gathers and stores are all
+// coalesced.
+namespace {
+
+__device__ __forceinline__ float f16_load(const void *p, int64_t i) {
+  return __half2float(*reinterpret_cast<const __half *>(static_cast<const uint16_t *>(p) + i));
+}
+__device__ __forceinline__ void f16_store(void *p, int64_t i, float v) {
+  const __half h = __float2half(v);
+  static_cast<uint16_t *>(p)[i] = *reinterpret_cast<const uint16_t *>(&h);
+}
+// The fp16 round-trip (the .to(Half) store between the fold and the silu).
+__device__ __forceinline__ float f16_round(float v) {
+  const __half h = __float2half(v);
+  return __half2float(h);
+}
+
+// The normed strip body: out = half(silu(half(fma(in, scale[bt*C+c],
+// shift[bt*C+c])))), zero on the padded ring. Flat indices decompose the CL3d
+// storage order (channel fastest); in is (B,C,T,H,W), out (B,C,T,Hp,Wp).
+__global__ void gn_f16_silu_pad_kernel(const void *in, const void *scale, const void *shift,
+                                       void *out, int64_t C, int64_t T, int64_t H, int64_t W,
+                                       int64_t Hp, int64_t Wp, int64_t pad_l, int64_t pad_t,
+                                       int64_t total) {
+  const int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i >= total) return;
+  const int64_t c = i % C;
+  int64_t r = i / C;
+  const int64_t w = r % Wp;
+  r /= Wp;
+  const int64_t h = r % Hp;
+  r /= Hp;
+  const int64_t t = r % T;
+  const int64_t b = r / T;
+  const int64_t h_in = h - pad_t;
+  const int64_t w_in = w - pad_l;
+  if (h_in < 0 || h_in >= H || w_in < 0 || w_in >= W) {
+    f16_store(out, i, 0.0f);
+    return;
+  }
+  const int64_t in_i = c + C * (w_in + W * (h_in + H * (t + T * b)));
+  const float v = f16_load(in, in_i);
+  const int64_t sc_i = (b * T + t) * C + c;
+  const float folded = __fmaf_rn(v, static_cast<const float *>(scale)[sc_i],
+                                 static_cast<const float *>(shift)[sc_i]);
+  // the fp16 store between fold and silu is load-bearing: the reference silus
+  // the rounded fp16 value, not the fp32 fma result.
+  const float rounded = f16_round(folded);
+  f16_store(out, i, rounded / (1.0f + expf(-rounded)));
+}
+
+// The normless arm: pad (+ optional silu) into the padded CL3d output.
+__global__ void silu_pad_f16_kernel(const void *in, void *out, int64_t C, int64_t T, int64_t H,
+                                    int64_t W, int64_t Hp, int64_t Wp, int64_t pad_l,
+                                    int64_t pad_t, int silu, int64_t total) {
+  const int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i >= total) return;
+  const int64_t c = i % C;
+  int64_t r = i / C;
+  const int64_t w = r % Wp;
+  r /= Wp;
+  const int64_t h = r % Hp;
+  r /= Hp;
+  const int64_t t = r % T;
+  const int64_t b = r / T;
+  const int64_t h_in = h - pad_t;
+  const int64_t w_in = w - pad_l;
+  if (h_in < 0 || h_in >= H || w_in < 0 || w_in >= W) {
+    f16_store(out, i, 0.0f);
+    return;
+  }
+  const int64_t in_i = c + C * (w_in + W * (h_in + H * (t + T * b)));
+  const float v = f16_load(in, in_i);
+  f16_store(out, i, silu ? v / (1.0f + expf(-v)) : v);
+}
+
+// stats3d's gather+cast: in (B,C,T,H,W) CL3d fp16 -> out (B*T, G, (C/G)*H*W)
+// fp32 rows ordered (c0, h, w) - the permute+reshape materialization's exact
+// element order, widened fp16->fp32 (exact). One warp per (row, h, 32-wide w
+// tile): the load walks cpg consecutive channels (32 B sectors, the CL3d
+// c-fastest run) and the store walks 32 consecutive w (the line's w-fastest
+// run) - both sides coalesced, transposed through the per-warp smem tile.
+__global__ void stats_cast_f16_kernel(const void *in, void *out, int64_t C, int64_t T, int64_t H,
+                                      int64_t W, int64_t cpg, int64_t total) {
+  extern __shared__ float stats_smem[];
+  const int lane = static_cast<int>(threadIdx.x) & 31;
+  const int warp = static_cast<int>(threadIdx.x) >> 5;
+  const int warps_per_block = static_cast<int>(blockDim.x) >> 5;
+  float *tile = stats_smem + static_cast<int64_t>(warp) * 32 * 32;  // [w][c]
+  const int64_t hw = H * W;
+  const int64_t row = cpg * hw;
+  const int64_t wt = (W + 31) / 32;
+  const int64_t cb = C / 32;  // 32-channel windows per frame
+  const int64_t nwarps = static_cast<int64_t>(gridDim.x) * warps_per_block;
+  const int64_t bt_count = total / (C * H * W);
+  const int64_t units = bt_count * H * wt * cb;  // one warp-unit per (frame, h, w-tile, 32-c window)
+  for (int64_t u = static_cast<int64_t>(blockIdx.x) * warps_per_block + warp; u < units;
+       u += nwarps) {
+    const int64_t cb_idx = u % cb;
+    const int64_t rem = u / cb;
+    const int64_t w_base = (rem % wt) * 32;
+    const int64_t h = (rem / wt) % H;
+    const int64_t bt = rem / (wt * H);
+    const int64_t b = bt / T;
+    const int64_t t = bt % T;
+    const int64_t c_base = cb_idx * 32;
+    const int64_t plane = C * (W * (H * (t + T * b)) + W * h);
+    for (int j = 0; j < 32; j++) {
+      if (w_base + j < W) {
+        tile[j * 32 + lane] = f16_load(in, c_base + lane + C * (w_base + j) + plane);
+      }
+    }
+    __syncwarp();
+    // store: lanes walk w (128 B contiguous on the line), j walks the 32-channel
+    // window split into per-group (g, c0) slots
+    const int64_t w = w_base + lane;
+    if (w < W) {
+      for (int j = 0; j < 32; j++) {
+        const int64_t c = c_base + j;
+        const int64_t g = c / cpg;
+        const int64_t c0 = c % cpg;
+        static_cast<float *>(out)[(bt * C / cpg + g) * row + c0 * hw + h * W + w] =
+            tile[lane * 32 + j];
+      }
+    }
+    __syncwarp();
+  }
+}
+
+// General strided elementwise (<= 8 dims, element-unit strides): out = a (op) b
+// over the logical index. op codes = draw_ew_binary's (0 add / 1 sub / 2 mul /
+// 3 div); fp16/bf16/fp32 via ew_load/ew_store. The in-place strip accumulate
+// arm: a and out share the buffer (aliasing is per-element, safe).
+__global__ void ew_strided_kernel(const void *a, CreateArr8 a_strides, const void *b,
+                                  CreateArr8 b_strides, void *out, CreateArr8 out_strides,
+                                  CreateArr8 sizes, int ndim, int op, int code, int64_t total) {
+  const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+  for (int64_t li = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; li < total;
+       li += stride) {
+    int64_t ia = 0, ib = 0, io = 0;
+    int64_t rest = li;
+    for (int d = ndim - 1; d >= 0; d--) {
+      const int64_t idx = rest % sizes.v[d];
+      rest /= sizes.v[d];
+      ia += a_strides.v[d] * idx;
+      ib += b_strides.v[d] * idx;
+      io += out_strides.v[d] * idx;
+    }
+    const float va = ew_load(a, ia, code);
+    const float vb = ew_load(b, ib, code);
+    float r;
+    switch (op) {
+      case kEltAdd: r = va + vb; break;
+      case kEltSub: r = va - vb; break;
+      case kEltMul: r = va * vb; break;
+      default: r = va / vb; break;
+    }
+    ew_store(out, io, r, code);
+  }
+}
+
+}  // namespace
+
+extern "C" void draw_gn_f16_silu_pad(const void *in, const void *scale, const void *shift,
+                                     void *out, int64_t B, int64_t C, int64_t T, int64_t H,
+                                     int64_t W, int64_t Hp, int64_t Wp, int64_t pad_l,
+                                     int64_t pad_t, int64_t total, cudaStream_t stream) {
+  const int threads = kEltThreads;
+  const int64_t blocks = (total + threads - 1) / threads;
+  gn_f16_silu_pad_kernel<<<static_cast<unsigned>(blocks), threads, 0, stream>>>(
+      in, scale, shift, out, C, T, H, W, Hp, Wp, pad_l, pad_t, total);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+extern "C" void draw_silu_pad_f16(const void *in, void *out, int64_t B, int64_t C, int64_t T,
+                                  int64_t H, int64_t W, int64_t Hp, int64_t Wp, int64_t pad_l,
+                                  int64_t pad_t, int silu, int64_t total, cudaStream_t stream) {
+  const int threads = kEltThreads;
+  const int64_t blocks = (total + threads - 1) / threads;
+  silu_pad_f16_kernel<<<static_cast<unsigned>(blocks), threads, 0, stream>>>(
+      in, out, C, T, H, W, Hp, Wp, pad_l, pad_t, silu, total);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+extern "C" void draw_stats_cast_f16(const void *in, void *out, int64_t B, int64_t T, int64_t C,
+                                    int64_t G, int64_t H, int64_t W, int64_t total,
+                                    cudaStream_t stream) {
+  const int threads = 256;
+  const int warps = threads / 32;
+  const int smem = warps * 32 * 32 * static_cast<int>(sizeof(float));
+  const int64_t units = (total / (C * H * W)) * H * ((W + 31) / 32) * (C / 32);
+  const int64_t blocks = (units + warps - 1) / warps;
+  const int64_t grid = std::min<int64_t>(blocks, static_cast<int64_t>(262144));
+  stats_cast_f16_kernel<<<static_cast<unsigned>(grid), threads, smem, stream>>>(
+      in, out, C, T, H, W, C / G, total);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+extern "C" void draw_ew_strided(const void *a, CreateArr8 a_strides, const void *b,
+                                CreateArr8 b_strides, void *out, CreateArr8 out_strides,
+                                CreateArr8 sizes, int ndim, int op, int code, int64_t total,
+                                cudaStream_t stream) {
+  const int threads = kEltThreads;
+  const int64_t blocks = std::min<int64_t>((total + threads - 1) / threads, 32768);
+  ew_strided_kernel<<<static_cast<unsigned>(blocks), threads, 0, stream>>>(
+      a, a_strides, b, b_strides, out, out_strides, sizes, ndim, op, code, total);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}

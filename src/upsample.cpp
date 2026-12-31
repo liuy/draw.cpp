@@ -60,15 +60,20 @@ Tensor nearest_impl(const Tensor &input, const IntArrayRef &out_size, bool exact
   const float hscale = static_cast<float>(ih) / static_cast<float>(oh);
   const float wscale = static_cast<float>(iw) / static_cast<float>(ow);
   const auto mf = input.suggest_memory_format();
-  Tensor output = create_empty({n, c, oh, ow}, input.scalar_type(), input.device(), mf);
+  // The CL arm keys on is_contiguous(ChannelsLast), not the suggest: an
+  // H-narrowed strip window is CL-contiguous by the c10 rules (the size-1
+  // batch dim skips its stride check) while its suggest degenerates to
+  // Contiguous - the kernel walks the window flat either way, and the output
+  // takes the CL layout the downstream conv chain dispatches on.
+  const bool cl_in = input.is_contiguous(MemoryFormat::ChannelsLast);
+  Tensor output = create_empty({n, c, oh, ow}, input.scalar_type(), input.device(),
+                               cl_in ? MemoryFormat::ChannelsLast : mf);
   if (input.sizes() == output.sizes()) {
     output.copy_(input);
     return output;
   }
-  if (mf == MemoryFormat::ChannelsLast && c >= 4 &&
-      output.is_contiguous(MemoryFormat::ChannelsLast)) {
-    const Tensor in = input.contiguous(MemoryFormat::ChannelsLast);
-    draw_upsample_nearest2d(in.const_data_ptr(), output.data_ptr(), c, ih, iw, oh, ow,
+  if (cl_in && c >= 4 && output.is_contiguous(MemoryFormat::ChannelsLast)) {
+    draw_upsample_nearest2d(input.const_data_ptr(), output.data_ptr(), c, ih, iw, oh, ow,
                             hscale, wscale, exact ? 1 : 0, 1, elem_size(input), stream());
   } else {
     Tensor output_c = output.is_contiguous()

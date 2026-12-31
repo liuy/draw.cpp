@@ -51,10 +51,19 @@ struct DownLevel {
   Conv downsample;             // undefined on the last level
 };
 
-Conv load_conv(SafeFile &f, const std::string &prefix, Device device) {
+// `cl` pre-materializes the KRSC (channels-last) weight at load: the conv walk
+// re-asks weight.contiguous(mf) per call, and for the convs whose every call
+// site feeds a channels-last input the answer is KRSC every time - one load
+// conversion replaces ~60 per-decode weight copies. Only the safe set takes
+// it: a conv that can be reached with a contiguous (NCHW) input must keep the
+// NCHW weight or the suggest flips the memory format and the cudnn engine -
+// and the reduction order - moves. That excludes post_quant (NCHW z), the
+// attention q/k/v/proj (group_norm forces NCHW) and nin_shortcut.
+Conv load_conv(SafeFile &f, const std::string &prefix, Device device, bool cl = false) {
   Conv c;
   if (!f.has(prefix + ".weight")) return c;
   c.w = f.load(prefix + ".weight").to(device).to(DType::Half);
+  if (cl) c.w = c.w.contiguous(MemoryFormat::ChannelsLast);
   if (f.has(prefix + ".bias")) c.b = f.load(prefix + ".bias").to(device).to(DType::Half);
   return c;
 }
@@ -65,8 +74,8 @@ Resnet load_resnet(SafeFile &f, const std::string &prefix, Device device) {
   r.norm1_b = f.load(prefix + ".norm1.bias").to(device).to(DType::Half);
   r.norm2_w = f.load(prefix + ".norm2.weight").to(device).to(DType::Half);
   r.norm2_b = f.load(prefix + ".norm2.bias").to(device).to(DType::Half);
-  r.conv1 = load_conv(f, prefix + ".conv1", device);
-  r.conv2 = load_conv(f, prefix + ".conv2", device);
+  r.conv1 = load_conv(f, prefix + ".conv1", device, /*cl=*/true);
+  r.conv2 = load_conv(f, prefix + ".conv2", device, /*cl=*/true);
   r.nin_shortcut = load_conv(f, prefix + ".nin_shortcut", device);
   return r;
 }
@@ -88,7 +97,7 @@ class Flux2VAE::Impl {
     post_quant_ = load_conv(f, "decoder.post_quant_conv", device);
     bn_mean_ = f.load("bn.running_mean").to(device);
     bn_var_ = f.load("bn.running_var").to(device);
-    conv_in_ = load_conv(f, "decoder.conv_in", device);
+    conv_in_ = load_conv(f, "decoder.conv_in", device, /*cl=*/true);
     mid_[0] = load_resnet(f, "decoder.mid.block_1", device);
     attn_.norm_w = f.load("decoder.mid.attn_1.norm.weight").to(device).to(DType::Half);
     attn_.norm_b = f.load("decoder.mid.attn_1.norm.bias").to(device).to(DType::Half);
@@ -105,23 +114,23 @@ class Flux2VAE::Impl {
       for (int j = 0; j <= 2; j++) {
         level.blocks.push_back(load_resnet(f, base + ".block." + std::to_string(j), device));
       }
-      if (i != 0) level.upsample = load_conv(f, base + ".upsample.conv", device);
+      if (i != 0) level.upsample = load_conv(f, base + ".upsample.conv", device, /*cl=*/true);
       up_.push_back(std::move(level));
     }
     norm_out_w_ = f.load("decoder.norm_out.weight").to(device).to(DType::Half);
     norm_out_b_ = f.load("decoder.norm_out.bias").to(device).to(DType::Half);
-    conv_out_ = load_conv(f, "decoder.conv_out", device);
+    conv_out_ = load_conv(f, "decoder.conv_out", device, /*cl=*/true);
     // Encoder (model.py:686-781): the same block family, 2 resnets per level, an
     // area-free Downsample on every level but the last, and a 2*z conv_out.
-    quant_conv_ = load_conv(f, "encoder.quant_conv", device);
-    enc_conv_in_ = load_conv(f, "encoder.conv_in", device);
+    quant_conv_ = load_conv(f, "encoder.quant_conv", device, /*cl=*/true);
+    enc_conv_in_ = load_conv(f, "encoder.conv_in", device, /*cl=*/true);
     for (int i = 0; i < 4; i++) {
       DownLevel level;
       const std::string base = "encoder.down." + std::to_string(i);
       for (int j = 0; j < 2; j++) {
         level.blocks.push_back(load_resnet(f, base + ".block." + std::to_string(j), device));
       }
-      if (i != 3) level.downsample = load_conv(f, base + ".downsample.conv", device);
+      if (i != 3) level.downsample = load_conv(f, base + ".downsample.conv", device, /*cl=*/true);
       down_.push_back(std::move(level));
     }
     enc_mid_[0] = load_resnet(f, "encoder.mid.block_1", device);
@@ -134,7 +143,7 @@ class Flux2VAE::Impl {
     enc_mid_[1] = load_resnet(f, "encoder.mid.block_2", device);
     enc_norm_out_w_ = f.load("encoder.norm_out.weight").to(device).to(DType::Half);
     enc_norm_out_b_ = f.load("encoder.norm_out.bias").to(device).to(DType::Half);
-    enc_conv_out_ = load_conv(f, "encoder.conv_out", device);
+    enc_conv_out_ = load_conv(f, "encoder.conv_out", device, /*cl=*/true);
   }
 
   Tensor decode(const Tensor &latent, const Flux2StageSink &sink = nullptr) const {

@@ -47,6 +47,27 @@ int elem_bytes(DType t) { return static_cast<int>(element_size(t)); }
 
 bool dense_any(const Tensor &t) { return dense_f32(t) || dense_bf16(t) || dense_f16(t); }
 
+// The channels-last propagation gate: a CUDA tensor laid out CL (4-D) or CL3d
+// (5-D) — including H-narrowed strip windows, which c10 counts CL-contiguous
+// because the size-1 batch dim skips its stride check. The flat memory order
+// of such a view is one contiguous run whose innermost varying index is the
+// channel, so the flat ew kernels walk it without any staging copy and the
+// channel-cycle broadcasts (db = C) index it correctly.
+std::optional<MemoryFormat> cl_format_of(const Tensor &t) {
+  if (!t.is_cuda()) return std::nullopt;
+  if (t.dim() == 4 && t.is_contiguous(MemoryFormat::ChannelsLast)) {
+    return MemoryFormat::ChannelsLast;
+  }
+  if (t.dim() == 5 && t.is_contiguous(MemoryFormat::ChannelsLast3d)) {
+    return MemoryFormat::ChannelsLast3d;
+  }
+  return std::nullopt;
+}
+
+bool ew_dtype_ok(DType t) {
+  return t == DType::Float || t == DType::BFloat16 || t == DType::Half;
+}
+
 // The per-element IEEE op behind the CPU host loops (vectorization width does
 // not enter the value for these arithmetic ops).
 float cpu_scalar_f32(float a, float s, SOp op) {
@@ -78,18 +99,32 @@ void cpu_scalar_loop(const Tensor &x, Tensor &out, double s, SOp op) {
   for (int64_t i = 0; i < n; i++) outp[i] = cpu_scalar_f32(xp[i], static_cast<float>(s), op);
 }
 
-// The CPU strided walk for the in-place scalar ops: gather the strided view
-// onto a contiguous line, compute, scatter back (every element touched once,
-// so the result is the direct strided walk value for value).
+// The CPU strided walk for the in-place scalar ops: one direct pass computing
+// each element's offset from the logical index (every element touched once, so
+// the result is the staged walk's value without its per-call allocations - the
+// tiled decode's feather ramp issues 1024 of these per tile).
 void cpu_scalar_strided(Tensor &x, double s, SOp op) {
-  Tensor lin = empty(x.sizes(), x.options());
-  Tensor dst = lin;
-  copy_into(dst, x);
-  const DType out_dtype = op == SOp::Eq ? DType::Bool : x.scalar_type();
-  Tensor tmp = empty(x.sizes(), TensorOptions().dtype_(out_dtype).device_(x.device()));
-  cpu_scalar_loop(lin, tmp, s, op);
-  Tensor alias = x;
-  copy_into(alias, tmp);
+  const int64_t n = x.numel();
+  const int64_t nd = x.dim();
+  float sv = static_cast<float>(s);
+  uint8_t *base = static_cast<uint8_t *>(x.data_ptr());
+  const int e = static_cast<int>(x.element_size());
+  for (int64_t li = 0; li < n; li++) {
+    int64_t off = 0;
+    int64_t rest = li;
+    for (int64_t d = nd - 1; d >= 0; d--) {
+      const int64_t idx = rest % x.size(d);
+      rest /= x.size(d);
+      off += idx * x.stride(d);
+    }
+    float a;
+    std::memcpy(&a, base + off * e, 4);
+    const float r = cpu_scalar_f32(a, sv, op);
+    // eq stores through the float buffer like the staged walk's
+    // bool->float cast round trip (0.0f / 1.0f)
+    const float rv = op == SOp::Eq ? (r != 0.0f ? 1.0f : 0.0f) : r;
+    std::memcpy(base + off * e, &rv, 4);
+  }
 }
 
 }  // namespace
@@ -261,6 +296,17 @@ Tensor silu(const Tensor &x) {
   if (x.numel() > 0 && dense_any(x)) {
     ++stats().silu;
     Tensor out = empty_like(x, std::nullopt);
+    draw_ew_unary(x.const_data_ptr(), out.data_ptr(), x.numel(), 9,
+                  dtype_code(x.scalar_type()), stream());
+    return out;
+  }
+  // The CL walk: the same flat kernel over the channels-last storage order -
+  // a per-element op's value is layout-free, so the output takes the input's
+  // CL layout instead of staging through a contiguous line.
+  const auto cl = cl_format_of(x);
+  if (x.numel() > 0 && cl && ew_dtype_ok(x.scalar_type())) {
+    ++stats().silu;
+    Tensor out = empty_like(x, cl);
     draw_ew_unary(x.const_data_ptr(), out.data_ptr(), x.numel(), 9,
                   dtype_code(x.scalar_type()), stream());
     return out;
@@ -468,6 +514,38 @@ Tensor add(const Tensor &a, const Tensor &b) {
 }
 
 void add_into(Tensor &self, const Tensor &other) {
+  // The CL in-place walk: self in the channels-last storage order (full frames
+  // and H-narrowed strip windows alike). Two operand forms ride the flat
+  // kernels directly - both sides then share one storage order, so the values
+  // land in place with zero staging:
+  //  - same-shape other also CL-laid (the strip accumulate dst += conv rows),
+  //  - a channel-cycle other (numel == C: the conv bias (1,C,1,1)/(C,) forms;
+  //    in flat CL order the channel index is i % C, which is the kernel's db
+  //    cycle).
+  const auto self_cl = cl_format_of(self);
+  if (self_cl && self.numel() > 0 && ew_dtype_ok(self.scalar_type()) &&
+      self.scalar_type() == other.scalar_type() && other.numel() > 0) {
+    const bool same_sh = self.dim() == other.dim() && [&] {
+      for (int64_t d = 0; d < self.dim(); d++) {
+        if (self.size(d) != other.size(d)) return false;
+      }
+      return true;
+    }();
+    if (same_sh && cl_format_of(other)) {
+      ++stats().add;
+      draw_ew_binary(self.const_data_ptr(), other.const_data_ptr(), self.data_ptr(),
+                     self.numel(), self.numel(), self.numel(), 0,
+                     dtype_code(self.scalar_type()), stream());
+      return;
+    }
+    if (!same_sh && other.is_contiguous() && other.numel() == self.size(1)) {
+      ++stats().add;
+      draw_ew_binary(self.const_data_ptr(), other.const_data_ptr(), self.data_ptr(),
+                     self.numel(), self.numel(), other.numel(), 0,
+                     dtype_code(self.scalar_type()), stream());
+      return;
+    }
+  }
   // A broadcast other (the TE bias add x += bias over (1, C) / (C,) forms):
   // values are the broadcast materialization's, so tmp + scatter is bitwise.
   if (self.is_cuda() && self.scalar_type() == other.scalar_type() && self.numel() > 0 &&
@@ -547,6 +625,30 @@ void add_into(Tensor &self, const Tensor &other) {
     return;
   }
   if (same && self.is_cuda() && (!self.is_contiguous() || !other.is_contiguous())) {
+    // Elementwise in-place over strided views: one pass through the generic
+    // strided kernel (out strides = self's) for the ew dtypes - the values are
+    // the direct walk's (per-element op, layout-free), without the staging
+    // round trip. Other dtypes keep the contiguous-temp dance below.
+    if (ew_dtype_ok(self.scalar_type()) && self.dim() <= 8 && self.numel() > 0 &&
+        self.scalar_type() == other.scalar_type()) {
+      ++stats().add;
+      const auto pack_strides = [](const Tensor &t) {
+        CreateArr8 a;
+        for (size_t i = 0; i < 16; i++) {
+          a.v[i] = static_cast<int64_t>(i) < t.dim() ? t.stride(static_cast<int64_t>(i)) : 0;
+        }
+        return a;
+      };
+      CreateArr8 s_str = pack_strides(self), o_str = pack_strides(other);
+      CreateArr8 sz{};
+      for (size_t i = 0; i < 16; i++) {
+        sz.v[i] = static_cast<int64_t>(i) < self.dim() ? self.size(static_cast<int64_t>(i)) : 0;
+      }
+      draw_ew_strided(self.const_data_ptr(), s_str, other.const_data_ptr(), o_str,
+                      self.data_ptr(), s_str, sz, static_cast<int>(self.dim()), 0,
+                      dtype_code(self.scalar_type()), self.numel(), stream());
+      return;
+    }
     // Elementwise: a contiguous temp + copy back is bitwise the in-place walk.
     Tensor tmp = empty_like(self, std::nullopt);
     Tensor self_c = self.is_contiguous() ? self : empty_like(self, std::nullopt);
@@ -1150,6 +1252,16 @@ Tensor unary(const Tensor &x, UOp op) {
   if (x.is_contiguous()) {
     ++stats().unary;
     Tensor out = empty_like(x, std::nullopt);
+    draw_ew_unary(x.const_data_ptr(), out.data_ptr(), x.numel(), static_cast<int>(op),
+                  dtype_code(x.scalar_type()), stream());
+    return out;
+  }
+  // The CL walk (see silu): flat kernel over the channels-last storage order,
+  // CL-strided output - no contiguous staging.
+  const auto clu = cl_format_of(x);
+  if (clu && ew_dtype_ok(x.scalar_type())) {
+    ++stats().unary;
+    Tensor out = empty_like(x, clu);
     draw_ew_unary(x.const_data_ptr(), out.data_ptr(), x.numel(), static_cast<int>(op),
                   dtype_code(x.scalar_type()), stream());
     return out;

@@ -387,6 +387,33 @@ void draw_ew_binary_gamma(const void *a, const void *b, void *out, int64_t n, in
 void draw_index_add_rows(void *self, const void *idx, const void *src, int64_t n, int64_t hidden,
                          cudaStream_t stream);
 
+/** The flux2 VAE strip-body fusion (fp16, CL3d storage order; receipts in
+ *  kitchen_gn.cpp): out (B,C,T,Hp,Wp) = half(silu(half(fma(in[c...], scale[
+ *  (b*T+t)*C + c], shift[...])))), zero on the pad ring (left pad_l, top pad_t,
+ *  right/bottom tails cut by Hp/Wp). scale/shift are (B*T, C) fp32 row-major.
+ *  The value sequence is the ATen chain's: fma single rounding -> fp16 store ->
+ *  silu fp32 opmath on the rounded value -> fp16 store. */
+void draw_gn_f16_silu_pad(const void *in, const void *scale, const void *shift, void *out,
+                          int64_t B, int64_t C, int64_t T, int64_t H, int64_t W, int64_t Hp,
+                          int64_t Wp, int64_t pad_l, int64_t pad_t, int64_t total,
+                          cudaStream_t stream);
+/** The normless arm: pad (+ optional silu) straight into the padded CL3d output. */
+void draw_silu_pad_f16(const void *in, void *out, int64_t B, int64_t C, int64_t T, int64_t H,
+                       int64_t W, int64_t Hp, int64_t Wp, int64_t pad_l, int64_t pad_t, int silu,
+                       int64_t total, cudaStream_t stream);
+/** stats3d's gather+cast: in (B,C,T,H,W) CL3d fp16 -> out (B*T, G, (C/G)*H*W)
+ *  fp32 rows in (c0, h, w) order - the permute+reshape materialization's exact
+ *  element order, widened fp16->fp32. */
+void draw_stats_cast_f16(const void *in, void *out, int64_t B, int64_t T, int64_t C, int64_t G,
+                         int64_t H, int64_t W, int64_t total, cudaStream_t stream);
+/** General strided elementwise (<= 8 dims, element-unit strides in the
+ *  CreateArr8 slots): out = a (op) b over the logical index; op codes =
+ *  draw_ew_binary's (0 add / 1 sub / 2 mul / 3 div); code = dtype (4/8/9).
+ *  a and out may alias (per-element walk, in-place safe). */
+void draw_ew_strided(const void *a, CreateArr8 a_strides, const void *b, CreateArr8 b_strides,
+                     void *out, CreateArr8 out_strides, CreateArr8 sizes, int ndim, int op,
+                     int code, int64_t total, cudaStream_t stream);
+
 
 
 /** Pinned tile config for a production shape, or -2 to let the one-shot autotune race.

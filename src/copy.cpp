@@ -346,6 +346,21 @@ void copy_into(Tensor &dst, const Tensor &src) {
     memcpy_pipes(dst, src_view);
     return;
   }
+  // The CL pair: both sides channels-last laid out (H-narrowed strip windows
+  // included - the c10 size-1 dims skip their stride check), so the flat
+  // memories are two same-length runs and the copy is a raw D2D pipe on the
+  // stream, without memcpy_pipes' sync (the per-strip drains judgment).
+  if (same_dtype && dst.is_cuda() && src_view.is_cuda() &&
+      dst.storage() != src_view.storage() &&
+      ((dst.dim() == 4 && dst.is_contiguous(MemoryFormat::ChannelsLast) &&
+        src_view.is_contiguous(MemoryFormat::ChannelsLast)) ||
+       (dst.dim() == 5 && dst.is_contiguous(MemoryFormat::ChannelsLast3d) &&
+        src_view.is_contiguous(MemoryFormat::ChannelsLast3d)))) {
+    cudaMemcpyAsync(dst.data_ptr(), src_view.const_data_ptr(),
+                    static_cast<size_t>(dst.numel() * dst.element_size()),
+                    cudaMemcpyDeviceToDevice, stream());
+    return;
+  }
   if (same_dtype) {
     if (dst.is_cuda() && src_view.is_cuda() && dst.device() == src_view.device() &&
         dst.storage() != src_view.storage()) {
