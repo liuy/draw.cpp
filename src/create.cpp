@@ -261,7 +261,7 @@ MemoryFormat cat_out_mf(const std::vector<Tensor> &tensors) {
     if (format.has_value() && format.value() != f) return MemoryFormat::Contiguous;
     format = f;
   }
-  return format.value();
+  return format.value_or(MemoryFormat::Contiguous);
 }
 
 bool cat_should_skip(const Tensor &t) { return t.numel() == 0 && t.dim() == 1; }
@@ -386,7 +386,7 @@ Tensor create_cat(const std::vector<Tensor> &tensors, int64_t dim) {
     std::vector<int64_t> out_sizes;
     if (claim) {
       wrapped = legacy_cat_wrap_dim(dim, tensors);
-      for (int64_t i = 0; i < static_cast<int64_t>(tensors.size()); i++) {
+      for (int64_t i = 0; i < std::ssize(tensors); i++) {
         if (!cat_should_skip(tensors[static_cast<size_t>(i)])) {
           valid = i;
           break;
@@ -415,7 +415,7 @@ Tensor create_cat(const std::vector<Tensor> &tensors, int64_t dim) {
           claim = false;
           break;
         }
-        for (int64_t d = 0; d < static_cast<int64_t>(base_sizes.size()) && claim; d++) {
+        for (int64_t d = 0; d < std::ssize(base_sizes) && claim; d++) {
           if (d != wrapped && t.size(d) != base_sizes[d]) claim = false;
         }
         if (!claim) break;
@@ -522,7 +522,7 @@ Tensor create_stack(const std::vector<Tensor> &tensors, int64_t dim) {
         Tensor out = create_cat(tensors, wrapped);
         std::vector<int64_t> result_sizes(tensors[0].sizes().begin(),
                                           tensors[0].sizes().end());
-        result_sizes.insert(result_sizes.begin() + static_cast<size_t>(wrapped),
+        result_sizes.insert(result_sizes.begin() + static_cast<int64_t>(wrapped),
                             static_cast<int64_t>(tensors.size()));
         Tensor viewed = out.view(result_sizes);
         if (prof.on) {
@@ -1021,10 +1021,13 @@ Tensor create_empty_like(const Tensor &self, std::optional<MemoryFormat> memory_
     claim_fail("empty_like", "unsupported device");
   }
   if (memory_format.has_value()) {
+    const std::optional<std::vector<int64_t>> strides = mf_strides(self.sizes(), memory_format);
+    if (!strides.has_value()) {
+      claim_fail("empty_like", "unsupported memory format");
+    }
     stats().empty++;
     profile().empty.calls++;
-    return empty_walk(self.sizes(), mf_strides(self.sizes(), memory_format).value(),
-                      self.scalar_type(), self.device());
+    return empty_walk(self.sizes(), *strides, self.scalar_type(), self.device());
   }
   if (!self.is_non_overlapping_and_dense()) {
     // ATen's infer_dense_strides arm: a non-dense input gets a contiguous

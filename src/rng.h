@@ -26,11 +26,11 @@
 namespace draw {
 /** randn(shape, float) on the default CPU generator (the prepare_noise form;
  *  the caller seeds it with manual_seed). */
-Tensor rng_randn_cpu(IntArrayRef shape);
+Tensor rng_randn_cpu(const IntArrayRef &shape);
 /** randn(sizes, generator, float, device) - the o1 default_noise_sampler's
  *  per-step draw; `generator` is a draw-gen CUDAGenerator handle the backend
  *  created (its philox offset advances by the calc_execution_policy stride). */
-Tensor rng_randn_cuda(IntArrayRef shape, void *generator, Device device);
+Tensor rng_randn_cuda(const IntArrayRef &shape, void *generator, Device device);
 /** Routing counters so tests can pin that the own kernels are actually taken. */
 struct RngRouteStats {
   long cpu = 0;

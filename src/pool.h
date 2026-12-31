@@ -22,11 +22,12 @@
 namespace draw::fampool {
 /** _adaptive_avg_pool2d(input, {oh, ow}) - CPU fp32 4D, either memory
  *  format (the flux3 ISTTP "area" call rides channels-last). */
-Tensor pool_adaptive_avg2d(const Tensor &input, IntArrayRef out_size);
+Tensor pool_adaptive_avg2d(const Tensor &input, const IntArrayRef &out_size);
 /** avg_pool2d(input, {kH, kW}, {dH, dW}) with the o1 resize_tensor defaults:
  *  CPU fp32 4D contiguous, no padding, ceil_mode false, count_include_pad true,
  *  no divisor override. Any other form throws. */
-Tensor pool_avg2d(const Tensor &input, IntArrayRef kernel_size, IntArrayRef stride);
+Tensor pool_avg2d(const Tensor &input, const IntArrayRef &kernel_size,
+                  const IntArrayRef &stride);
 /** Routing counters so tests can pin that the host kernels are actually taken. */
 struct PoolRouteStats {
   long adaptive = 0;

@@ -93,7 +93,7 @@ void normal_fill_f32(float *data, int64_t size, CPUGenerator *gen) {
   }
 }
 }  // namespace
-Tensor rng_randn_cpu(IntArrayRef shape) {
+Tensor rng_randn_cpu(const IntArrayRef &shape) {
   Tensor out = create_empty(shape, DType::Float, kCPU);
   const int64_t numel = out.numel();
   // normal_kernel CPU's dispatch: size >= 16 and contiguous take normal_fill;
@@ -109,7 +109,7 @@ Tensor rng_randn_cpu(IntArrayRef shape) {
   stats().cpu++;
   return out;
 }
-Tensor rng_randn_cuda(IntArrayRef shape, void *generator, Device device) {
+Tensor rng_randn_cuda(const IntArrayRef &shape, void *generator, Device device) {
   Tensor out = create_empty(shape, DType::Float, device);
   const int64_t numel = out.numel();
   // numel == 0 rides through like ATen (an empty tensor, no kernel, no state).

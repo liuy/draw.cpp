@@ -149,7 +149,7 @@ bool sdpaclaims::can_use_mem_efficient(const SdpParams &p) {
   // check_data_ptr_alignment_mem_efficient: sm80+ wants the storage offset *
   // element_size aligned to the gemm alignment bytes (the pool's base pointers
   // are >= 256B aligned, so the offset decides); empty tensors need nothing.
-  const int64_t alignment_bytes = alignment * query.element_size();
+  const int64_t alignment_bytes = alignment * static_cast<int64_t>(query.element_size());
   const auto offset_ok = [alignment_bytes](const Tensor &t) {
     return t.numel() == 0 ||
            (t.storage_offset() * static_cast<int64_t>(t.element_size())) % alignment_bytes == 0;

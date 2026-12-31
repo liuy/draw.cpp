@@ -706,7 +706,7 @@ bool Tensor::is_non_overlapping_and_dense() const {
   if (n == 1) return sizes_[0] < 2 || strides_[0] == 1;
   std::vector<int64_t> perm(static_cast<size_t>(n));
   for (int64_t i = 0; i < n; i++) perm[static_cast<size_t>(i)] = i;
-  std::sort(perm.begin(), perm.end(), [&](int64_t a, int64_t b) {
+  std::ranges::sort(perm, [&](int64_t a, int64_t b) {
     if (sizes_[static_cast<size_t>(a)] < 2) return false;
     if (sizes_[static_cast<size_t>(b)] < 2) return true;
     return strides_[static_cast<size_t>(a)] < strides_[static_cast<size_t>(b)];

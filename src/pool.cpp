@@ -121,7 +121,7 @@ void adaptive_avg_cl(const float *in, float *out, int64_t nbatch, int64_t channe
   });
 }
 }  // namespace
-Tensor pool_adaptive_avg2d(const Tensor &input, IntArrayRef out_size) {
+Tensor pool_adaptive_avg2d(const Tensor &input, const IntArrayRef &out_size) {
   // The claim mirrors _adaptive_avg_pool2d's CPU preconditions; anything else
   // (dtypes, 3D input, CUDA) throws - there is no ATen route to hand it to.
   const bool claim = out_size.size() == 2 && input.dim() == 4 && pool_dtype(input) &&
@@ -158,7 +158,8 @@ Tensor pool_adaptive_avg2d(const Tensor &input, IntArrayRef out_size) {
   stats().adaptive++;
   return output;
 }
-Tensor pool_avg2d(const Tensor &input, IntArrayRef kernel_size, IntArrayRef stride) {
+Tensor pool_avg2d(const Tensor &input, const IntArrayRef &kernel_size,
+                  const IntArrayRef &stride) {
   const bool claim = kernel_size.size() == 2 && stride.size() == 2 && input.dim() == 4 &&
                      pool_dtype(input) && input.numel() > 0 &&
                      input.suggest_memory_format() == MemoryFormat::Contiguous &&

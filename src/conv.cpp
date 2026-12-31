@@ -193,8 +193,8 @@ fe::Tensor get_tensor_descriptor(const Tensor &t, int64_t id, uint8_t alignment,
   return r;
 }
 
-fe::ConvDesc_v8 get_conv_descriptor(cudnnDataType_t dataType, const IntArrayRef padding,
-                                    const IntArrayRef stride, const IntArrayRef dilation,
+fe::ConvDesc_v8 get_conv_descriptor(cudnnDataType_t dataType, const IntArrayRef &padding,
+                                    const IntArrayRef &stride, const IntArrayRef &dilation,
                                     const DType scalar_type) {
   const auto convDim = static_cast<int64_t>(stride.size());
   // The conv runs fp32 math under every reduced-precision input.
@@ -253,8 +253,8 @@ struct ConvolutionParams {
 };
 
 void set_convolution_params(ConvolutionParams *params, const Tensor &input,
-                            const Tensor &weight, const IntArrayRef padding,
-                            const IntArrayRef stride, const IntArrayRef dilation, int64_t groups,
+                            const Tensor &weight, const IntArrayRef &padding,
+                            const IntArrayRef &stride, const IntArrayRef &dilation, int64_t groups,
                             bool deterministic, bool allow_tf32,
                             MemoryFormat memory_format) {
   cudnnDataType_t dataType = CUDNN_DATA_FLOAT;
@@ -488,8 +488,8 @@ bool plan_errata_exception(const cudnnHandle_t handle, const fe::ExecutionPlan &
 
 auto build_opgraph(const cudnnHandle_t handle, const Tensor &x, const Tensor &y,
                    const Tensor &w, const ConvolutionParams &params, uint8_t x_alignment,
-                   uint8_t y_alignment, uint8_t w_alignment, const IntArrayRef padding,
-                   const IntArrayRef stride, const IntArrayRef dilation) {
+                   uint8_t y_alignment, uint8_t w_alignment, const IntArrayRef &padding,
+                   const IntArrayRef &stride, const IntArrayRef &dilation) {
   const bool channels_last = params.memory_format == MemoryFormat::ChannelsLast ||
                              params.memory_format == MemoryFormat::ChannelsLast3d;
   auto op = fe::OperationBuilder(kConvFwd)
@@ -522,8 +522,8 @@ auto get_configs_from_heuristics(const cudnnHandle_t handle, std::string &opgrap
                                  const Tensor &x, const Tensor &y, const Tensor &w,
                                  const ConvolutionParams &params, uint8_t x_alignment,
                                  uint8_t y_alignment, uint8_t w_alignment,
-                                 const IntArrayRef padding, const IntArrayRef stride,
-                                 const IntArrayRef dilation, bool deterministic, bool allow_tf32,
+                                 const IntArrayRef &padding, const IntArrayRef &stride,
+                                 const IntArrayRef &dilation, bool deterministic, bool allow_tf32,
                                  bool fallback, bool get_all_heuristic_configs = false) {
   auto opGraph = build_opgraph(handle, x, y, w, params, x_alignment, y_alignment, w_alignment,
                                padding, stride, dilation);
@@ -638,7 +638,7 @@ bool try_configs(fe::EngineConfigList &configs, const std::string &opgraph_tag,
 // Conv_v8.cpp run_single_conv, benchmark=false walk only (benchmark=true is
 // the timed FIND path - the claim gate leaves it to ATen verbatim).
 void run_single_conv(const Tensor &x, const Tensor &y, const Tensor &w,
-                     const IntArrayRef padding, const IntArrayRef stride, const IntArrayRef dilation,
+                     const IntArrayRef &padding, const IntArrayRef &stride, const IntArrayRef &dilation,
                      int64_t groups, bool deterministic, bool allow_tf32) {
   cudnnHandle_t handle = cudnn_handle();
 
@@ -705,7 +705,7 @@ void run_single_conv(const Tensor &x, const Tensor &y, const Tensor &w,
 // exact at:: call.
 
 // expand_param_if_needed: a single value broadcasts across the spatial dims.
-std::vector<int64_t> expand_param(const IntArrayRef v, int64_t dim) {
+std::vector<int64_t> expand_param(const IntArrayRef &v, int64_t dim) {
   if (v.size() == 1) return std::vector<int64_t>(static_cast<size_t>(dim), v[0]);
   return {v.begin(), v.end()};
 }
@@ -790,8 +790,8 @@ Tensor cudnn_convolution(const Tensor &input, const Tensor &weight,
 }
 
 Tensor conv_nd(const Tensor &input, const Tensor &weight,
-                   const std::optional<Tensor> &bias, const IntArrayRef stride_in,
-                   const IntArrayRef padding_in, const IntArrayRef dilation_in, int64_t groups,
+                   const std::optional<Tensor> &bias, const IntArrayRef &stride_in,
+                   const IntArrayRef &padding_in, const IntArrayRef &dilation_in, int64_t groups,
                    bool is_2d) {
   // expand_param_if_needed happens before every downstream consumer in ATen.
   const int64_t dim = input.dim() - 2;

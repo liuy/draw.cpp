@@ -230,14 +230,14 @@ void lanczos_pass(const Tensor &in, Tensor &out, int64_t in_d, int64_t out_d,
   }
 }
 }  // namespace
-Tensor up_nearest_exact2d(const Tensor &input, IntArrayRef out_size) {
+Tensor up_nearest_exact2d(const Tensor &input, const IntArrayRef &out_size) {
   return nearest_impl(input, out_size, /*exact=*/true);
 }
-Tensor up_nearest2d(const Tensor &input, IntArrayRef out_size) {
+Tensor up_nearest2d(const Tensor &input, const IntArrayRef &out_size) {
   return nearest_impl(input, out_size, /*exact=*/false);
 }
-Tensor up_bicubic2d_cpu_impl(const Tensor &input, IntArrayRef out_size);
-Tensor up_bicubic2d_identity(const Tensor &input, IntArrayRef out_size) {
+Tensor up_bicubic2d_cpu_impl(const Tensor &input, const IntArrayRef &out_size);
+Tensor up_bicubic2d_identity(const Tensor &input, const IntArrayRef &out_size) {
   // The identity tap degenerates on the 2-D tail: the o1 ref chain hands a
   // 4-D (1, 3, H, W) image at a same-size (H, W) request (ATen's own meta
   // allocates from the 4-D shape and the kernel degenerates per spatial map).
@@ -276,7 +276,7 @@ Tensor up_bicubic2d_identity(const Tensor &input, IntArrayRef out_size) {
 // InterpolateNonSeparable's accumulation order (width inner sum first,
 // height weights applied outside). Every intermediate is fp32, like the
 // reference's opmath_t on CPU.
-Tensor up_bicubic2d_cpu_impl(const Tensor &input, IntArrayRef out_size) {
+Tensor up_bicubic2d_cpu_impl(const Tensor &input, const IntArrayRef &out_size) {
   const int64_t ih = input.size(2), iw = input.size(3);
   const int64_t oh = out_size[0], ow = out_size[1];
   const float scale_h = static_cast<float>(ih) / static_cast<float>(oh);
@@ -345,7 +345,6 @@ Tensor up_bicubic2d_cpu_impl(const Tensor &input, IntArrayRef out_size) {
         const CubicTab &ty = th[static_cast<size_t>(oy)];
         // The width-interpolated rows for the four height taps (the inner
         // InterpolateNonSeparable<1> sum: output = t0*w0; output += t1*w1; ...).
-        float inner[4];
         for (int64_t jh = 0; jh < 4; jh++) {
           const float *in_row = in_bc + static_cast<int64_t>(ty.idx[static_cast<size_t>(jh)]) * iw;
           float v = 0.0f;
@@ -379,7 +378,7 @@ Tensor up_bicubic2d_cpu_impl(const Tensor &input, IntArrayRef out_size) {
   }
   return output;
 }
-Tensor up_bilinear2d(const Tensor &input, IntArrayRef out_size) {
+Tensor up_bilinear2d(const Tensor &input, const IntArrayRef &out_size) {
   if (out_size.size() != 2 || !input.is_cuda() || input.dim() != 4 ||
       input.scalar_type() != DType::Float || input.numel() == 0 || out_size[0] <= 0 ||
       out_size[1] <= 0 || input.size(2) > INT32_MAX || input.size(3) > INT32_MAX ||
@@ -409,7 +408,7 @@ Tensor up_bilinear2d(const Tensor &input, IntArrayRef out_size) {
                                oh, ow, rheight, rwidth, stream());
   return output;
 }
-Tensor up_lanczos2d_aa(const Tensor &input, IntArrayRef out_size) {
+Tensor up_lanczos2d_aa(const Tensor &input, const IntArrayRef &out_size) {
   if (out_size.size() != 2 || input.dim() != 4 || !input.is_cpu() ||
       input.scalar_type() != DType::Float || !input.is_contiguous() || input.numel() == 0 ||
       out_size[0] <= 0 || out_size[1] <= 0) {

@@ -23,10 +23,10 @@
 namespace draw::famups {
 /** _upsample_nearest_exact2d(input, {oh, ow}, nullopt) - the qwen VAE decode
  *  upsample-Resample form: CUDA 4D bf16/fp16/fp32, scale-2 output sizes. */
-Tensor up_nearest_exact2d(const Tensor &input, IntArrayRef out_size);
+Tensor up_nearest_exact2d(const Tensor &input, const IntArrayRef &out_size);
 /** upsample_nearest2d(input, {oh, ow}, nullopt) - the flux2 strip_fn form:
  *  CUDA 4D fp16 channels-last. */
-Tensor up_nearest2d(const Tensor &input, IntArrayRef out_size);
+Tensor up_nearest2d(const Tensor &input, const IntArrayRef &out_size);
 /** upsample_bicubic2d(input, {oh, ow}, false, nullopt, nullopt) - CPU fp32 4-D
  *  contiguous NCHW. Same-size requests ride the identity copy (the anchor's
  *  4MP-identity guard: ATen's CUDA kernel takes the same-size shortcut and the
@@ -36,13 +36,13 @@ Tensor up_nearest2d(const Tensor &input, IntArrayRef out_size);
  *  (fp32 indices/weights via guard_index_and_lambda +
  *  get_cubic_upsample_coefficients, A = -0.75, the clamped [-1..2] taps, and
  *  InterpolateNonSeparable's height-outer/width-inner fp32 accumulation). */
-Tensor up_bicubic2d_identity(const Tensor &input, IntArrayRef out_size);
+Tensor up_bicubic2d_identity(const Tensor &input, const IntArrayRef &out_size);
 /** upsample_bilinear2d(input, {oh, ow}, false, nullopt, nullopt) - the vision
  *  tower's size-guard resample: CUDA 4-D fp32 contiguous NCHW (the generic frame
  *  arm - ATen's channels-last arm needs CL input with channels >= 16). The
  *  per-pixel kernel replicates the frame kernel's index/weight math and its
  *  -fmad contraction. Same-size requests ride the copy shortcut. */
-Tensor up_bilinear2d(const Tensor &input, IntArrayRef out_size);
+Tensor up_bilinear2d(const Tensor &input, const IntArrayRef &out_size);
 /** _upsample_lanczos2d_aa(input, {oh, ow}, false, nullopt) - the flux3/o1 i2i
  *  ref chain (common_upscale lanczos / ISTTP resize): CPU 4-D fp32 contiguous
  *  NCHW. The separable walk replicates UpSampleKernel.cpp's
@@ -50,7 +50,7 @@ Tensor up_bilinear2d(const Tensor &input, IntArrayRef out_size);
  *  tables with the aa window (sinc*sinc(x/3), PIL-derived), horizontal pass
  *  first (W), then vertical (H), sequential fp32 accumulation per output pixel
  *  over the clamped [xmin, xmin+xsize) taps, temp buffers contiguous fp32. */
-Tensor up_lanczos2d_aa(const Tensor &input, IntArrayRef out_size);
+Tensor up_lanczos2d_aa(const Tensor &input, const IntArrayRef &out_size);
 /** Routing counters so tests can pin that the gather kernels are actually taken. */
 struct UpsampleRouteStats {
   long nearest_exact = 0;
