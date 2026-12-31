@@ -149,6 +149,38 @@ Tensor norm_rms_norm(const Tensor &x, const IntArrayRef &normalized_shape,
       return out;
     }
   }
+  // The CPU test form (the mask contract's CPU DiT): ATen's CPU rms_norm is
+  // the composite (rms_norm_composite - there is no fused CPU kernel), so the
+  // walk is pow(x,2) -> mean -> +eps -> rsqrt -> two separate muls. The mean's
+  // vectorized sum order is not reproduced (sequential fp32); the gate that
+  // consumes this path is 1e-6 rel err and production stays on the CUDA row
+  // kernel.
+  if (x.is_cpu() && x.is_contiguous() && normalized_shape.size() == 1 &&
+      x.scalar_type() == DType::Float && weight.defined() &&
+      weight.scalar_type() == DType::Float && weight.is_contiguous() &&
+      weight.numel() == normalized_shape[0] && x.numel() > 0 &&
+      x.size(x.dim() - 1) == normalized_shape[0]) {
+    const int64_t n = normalized_shape[0];
+    const int64_t rows = x.numel() / n;
+    Tensor out = empty(x.sizes(), x.options());
+    const float *xp = x.const_data_ptr<float>();
+    const float *wp = weight.const_data_ptr<float>();
+    float *op = out.data_ptr<float>();
+    for (int64_t r = 0; r < rows; r++) {
+      const float *xr = xp + r * n;
+      float acc = 0.0f;
+      for (int64_t i = 0; i < n; i++) acc += xr[i] * xr[i];
+      const float rstd = 1.0f / std::sqrt(acc / static_cast<float>(n) +
+                                           static_cast<float>(eps));
+      float *orow = op + r * n;
+      for (int64_t i = 0; i < n; i++) {
+        const float t = xr[i] * rstd;
+        orow[i] = t * wp[i];
+      }
+    }
+    ++stats().rms;
+    return out;
+  }
   throw std::runtime_error(
       "norm_rms_norm: unsupported form (normalized shape " +
       std::to_string(normalized_shape.size()) + " entries, x dim " +

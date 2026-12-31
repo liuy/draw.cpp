@@ -378,8 +378,10 @@ bool transposed_view_claimable(const Tensor &x, const Tensor &w) {
 Tensor lt_linear(const Tensor &x, const Tensor &w, const Tensor &bias) {
   // The CPU linear (the DEQUANT mode's reference arm runs on the fixture's CPU
   // activations): the probes' fp32-accumulate bf16 GEMM, then the 1-D bias
-  // broadcast-add in the operand dtype.
-  if (x.is_cpu() && w.is_cpu() && w.dim() == 2 && w.is_contiguous() && x.is_contiguous() &&
+  // broadcast-add in the operand dtype. A transposed-view x (img_in's
+  // flatten(2).transpose) rides reshape's contiguous materialization - a pure
+  // byte move ahead of the same GEMM.
+  if (x.is_cpu() && w.is_cpu() && w.dim() == 2 && w.is_contiguous() &&
       x.numel() > 0 && x.dim() <= 3 && x.size(-1) == w.size(1) &&
       x.scalar_type() == DType::BFloat16 && w.scalar_type() == DType::BFloat16 &&
       (!bias.defined() || (bias.scalar_type() == DType::BFloat16 &&
@@ -511,9 +513,11 @@ Tensor lt_matmul_cpu_f32(const Tensor &a, const Tensor &b) {
   return out;
 }
 Tensor lt_matmul(const Tensor &a, const Tensor &b) {
-  // The CPU bf16 form (the quant probes run rotate_act host-side).
+  // The CPU bf16 form (the quant probes run rotate_act host-side): a strided
+  // reshape view (img_in's transpose riding computeStride) stages to contiguous
+  // inside lt_matmul_cpu - a pure byte move ahead of the same dot chains.
   if (a.is_cpu() && b.is_cpu() && a.scalar_type() == DType::BFloat16 &&
-      b.scalar_type() == DType::BFloat16 && a.is_contiguous() && b.is_contiguous() &&
+      b.scalar_type() == DType::BFloat16 && b.is_contiguous() &&
       a.size(-1) == b.size(0) && a.numel() > 0 && b.numel() > 0) {
     return lt_matmul_cpu(a, b);
   }

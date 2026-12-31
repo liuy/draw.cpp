@@ -16,6 +16,8 @@
 #include <c10/cuda/CUDAStream.h>
 
 #include <algorithm>
+#include <cstdlib>
+#include <optional>
 #include <cmath>
 #include <cstring>
 #include <limits>
@@ -73,11 +75,9 @@ Tensor to_cuda_operand(const Tensor &t, const Tensor &other) {
 long pool_device_allocs() {
   long total = 0;
   if (!draw::cudapool::get()->initialized()) return total;
-  const int n = c10::cuda::device_count();
-  for (int i = 0; i < n; i++) {
-    total += draw::cudapool::get()
-                 ->getDeviceStats(static_cast<c10::DeviceIndex>(i))
-                 .num_device_alloc;
+  const auto n = c10::cuda::device_count();
+  for (c10::DeviceIndex i = 0; i < n; i++) {
+    total += draw::cudapool::get()->getDeviceStats(i).num_device_alloc;
   }
   return total;
 }
@@ -142,9 +142,11 @@ float host_widen_bf16(uint16_t bits) {
 Tensor broadcast_operand(const Tensor &small, const Tensor &big) {
   if (std::getenv("DRAW_BCAST_TRACE") != nullptr) {
     std::fprintf(stderr, "bcast: small");
-    for (int64_t v : small.sizes()) std::fprintf(stderr, " %lld", (long long)v);
+    for (int64_t v : small.sizes())
+      std::fprintf(stderr, " %lld", static_cast<long long>(v));
     std::fprintf(stderr, " big");
-    for (int64_t v : big.sizes()) std::fprintf(stderr, " %lld", (long long)v);
+    for (int64_t v : big.sizes())
+      std::fprintf(stderr, " %lld", static_cast<long long>(v));
     std::fprintf(stderr, "\n");
   }
   return small.expand(big.sizes()).contiguous();
@@ -226,7 +228,9 @@ class CUDABackend final : public TensorBackend {
   }
   Tensor gelu_tanh(const Tensor &x) override {
     if (!x.is_cpu()) return fam::gelu_tanh(x);
-    throw std::runtime_error("gelu tanh: unsupported form (CPU), got " + form_of(x));
+    // The mask contract's CPU DiT (test_dit_mask's txt projection) is the
+    // claimed CPU form; fam::gelu_tanh throws for any other CPU layout.
+    return fam::gelu_tanh(x);
   }
   Tensor tanh(const Tensor &x) override {
     if (!x.is_cpu()) return fam::tanh(x);
@@ -443,6 +447,15 @@ class CUDABackend final : public TensorBackend {
         ca.numel() > 0 && cb.numel() > 0) {
       return fam::mul_t(ca, cb);
     }
+    // The rope table's CPU mixed pair (embed_nd's fp32 positions * fp64 omega):
+    // ATen's TensorIterator promotes to a common double walk, which
+    // fam::mul_t's fp64 host loop reproduces - the fp32 host loop below can't
+    // carry the promotion.
+    if (a.is_cpu() && b.is_cpu() && a.numel() > 0 && b.numel() > 0 &&
+        ((a.scalar_type() == DType::Float && b.scalar_type() == DType::Double) ||
+         (a.scalar_type() == DType::Double && b.scalar_type() == DType::Float))) {
+      return fam::mul_t(a, b);
+    }
     // The CPU broadcast (the tiled decode's ps * mask feather weighting): one
     // IEEE mul per element, exact in any walk order, so the host loop is
     // bitwise the ATen CPU broadcast.
@@ -538,10 +551,15 @@ class CUDABackend final : public TensorBackend {
     // The o1 <|tms|> layout rides fam's dedicated kernel; the boolean-mask to
     // additive-bias conversion rides the dense select (each operand optionally
     // a [1] broadcast of 0-dim scalars). Pure selects - bitwise trivially.
+    std::optional<Tensor> claimed;
     try {
-      return fam::where(mask, a, b);
+      claimed = fam::where(mask, a, b);
     } catch (const std::runtime_error &) {
+      // the claim throw means the shape/dtype form isn't ours - the
+      // broadcast walk below owns it
+      claimed.reset();
     }
+    if (claimed) return *claimed;
     // ATen's where: the result broadcasts all three operands - here the mask
     // carries the shape (the convert_boolean_attn_mask scalars are 0-D), so
     // the 0-D/[1] operands materialize to the mask's shape and the dense
@@ -927,7 +945,7 @@ Tensor nonzero_impl(const Tensor &x) {
     }
     Tensor out = empty({static_cast<int64_t>(idx.size()), 1},
                        TensorOptions().dtype_(DType::Long).device_(kCPU));
-    std::copy(idx.begin(), idx.end(), out.data_ptr<int64_t>());
+    std::ranges::copy(idx, out.data_ptr<int64_t>());
     return out;
   }
   // One select into an n-slot scratch, one D2H sync for the count (the
@@ -1002,7 +1020,7 @@ Tensor repeat_interleave_impl(const Tensor &x_in, int64_t repeats, int64_t dim) 
   for (int64_t d = dim + 1; d < x.dim(); d++) inner *= x.size(d);
   const int64_t src_d = x.size(dim);
   const int64_t outer_n = x.numel() / (src_d * inner);
-  const int eb = static_cast<int64_t>(element_size(x.scalar_type()));
+  const int64_t eb = static_cast<int64_t>(element_size(x.scalar_type()));
   char *dst = static_cast<char *>(out.data_ptr());
   if (x.is_cuda()) {
     cudaStream_t stream = c10::cuda::getCurrentCUDAStream().stream();
@@ -1114,7 +1132,16 @@ bool norm_strip_layout(const Tensor &x) {
 // (any family reference does) installs the backend before main() runs.
 namespace {
 const struct BackendRegistration {
-  BackendRegistration() { draw::register_backend(cuda_backend()); }
+  // Static-init may not throw (the checker's rule); abort is what an uncaught
+  // static-init throw would end in anyway. register_backend's arg ctor may
+  // throw - hence the noexcept marker on this one.
+  BackendRegistration() noexcept {
+    try {
+      draw::register_backend(cuda_backend());
+    } catch (...) {
+      std::abort();
+    }
+  }
 } g_backend_registration;
 }  // namespace
 
