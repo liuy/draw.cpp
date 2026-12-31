@@ -143,10 +143,49 @@ void bench_gemm(int64_t m) {
 
 }  // namespace
 
+// The dup_up strip add (qwen vae dec_dup_up's main.narrow(3,...).add_(y)): the
+// strided one-pass walk vs a contiguous add and a D2D memcpy at the same 3x
+// traffic - the copy-family sanity rule (AGENTS: measured bandwidth against the
+// memcpy ceiling, ~250 GB/s @4060 Ti) applied to the strided kernel.
+void bench_ew_strided() {
+  const auto bf16 = torch::TensorOptions().dtype(torch::kBFloat16).device(torch::kCUDA, 0);
+  at::Tensor main_t = at::randn({1, 144, 1, 1024, 1024}, bf16);
+  at::Tensor y = at::randn({1, 144, 1, 58, 1024}, bf16);
+  at::Tensor view = main_t.narrow(3, 64, 58);
+  const int64_t elems = view.numel();
+  const auto pack_strides = [](const at::Tensor &t) {
+    CreateArr8 a{};
+    for (int64_t i = 0; i < t.dim(); i++) a.v[i] = t.stride(i);
+    return a;
+  };
+  CreateArr8 sz{};
+  const auto vs = view.sizes();
+  for (int64_t i = 0; i < vs.size(); i++) sz.v[i] = vs[i];
+  cudaStream_t s = at::cuda::getCurrentCUDAStream();
+  bench_row("ew_strided", "strip 144x58x1024 view", [&] {
+    draw_ew_strided(view.const_data_ptr(), pack_strides(view), y.const_data_ptr(),
+                    pack_strides(y), view.data_ptr(), pack_strides(view), sz, view.dim(), 0, 8,
+                    elems, s);
+  });
+  bench_row("ew_strided", "memcpy 3x traffic ref", [&] {
+    at::Tensor dst = at::empty({1, 144, 1, 58, 1024}, bf16);
+    cudaMemcpyAsync(dst.data_ptr(), view.const_data_ptr(), elems * 2, cudaMemcpyDeviceToDevice, s);
+  });
+  // Isolation: out-of-place (a and out distinct buffers) - the DRAM-cold form;
+  // the in-place row above rides L2 on the read-back lines.
+  at::Tensor oop = at::empty({1, 144, 1, 58, 1024}, bf16);
+  bench_row("ew_strided", "strip view out-of-place", [&] {
+    draw_ew_strided(view.const_data_ptr(), pack_strides(view), y.const_data_ptr(),
+                    pack_strides(y), oop.data_ptr(), pack_strides(oop), sz, view.dim(), 0, 8,
+                    elems, s);
+  });
+}
+
 int main() {
   // One JSON array; bench_kernels.py --ours-json consumes it (it drops the {} sentinel
   // that absorbs the last row's trailing comma, keeping this writer dumb).
   std::printf("[\n");
+  bench_ew_strided();
   bench_m(4148);
   bench_m(8250);
   bench_gemm(4148);

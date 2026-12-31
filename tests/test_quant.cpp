@@ -1566,6 +1566,71 @@ TEST_CASE("elt_add is bitwise the ATen add at the residual shapes") {
   CHECK(at::equal(draw::elt_add(af, bf_), af + bf_));
 }
 
+TEST_CASE("elt_add_into is bitwise the ATen add_ over the dup_up strip narrow views") {
+  // dec_dup_up's in-place accumulate: self = main.narrow(3, a*2, rows) of a
+  // contiguous 5-D main, other = the contiguous shortcut half. The row-vec arm
+  // carries the 16 B-aligned forms (production shapes all qualify); the odd
+  // innermost width and the odd storage offset fall back to the generic arm -
+  // both must stay bitwise.
+  const auto strip_add = [&](std::vector<int64_t> shape, int64_t start, int64_t len,
+                             at::ScalarType dt) {
+    at::Tensor main_t = elt_randn(shape, dt).cuda().contiguous();
+    at::Tensor view = main_t.narrow(3, start, len);
+    at::Tensor y = elt_randn(view.sizes(), dt).cuda().contiguous();
+    at::Tensor ha = view.clone();
+    ha.add_(y);
+    at::Tensor hc = view.clone().contiguous();
+    hc.add_(y);
+    CHECK(at::equal(ha, hc));  // ATen's own strided vs staged walks agree
+    draw::elt_add_into(view, y);
+    CHECK(at::equal(view, ha));
+  };
+  strip_add({1, 144, 1, 256, 256}, 128, 116, at::kBFloat16);
+  strip_add({1, 288, 2, 128, 128}, 16, 84, at::kBFloat16);   // temporal t=2 form
+  strip_add({1, 576, 1, 128, 128}, 32, 60, at::kHalf);
+  strip_add({1, 32, 1, 96, 96}, 8, 72, at::kFloat);
+  strip_add({1, 8, 1, 64, 33}, 4, 40, at::kBFloat16);        // W2 % 8 != 0 -> generic arm
+  strip_add({1, 8, 1, 64, 66}, 3, 40, at::kBFloat16);        // odd inner offset -> generic arm
+
+  // The remaining op codes ride the same row-vec walk: direct draw_ew_strided
+  // calls over a narrow pair, compared against the ATen op on the same views.
+  const auto pack8 = [](const at::Tensor &t) {
+    CreateArr8 a{};
+    for (int64_t i = 0; i < t.dim(); i++) a.v[i] = t.stride(i);
+    return a;
+  };
+  const auto pack_sizes = [](at::IntArrayRef sh) {
+    CreateArr8 a{};
+    for (int64_t i = 0; i < sh.size(); i++) a.v[i] = sh[i];
+    return a;
+  };
+  at::Tensor a = elt_randn({2, 12, 1, 48, 96}, at::kBFloat16).cuda().contiguous();
+  at::Tensor b = elt_randn({2, 12, 1, 48, 96}, at::kBFloat16).cuda().contiguous();
+  at::Tensor av = a.narrow(3, 6, 30), bv = b.narrow(3, 6, 30);
+  for (int op = 0; op < 4; op++) {
+    at::Tensor want;
+    switch (op) {
+      case 0: want = av + bv; break;
+      case 1: want = av - bv; break;
+      case 2: want = av * bv; break;
+      default: want = av / bv; break;
+    }
+    want = want.contiguous();
+    at::Tensor out = at::empty(want.sizes(), want.options());
+    const auto contig = want.sizes();
+    CreateArr8 o_str{};
+    int64_t st = 1;
+    for (int64_t d = contig.size() - 1; d >= 0; d--) {
+      o_str.v[d] = st;
+      st *= contig[d];
+    }
+    draw_ew_strided(av.const_data_ptr(), pack8(av), bv.const_data_ptr(), pack8(bv),
+                    out.data_ptr(), o_str, pack_sizes(want.sizes()), want.dim(), op, 8,
+                    want.numel(), at::cuda::getCurrentCUDAStream());
+    CHECK(at::equal(out, want));
+  }
+}
+
 TEST_CASE("the fp32 sampler ops are bitwise the ATen TensorIterator ops") {
   const auto sh = std::vector<int64_t>{1, 16, 128, 128};
   at::Tensor x = elt_randn(sh, at::kFloat).cuda().contiguous();

@@ -1843,10 +1843,10 @@ extern "C" void draw_rng_normal_f32(void *out, int64_t numel, uint64_t seed, uin
  *  for every logical position s over `sizes`. Deterministic bytes for any
  *  stride pattern - the cat/pad gather engine. Dimensions are capped at 8
  *  (the claimed regimes are <= 6-D); arrays ride by value in kernel params. */
-__global__ void create_copy_nd_kernel(const char *__restrict__ src,
-                                      CreateArr8 src_strides, char *__restrict__ dst,
-                                      CreateArr8 dst_strides, CreateArr8 sizes, int ndim,
-                                      int elem_size, int64_t total) {
+__global__ void create_copy_nd_kernel(
+    const char *__restrict__ src, const __grid_constant__ CreateArr8 src_strides,
+    char *__restrict__ dst, const __grid_constant__ CreateArr8 dst_strides,
+    const __grid_constant__ CreateArr8 sizes, int ndim, int elem_size, int64_t total) {
   const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
   for (int64_t lin = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
        lin < total; lin += stride) {
@@ -1911,12 +1911,11 @@ __device__ __forceinline__ void copy_run_vec(const char *s, char *d, int64_t run
  *  bytes are the scalar gather's regardless of visit order; this exists
  *  because the scalar kernel's per-element int64 div/mod and 2-byte accesses
  *  leave HBM bandwidth on the floor for the bandwidth-critical cat inputs. */
-__global__ void create_copy_rows_kernel(const char *__restrict__ src,
-                                        char *__restrict__ dst, CreateArr8 s_strides,
-                                        CreateArr8 d_strides, CreateArr8 sizes, int n_outer,
-                                        int64_t run_elems, int elem_size, int64_t rows,
-                                        int64_t chunks_per_row, int64_t chunk_elems,
-                                        int lane_per_row) {
+__global__ void create_copy_rows_kernel(
+    const char *__restrict__ src, char *__restrict__ dst,
+    const __grid_constant__ CreateArr8 s_strides, const __grid_constant__ CreateArr8 d_strides,
+    const __grid_constant__ CreateArr8 sizes, int n_outer, int64_t run_elems, int elem_size,
+    int64_t rows, int64_t chunks_per_row, int64_t chunk_elems, int lane_per_row) {
   const int lane = static_cast<int>(threadIdx.x) & 31;
   const int warps_per_block = static_cast<int>(blockDim.x) >> 5;
   const int64_t warp =
@@ -1996,10 +1995,11 @@ __global__ void create_copy_rows_kernel(const char *__restrict__ src,
  *  one warp per 4 bytes. The load's lane carries its row pair's offset
  *  decompositions in registers; the store reads the 64 row bases from shared.
  */
-__global__ void create_copy_tiled_kernel(const char *__restrict__ src, char *__restrict__ dst,
-                                         CreateArr8 s_strides, CreateArr8 d_strides,
-                                         CreateArr8 row_sizes, int n_outer, int64_t s_run,
-                                         int elem_size, int64_t run_elems, int64_t rows) {
+__global__ void create_copy_tiled_kernel(
+    const char *__restrict__ src, char *__restrict__ dst,
+    const __grid_constant__ CreateArr8 s_strides, const __grid_constant__ CreateArr8 d_strides,
+    const __grid_constant__ CreateArr8 row_sizes, int n_outer, int64_t s_run, int elem_size,
+    int64_t run_elems, int64_t rows) {
   extern __shared__ char smem_raw[];
   const int lane = static_cast<int>(threadIdx.x) & 31;
   const int warp_in_block = static_cast<int>(threadIdx.x) >> 5;
@@ -2142,12 +2142,12 @@ __global__ void create_copy_tiled_kernel(const char *__restrict__ src, char *__r
  *  Rows with long runs split into chunks so a rows==1 copy (a fully
  *  contiguous dst) still fills the grid - one warp would otherwise walk the
  *  whole tensor alone. */
-__global__ void create_copy_perm_kernel(const char *__restrict__ src, char *__restrict__ dst,
-                                        CreateArr8 s_strides, CreateArr8 d_strides,
-                                        CreateArr8 row_sizes, int n_outer,
-                                        int64_t s_run_stride, int elem_size,
-                                        int64_t run_elems, int64_t chunks_per_row,
-                                        int64_t chunk_elems, int64_t rows) {
+__global__ void create_copy_perm_kernel(
+    const char *__restrict__ src, char *__restrict__ dst,
+    const __grid_constant__ CreateArr8 s_strides, const __grid_constant__ CreateArr8 d_strides,
+    const __grid_constant__ CreateArr8 row_sizes, int n_outer, int64_t s_run_stride,
+    int elem_size, int64_t run_elems, int64_t chunks_per_row, int64_t chunk_elems,
+    int64_t rows) {
   const int lane = static_cast<int>(threadIdx.x) & 31;
   const int warps_per_block = static_cast<int>(blockDim.x) >> 5;
   const int64_t warp =
@@ -3403,9 +3403,20 @@ __global__ void stats_cast_f16_kernel(const void *in, void *out, int64_t C, int6
 // over the logical index. op codes = draw_ew_binary's (0 add / 1 sub / 2 mul /
 // 3 div); fp16/bf16/fp32 via ew_load/ew_store. The in-place strip accumulate
 // arm: a and out share the buffer (aliasing is per-element, safe).
-__global__ void ew_strided_kernel(const void *a, CreateArr8 a_strides, const void *b,
-                                  CreateArr8 b_strides, void *out, CreateArr8 out_strides,
-                                  CreateArr8 sizes, int ndim, int op, int code, int64_t total) {
+__device__ __forceinline__ float ew_bin(float va, float vb, int op) {
+  switch (op) {
+    case kEltAdd: return va + vb;
+    case kEltSub: return va - vb;
+    case kEltMul: return va * vb;
+    default: return va / vb;
+  }
+}
+
+__global__ void ew_strided_kernel(const void *a, const __grid_constant__ CreateArr8 a_strides,
+                                  const void *b, const __grid_constant__ CreateArr8 b_strides,
+                                  void *out, const __grid_constant__ CreateArr8 out_strides,
+                                  const __grid_constant__ CreateArr8 sizes, int ndim, int op,
+                                  int code, int64_t total) {
   const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
   for (int64_t li = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; li < total;
        li += stride) {
@@ -3420,14 +3431,89 @@ __global__ void ew_strided_kernel(const void *a, CreateArr8 a_strides, const voi
     }
     const float va = ew_load(a, ia, code);
     const float vb = ew_load(b, ib, code);
-    float r;
-    switch (op) {
-      case kEltAdd: r = va + vb; break;
-      case kEltSub: r = va - vb; break;
-      case kEltMul: r = va * vb; break;
-      default: r = va / vb; break;
+    ew_store(out, io, ew_bin(va, vb, op), code);
+  }
+}
+
+// The row-vec arm: after the host folds mergeable dims, the innermost dim is a
+// contiguous line on all three tensors, so each thread moves one uint4 (8 half
+// / 4 fp32 lanes) per row. The generic arm's per-element int64 div/mod walk is
+// division-throughput bound at strip-add sizes; one div chain per row-chunk
+// plus 128 B warp lines brings the walk to memcpy bandwidth. Per-lane
+// arithmetic is ew_bin exactly - vector width stays out of the value contract.
+//
+// CreateArr8 params ride __grid_constant__ (param-space residency): by-value
+// struct params of this size get spilled to a per-thread local frame at entry,
+// and every stride read inside the walk turns into local-memory traffic - the
+// walk measured 18x slower (31 vs 586 GB/s probe, identical body).
+//
+// The 2-byte lanes are unpacked from the 32-bit fields by bit-cast intrinsics
+// (little endian: low half = even lane). Never take the address of the uint4
+// for a punned lane view: that demotes the register tile to local memory and
+// the global access degrades to 32-bit scalar loads (measured 12x bandwidth
+// trap: LDG.E + 92 local round trips instead of LDG.E.128).
+template <int CODE>
+__device__ __forceinline__ float ew_vec_lane(uint32_t w, int hi) {
+  const unsigned short bits =
+      hi ? static_cast<unsigned short>(w >> 16) : static_cast<unsigned short>(w);
+  if constexpr (CODE == kEltF16) {
+    return __half2float(__ushort_as_half(bits));
+  } else {
+    return __bfloat162float(__ushort_as_bfloat16(bits));
+  }
+}
+
+template <int CODE>
+__device__ __forceinline__ uint32_t ew_vec_word(float v, int hi) {
+  uint32_t bits;
+  if constexpr (CODE == kEltF16) {
+    bits = __half_as_ushort(__float2half(v));
+  } else {
+    bits = __bfloat16_as_ushort(__float2bfloat16(v));
+  }
+  return hi ? (bits << 16) : bits;
+}
+
+template <int CODE>
+__global__ void ew_strided_row_vec_kernel(
+    const void *a, const __grid_constant__ CreateArr8 a_str, const void *b,
+    const __grid_constant__ CreateArr8 b_str, void *out, const __grid_constant__ CreateArr8 o_str,
+    const __grid_constant__ CreateArr8 sz, int nd, int op, int64_t rows, int64_t ncols_v) {
+  constexpr int V = (CODE == kDtyF32) ? 4 : 8;
+  constexpr int EB = (CODE == kDtyF32) ? 4 : 2;
+  const int64_t v = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (v >= ncols_v) return;
+  for (int64_t r = static_cast<int64_t>(blockIdx.y); r < rows; r += gridDim.y) {
+    int64_t ia = 0, ib = 0, io = 0;
+    int64_t rest = r;
+    for (int d = nd - 2; d >= 0; d--) {
+      const int64_t idx = rest % sz.v[d];
+      rest /= sz.v[d];
+      ia += a_str.v[d] * idx;
+      ib += b_str.v[d] * idx;
+      io += o_str.v[d] * idx;
     }
-    ew_store(out, io, r, code);
+    const uint4 pa =
+        *reinterpret_cast<const uint4 *>(static_cast<const char *>(a) + (ia + v * V) * EB);
+    const uint4 pb =
+        *reinterpret_cast<const uint4 *>(static_cast<const char *>(b) + (ib + v * V) * EB);
+    uint4 po;
+    if constexpr (CODE == kDtyF32) {
+      po.x = __float_as_uint(ew_bin(__uint_as_float(pa.x), __uint_as_float(pb.x), op));
+      po.y = __float_as_uint(ew_bin(__uint_as_float(pa.y), __uint_as_float(pb.y), op));
+      po.z = __float_as_uint(ew_bin(__uint_as_float(pa.z), __uint_as_float(pb.z), op));
+      po.w = __float_as_uint(ew_bin(__uint_as_float(pa.w), __uint_as_float(pb.w), op));
+    } else {
+      po.x = ew_vec_word<CODE>(ew_bin(ew_vec_lane<CODE>(pa.x, 0), ew_vec_lane<CODE>(pb.x, 0), op), 0) |
+             ew_vec_word<CODE>(ew_bin(ew_vec_lane<CODE>(pa.x, 1), ew_vec_lane<CODE>(pb.x, 1), op), 1);
+      po.y = ew_vec_word<CODE>(ew_bin(ew_vec_lane<CODE>(pa.y, 0), ew_vec_lane<CODE>(pb.y, 0), op), 0) |
+             ew_vec_word<CODE>(ew_bin(ew_vec_lane<CODE>(pa.y, 1), ew_vec_lane<CODE>(pb.y, 1), op), 1);
+      po.z = ew_vec_word<CODE>(ew_bin(ew_vec_lane<CODE>(pa.z, 0), ew_vec_lane<CODE>(pb.z, 0), op), 0) |
+             ew_vec_word<CODE>(ew_bin(ew_vec_lane<CODE>(pa.z, 1), ew_vec_lane<CODE>(pb.z, 1), op), 1);
+      po.w = ew_vec_word<CODE>(ew_bin(ew_vec_lane<CODE>(pa.w, 0), ew_vec_lane<CODE>(pb.w, 0), op), 0) |
+             ew_vec_word<CODE>(ew_bin(ew_vec_lane<CODE>(pa.w, 1), ew_vec_lane<CODE>(pb.w, 1), op), 1);
+    }
+    *reinterpret_cast<uint4 *>(static_cast<char *>(out) + (io + v * V) * EB) = po;
   }
 }
 
@@ -3473,8 +3559,69 @@ extern "C" void draw_ew_strided(const void *a, CreateArr8 a_strides, const void 
                                 CreateArr8 sizes, int ndim, int op, int code, int64_t total,
                                 cudaStream_t stream) {
   const int threads = kEltThreads;
+  // Canonicalize: size-1 dims contribute idx 0 (drop) and adjacent dims whose
+  // strides already tile each other fold into one (all three tensors must
+  // agree). The dup_up strip add's (1,C,t,h-strip,W2) narrow view walks as
+  // (C,t,W2-lines) after the fold - the generic arm's per-element 5-div int64
+  // walk collapses to one div chain per row, or zero on the row-vec arm.
+  CreateArr8 sz{}, as{}, bs{}, os{};
+  int nd = 0;
+  for (int d = 0; d < ndim; d++) {
+    if (sizes.v[d] == 1) continue;
+    if (nd > 0 && as.v[nd - 1] == sizes.v[d] * a_strides.v[d] &&
+        bs.v[nd - 1] == sizes.v[d] * b_strides.v[d] &&
+        os.v[nd - 1] == sizes.v[d] * out_strides.v[d]) {
+      // m = idx_k * sizes[d] + idx_d maps to m * strides[d] under the fold
+      // condition, so the merged dim rides the inner dim's stride.
+      sz.v[nd - 1] *= sizes.v[d];
+      as.v[nd - 1] = a_strides.v[d];
+      bs.v[nd - 1] = b_strides.v[d];
+      os.v[nd - 1] = out_strides.v[d];
+      continue;
+    }
+    sz.v[nd] = sizes.v[d];
+    as.v[nd] = a_strides.v[d];
+    bs.v[nd] = b_strides.v[d];
+    os.v[nd] = out_strides.v[d];
+    nd++;
+  }
+  if (nd >= 2 && as.v[nd - 1] == 1 && bs.v[nd - 1] == 1 && os.v[nd - 1] == 1) {
+    const int vec = (code == kDtyF32) ? 4 : 8;
+    bool ok = sz.v[nd - 1] % vec == 0;
+    for (int d = 0; d < nd - 1 && ok; d++) {
+      if (as.v[d] % vec || bs.v[d] % vec || os.v[d] % vec) ok = false;
+    }
+    // uint4 needs 16 B rows end to end: base pointers (a narrow view's storage
+    // offset can misalign) and every folded outer stride.
+    if (ok && (reinterpret_cast<uintptr_t>(a) | reinterpret_cast<uintptr_t>(b) |
+               reinterpret_cast<uintptr_t>(out)) %
+                      16 ==
+                  0) {
+      const int64_t ncols = sz.v[nd - 1];
+      const int64_t ncols_v = ncols / vec;
+      const int64_t rows = total / ncols;
+      const dim3 grid(static_cast<unsigned>((ncols_v + threads - 1) / threads),
+                      static_cast<unsigned>(std::min<int64_t>(rows, 65535)));
+      switch (code) {
+        case kDtyF32:
+          ew_strided_row_vec_kernel<kDtyF32>
+          <<<grid, threads, 0, stream>>>(a, as, b, bs, out, os, sz, nd, op, rows, ncols_v);
+          break;
+        case kEltF16:
+          ew_strided_row_vec_kernel<kEltF16>
+          <<<grid, threads, 0, stream>>>(a, as, b, bs, out, os, sz, nd, op, rows, ncols_v);
+          break;
+        default:
+          ew_strided_row_vec_kernel<kDtyBF16>
+          <<<grid, threads, 0, stream>>>(a, as, b, bs, out, os, sz, nd, op, rows, ncols_v);
+          break;
+      }
+      C10_CUDA_KERNEL_LAUNCH_CHECK();
+      return;
+    }
+  }
   const int64_t blocks = std::min<int64_t>((total + threads - 1) / threads, 32768);
   ew_strided_kernel<<<static_cast<unsigned>(blocks), threads, 0, stream>>>(
-      a, a_strides, b, b_strides, out, out_strides, sizes, ndim, op, code, total);
+      a, as, b, bs, out, os, sz, nd, op, code, total);
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
