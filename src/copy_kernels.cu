@@ -162,16 +162,71 @@ __global__ void copy_cast_rows_kernel(const uint8_t *src, uint8_t *dst, CreateAr
     const uint8_t *s = src + s_off;
     uint8_t *d = dst + d_off;
     if (h2f) {
+      const int64_t sstep = s_run >> 1;
+      if (s_run == src_elem) {
+        // Contiguous source run: 8 halves per uint4 load, two float4 stores.
+        // The chunk elems are 8-aligned (launcher), so the lane slots are too;
+        // the tail after the vector sweep is sub-8 elements.
+        const uint16_t *sp = reinterpret_cast<const uint16_t *>(s) + i0;
+        float *dp = reinterpret_cast<float *>(d) + i0;
+        const int64_t n = i1 - i0;
+        const int64_t nvec = (n >> 3) << 3;
+        if ((reinterpret_cast<uintptr_t>(sp) | reinterpret_cast<uintptr_t>(dp)) & 15) {
+          for (int64_t i = lane; i < n; i += 32) dp[i] = f16_bits_to_f32(sp[i]);
+          continue;
+        }
+        for (int64_t i = lane * 8; i < nvec; i += 256) {
+          const uint4 v = *reinterpret_cast<const uint4 *>(sp + i);
+          float4 lo, hi;
+          lo.x = f16_bits_to_f32(static_cast<uint16_t>(v.x & 0xFFFFu));
+          lo.y = f16_bits_to_f32(static_cast<uint16_t>(v.x >> 16));
+          lo.z = f16_bits_to_f32(static_cast<uint16_t>(v.y & 0xFFFFu));
+          lo.w = f16_bits_to_f32(static_cast<uint16_t>(v.y >> 16));
+          hi.x = f16_bits_to_f32(static_cast<uint16_t>(v.z & 0xFFFFu));
+          hi.y = f16_bits_to_f32(static_cast<uint16_t>(v.z >> 16));
+          hi.z = f16_bits_to_f32(static_cast<uint16_t>(v.w & 0xFFFFu));
+          hi.w = f16_bits_to_f32(static_cast<uint16_t>(v.w >> 16));
+          *reinterpret_cast<float4 *>(dp + i) = lo;
+          *reinterpret_cast<float4 *>(dp + i + 4) = hi;
+        }
+        for (int64_t i = nvec + lane; i < n; i += 32) dp[i] = f16_bits_to_f32(sp[i]);
+        continue;
+      }
       const uint16_t *sp = reinterpret_cast<const uint16_t *>(s);
       float *dp = reinterpret_cast<float *>(d);
-      const int64_t sstep = s_run >> 1;
       for (int64_t i = i0 + lane; i < i1; i += 32) dp[i] = f16_bits_to_f32(sp[i * sstep]);
       continue;
     }
     if (f2h) {
+      const int64_t sstep = s_run >> 2;
+      if (s_run == src_elem) {
+        const float *sp = reinterpret_cast<const float *>(s) + i0;
+        uint16_t *dp = reinterpret_cast<uint16_t *>(d) + i0;
+        const int64_t n = i1 - i0;
+        const int64_t nvec = (n >> 3) << 3;
+        if ((reinterpret_cast<uintptr_t>(sp) | reinterpret_cast<uintptr_t>(dp)) & 15) {
+          for (int64_t i = lane; i < n; i += 32) dp[i] = f32_to_f16_bits(sp[i]);
+          continue;
+        }
+        for (int64_t i = lane * 8; i < nvec; i += 256) {
+          const float4 a = *reinterpret_cast<const float4 *>(sp + i);
+          const float4 b = *reinterpret_cast<const float4 *>(sp + i + 4);
+          uint4 v;
+          v.x = static_cast<uint32_t>(f32_to_f16_bits(a.x)) |
+                (static_cast<uint32_t>(f32_to_f16_bits(a.y)) << 16);
+          v.y = static_cast<uint32_t>(f32_to_f16_bits(a.z)) |
+                (static_cast<uint32_t>(f32_to_f16_bits(a.w)) << 16);
+          v.z = static_cast<uint32_t>(f32_to_f16_bits(b.x)) |
+                (static_cast<uint32_t>(f32_to_f16_bits(b.y)) << 16);
+          v.w = static_cast<uint32_t>(f32_to_f16_bits(b.z)) |
+                (static_cast<uint32_t>(f32_to_f16_bits(b.w)) << 16);
+          *reinterpret_cast<uint4 *>(dp + i) = v;
+        }
+        for (int64_t i = nvec + lane; i < n; i += 32) dp[i] = f32_to_f16_bits(sp[i]);
+        continue;
+      }
       const float *sp = reinterpret_cast<const float *>(s);
       uint16_t *dp = reinterpret_cast<uint16_t *>(d);
-      const int64_t sstep = s_run >> 2;
       for (int64_t i = i0 + lane; i < i1; i += 32) dp[i] = f32_to_f16_bits(sp[i * sstep]);
       continue;
     }
@@ -240,7 +295,10 @@ void draw_copy_cast_nd(const void *src, const int64_t *src_strides_bytes, void *
         if (chunks_per_row > want) chunks_per_row = want;
         if (chunks_per_row < 1) chunks_per_row = 1;
       }
-      const int64_t chunk_elems = (run_elems + chunks_per_row - 1) / chunks_per_row;
+      // ceil to the 8-lane vector slot: the fp16<->fp32 fast arm indexes
+      // 8-element uint4 groups per lane from the chunk start.
+      const int64_t chunk_elems =
+          ((run_elems + chunks_per_row - 1) / chunks_per_row + 7) & ~7LL;
       const int64_t total_chunks = rows * chunks_per_row;
       const int64_t warps_per_block = threads / 32;
       const int64_t blocks = std::min<int64_t>(

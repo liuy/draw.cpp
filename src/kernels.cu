@@ -1914,22 +1914,74 @@ __device__ __forceinline__ void copy_run_vec(const char *s, char *d, int64_t run
 __global__ void create_copy_rows_kernel(const char *__restrict__ src,
                                         char *__restrict__ dst, CreateArr8 s_strides,
                                         CreateArr8 d_strides, CreateArr8 sizes, int n_outer,
-                                        int64_t run_elems, int elem_size, int64_t rows) {
+                                        int64_t run_elems, int elem_size, int64_t rows,
+                                        int64_t chunks_per_row, int64_t chunk_elems,
+                                        int lane_per_row) {
   const int lane = static_cast<int>(threadIdx.x) & 31;
   const int warps_per_block = static_cast<int>(blockDim.x) >> 5;
   const int64_t warp =
       static_cast<int64_t>(blockIdx.x) * warps_per_block + (static_cast<int>(threadIdx.x) >> 5);
   const int64_t nwarps = static_cast<int64_t>(gridDim.x) * warps_per_block;
   const int64_t run_bytes = run_elems * elem_size;
-  for (int64_t row = warp; row < rows; row += nwarps) {
-    int64_t rest = row, s_off = 0, d_off = 0;
+  if (lane_per_row) {
+    // Short rows (Long index strips at run=1, the SDPA (S*H, 128) contiguity
+    // copies): a row per WARP leaves 31/32 lanes idle on one 8-byte move -
+    // 1 GB/s measured. A row per LANE keeps every move coalesced across the
+    // warp (consecutive rows touch consecutive addresses on the dense side)
+    // and gives each lane the whole row as its serial uint4 walk.
+    for (int64_t r0 = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; r0 < rows;
+         r0 += static_cast<int64_t>(gridDim.x) * blockDim.x) {
+      int64_t rest = r0, s_off = 0, d_off = 0;
+      for (int d = n_outer - 1; d >= 0; d--) {
+        const int64_t idx = rest % sizes.v[d];
+        rest /= sizes.v[d];
+        s_off += s_strides.v[d] * idx;
+        d_off += d_strides.v[d] * idx;
+      }
+      // copy_run_vec strides chunks by lane for a 32-lane walk - a lone
+      // thread would skip 31 of every 32 chunks, so the run walks here.
+      const uintptr_t bases =
+          reinterpret_cast<uintptr_t>(src + s_off) | reinterpret_cast<uintptr_t>(dst + d_off);
+      const char *rs = src + s_off;
+      char *rd = dst + d_off;
+      if (((bases | run_bytes) & 15) == 0) {
+        const uint4 *sv = reinterpret_cast<const uint4 *>(rs);
+        uint4 *dv = reinterpret_cast<uint4 *>(rd);
+        for (int64_t c = 0; c < (run_bytes >> 4); c++) dv[c] = sv[c];
+      } else if (((bases | run_bytes) & 3) == 0) {
+        const uint32_t *sv = reinterpret_cast<const uint32_t *>(rs);
+        uint32_t *dv = reinterpret_cast<uint32_t *>(rd);
+        for (int64_t c = 0; c < (run_bytes >> 2); c++) dv[c] = sv[c];
+      } else if (((bases | run_bytes) & 1) == 0) {
+        const uint16_t *sv = reinterpret_cast<const uint16_t *>(rs);
+        uint16_t *dv = reinterpret_cast<uint16_t *>(rd);
+        for (int64_t c = 0; c < (run_bytes >> 1); c++) dv[c] = sv[c];
+      } else {
+        for (int64_t b = 0; b < run_bytes; b++) rd[b] = rs[b];
+      }
+    }
+    return;
+  }
+  const int64_t total_chunks = rows * chunks_per_row;
+  for (int64_t chunk = warp; chunk < total_chunks; chunk += nwarps) {
+    int64_t rest, s_off = 0, d_off = 0, i0, i1;
+    if (chunks_per_row == 1) {
+      rest = chunk;  // unchunked: no div/mod pair per row
+      i0 = 0;
+      i1 = run_elems;
+    } else {
+      rest = chunk / chunks_per_row;
+      i0 = (chunk % chunks_per_row) * chunk_elems;
+      i1 = i0 + chunk_elems < run_elems ? i0 + chunk_elems : run_elems;
+    }
     for (int d = n_outer - 1; d >= 0; d--) {
       const int64_t idx = rest % sizes.v[d];
       rest /= sizes.v[d];
       s_off += s_strides.v[d] * idx;
       d_off += d_strides.v[d] * idx;
     }
-    copy_run_vec(src + s_off, dst + d_off, run_bytes, lane);
+    copy_run_vec(src + s_off + i0 * elem_size, dst + d_off + i0 * elem_size,
+                 (i1 - i0) * elem_size, lane);
   }
 }
 
@@ -2264,17 +2316,43 @@ extern "C" void draw_create_copy_nd(const void *src, CreateArr8 src_strides, voi
     }
     int64_t rows = 1;
     for (int d = 0; d < top; d++) rows *= sizes.v[d];
+    // Many short rows (Long index strips at run=1, the SDPA q/k/v
+    // contiguity copies at 256 B) starve the row sweep - one move per warp,
+    // 31/32 lanes idle, 1-40 GB/s measured. The lane-per-row form keeps the
+    // warp's moves coalesced on the dense side; the tile round trip is dead
+    // weight only on long runs.
+    const bool lane_rows = run * elem_size <= 256 && rows >= 32;
     if (rows > 0) {
+      // Chunk short-row copies so the grid fills (a chain-merged contiguous
+      // copy has rows==1 - unchunked it ran on ONE block at 13 GB/s). Wide
+      // row counts keep the row-per-warp sweep: the L2/TLB locality of a
+      // sequential stride walk beat cut-up chunks there (the VAE's measured
+      // 1.5x), and the elem-2 rows>=32 strided forms route to the tiled
+      // transpose before reaching this arm anyway.
+      int64_t chunks_per_row = 1;
+      if (rows < kCopyChunkMinWarps) {
+        chunks_per_row = (run + kCopyChunkElems - 1) / kCopyChunkElems;
+        const int64_t want = (kCopyChunkMinWarps + rows - 1) / rows;
+        if (chunks_per_row > want) chunks_per_row = want;
+        if (chunks_per_row < 1) chunks_per_row = 1;
+      }
+      const int64_t chunk_elems = (((run + chunks_per_row - 1) / chunks_per_row) + 7) & ~7LL;
+      const int64_t total_chunks = rows * chunks_per_row;
       const int64_t warps_per_block = threads / 32;
-      const int64_t blocks = std::min<int64_t>((rows + warps_per_block - 1) / warps_per_block,
+      const int64_t blocks = std::min<int64_t>((total_chunks + warps_per_block - 1) / warps_per_block,
                                                32768);
-      create_copy_rows_kernel<<<static_cast<unsigned int>(blocks),
+      if (lane_rows) chunks_per_row = 1;
+      // The lane-per-row grid matches the work: a 32x oversubscribed grid of
+      // 8-byte moves measured 864 us where 64 blocks did the same work in 9.
+      const int64_t blocks_used =
+          lane_rows ? std::min<int64_t>((rows + 1023) / 1024, 1024) : blocks;
+      create_copy_rows_kernel<<<static_cast<unsigned int>(blocks_used),
                                 static_cast<unsigned int>(threads), 0, stream>>>(
           static_cast<const char *>(src), static_cast<char *>(dst), s_arr, d_arr, sz, top,
-          run, elem_size, rows);
+          run, elem_size, rows, chunks_per_row, chunk_elems, lane_rows ? 1 : 0);
       C10_CUDA_KERNEL_LAUNCH_CHECK();
+      return;
     }
-    return;
   }
   // Transposing arm: the dst keeps a unit-stride dim somewhere (channels-last
   // keeps it at dim 1, a broadcast-expanded dst materializes from stride-0
@@ -2326,9 +2404,12 @@ extern "C" void draw_create_copy_nd(const void *src, CreateArr8 src_strides, voi
       // sequential stride sweep is what the L2 and the TLB want (the VAE's
       // CL<->C conversions measured 1.5x slower when their 128-512-row copies
       // were cut into chunks), but a scalar broadcast materializing a huge
-      // contiguous dst would otherwise run on one warp.
+      // contiguous dst would otherwise run on one warp. The elem-2 rows>=32
+      // strided forms take the tiled transpose before this arm, so the
+      // trigger here only rules the fp32/double CL materializations and the
+      // tiny-row strided gathers.
       int64_t chunks_per_row = 1;
-      if (rows < kCopyChunkMaxRows) {
+      if (rows < kCopyChunkMinWarps) {
         chunks_per_row = (run_elems + kCopyChunkElems - 1) / kCopyChunkElems;
         const int64_t want = (kCopyChunkMinWarps + rows - 1) / rows;
         if (chunks_per_row > want) chunks_per_row = want;
@@ -2357,7 +2438,8 @@ extern "C" void draw_create_copy_nd(const void *src, CreateArr8 src_strides, voi
         C10_CUDA_KERNEL_LAUNCH_CHECK();
         return;
       }
-      const int64_t chunk_elems = (run_elems + chunks_per_row - 1) / chunks_per_row;
+      const int64_t chunk_elems =
+          (((run_elems + chunks_per_row - 1) / chunks_per_row) + 7) & ~7LL;
       const int64_t total_chunks = rows * chunks_per_row;
       const int64_t warps_per_block = threads / 32;
       const int64_t blocks =
