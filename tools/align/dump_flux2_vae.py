@@ -172,7 +172,11 @@ def main():
     img = Image.fromarray(u8)
     import io
     buf = io.BytesIO()
-    prompt_meta = json.dumps(json.load(open(API)))
+    # The chunk rides the anchor PNG itself, not a re-serialized API graph: the
+    # reduced-step anchors carry their own graph (steps + _fast2 prefixes) and the
+    # gate is byte equality with the anchor file, so the anchor's own tEXt payload
+    # is the only source that pairs with every anchor variant.
+    prompt_meta = Image.open(ANCHOR_PNG).text["prompt"]
     from PIL import PngImagePlugin
     meta = PngImagePlugin.PngInfo()
     meta.add_text("prompt", prompt_meta)
