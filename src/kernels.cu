@@ -1877,6 +1877,33 @@ __global__ void create_copy_nd_kernel(const char *__restrict__ src,
   }
 }
 
+/** One warp sweeps a contiguous (src == dst stride) run: uint4 when bases and
+ *  length align, narrowing to 4/2/1-byte moves otherwise. Shared by the rows
+ *  and perm copy kernels - the bytes are the scalar gather's regardless of
+ *  visit order. */
+__device__ __forceinline__ void copy_run_vec(const char *s, char *d, int64_t run_bytes,
+                                             int lane) {
+  const uintptr_t bases = reinterpret_cast<uintptr_t>(s) | reinterpret_cast<uintptr_t>(d);
+  if (((bases | run_bytes) & 15) == 0) {
+    const uint4 *sv = reinterpret_cast<const uint4 *>(s);
+    uint4 *dv = reinterpret_cast<uint4 *>(d);
+    const int64_t chunks = run_bytes >> 4;
+    for (int64_t c = lane; c < chunks; c += 32) dv[c] = sv[c];
+  } else if (((bases | run_bytes) & 3) == 0) {
+    const uint32_t *sv = reinterpret_cast<const uint32_t *>(s);
+    uint32_t *dv = reinterpret_cast<uint32_t *>(d);
+    const int64_t chunks = run_bytes >> 2;
+    for (int64_t c = lane; c < chunks; c += 32) dv[c] = sv[c];
+  } else if (((bases | run_bytes) & 1) == 0) {
+    const uint16_t *sv = reinterpret_cast<const uint16_t *>(s);
+    uint16_t *dv = reinterpret_cast<uint16_t *>(d);
+    const int64_t chunks = run_bytes >> 1;
+    for (int64_t c = lane; c < chunks; c += 32) dv[c] = sv[c];
+  } else {
+    for (int64_t b = lane; b < run_bytes; b += 32) d[b] = s[b];
+  }
+}
+
 /** Rowwise vectorized copy over a merged (rows x contiguous-run) layout: one
  *  warp per row moving uint4 vectors down the run, narrowing to 4/2/1-byte
  *  moves when a row base or the run length breaks the alignment. Byte moves
@@ -1902,26 +1929,221 @@ __global__ void create_copy_rows_kernel(const char *__restrict__ src,
       s_off += s_strides.v[d] * idx;
       d_off += d_strides.v[d] * idx;
     }
+    copy_run_vec(src + s_off, dst + d_off, run_bytes, lane);
+  }
+}
+
+/** Tiled transpose copy for the strided perm forms: a 64x64 (rows x run)
+ *  tile staged through shared memory (blockDim 128 = 4 warps, 8.5 KB smem per
+ *  warp). The load phase pairs two rows per lane (a 4-byte access - the src
+ *  side's unit stride coalesces the warp to a full 128 B line); the store
+ *  phase pairs two run elements per lane (the dst side's unit stride
+ *  likewise). Both sides fully coalesced, where the row-per-warp sweep leaves
+ *  the short-run decoder conversions L2-latency-bound and the tiny-run
+ *  interleave materializations (the upsample's (H,2,W,2) views, run of 2) at
+ *  one warp per 4 bytes. The load's lane carries its row pair's offset
+ *  decompositions in registers; the store reads the 64 row bases from shared.
+ */
+__global__ void create_copy_tiled_kernel(const char *__restrict__ src, char *__restrict__ dst,
+                                         CreateArr8 s_strides, CreateArr8 d_strides,
+                                         CreateArr8 row_sizes, int n_outer, int64_t s_run,
+                                         int elem_size, int64_t run_elems, int64_t rows) {
+  extern __shared__ char smem_raw[];
+  const int lane = static_cast<int>(threadIdx.x) & 31;
+  const int warp_in_block = static_cast<int>(threadIdx.x) >> 5;
+  const int warps_per_block = static_cast<int>(blockDim.x) >> 5;
+  const int64_t warp = static_cast<int64_t>(blockIdx.x) * warps_per_block + warp_in_block;
+  const int64_t nwarps = static_cast<int64_t>(gridDim.x) * warps_per_block;
+  // Per-warp smem: 64x64 elements + 64 row base offsets.
+  char *elems = smem_raw + warp_in_block * (4096 * elem_size + 512);
+  int64_t *doffs = reinterpret_cast<int64_t *>(elems + 4096 * elem_size);
+  const int64_t tiles_rows = (rows + 63) / 64;
+  const int64_t tiles_run = (run_elems + 63) / 64;
+  const int64_t total_tiles = tiles_rows * tiles_run;
+  for (int64_t tile = warp; tile < total_tiles; tile += nwarps) {
+    const int64_t tile_r = tile / tiles_run;
+    const int64_t i0 = (tile % tiles_run) * 64;
+    const int64_t r0 = tile_r * 64;
+    // Lane l owns rows r0+2l and r0+2l+1: both decomposed into offsets (the
+    // store phase reads the dst bases back from shared).
+    int64_t s_b0 = 0, d_b0 = 0, s_b1 = 0, d_b1 = 0;
+    const int64_t ra = r0 + 2 * lane;
+    const int64_t rb = r0 + 2 * lane + 1;
+    const bool oka = ra < rows;
+    const bool okb = rb < rows;
+    if (oka) {
+      int64_t rest = ra;
+      for (int d = n_outer - 1; d >= 0; d--) {
+        const int64_t idx = rest % row_sizes.v[d];
+        rest /= row_sizes.v[d];
+        s_b0 += s_strides.v[d] * idx;
+        d_b0 += d_strides.v[d] * idx;
+      }
+      doffs[2 * lane] = d_b0;
+    }
+    if (okb) {
+      int64_t rest = rb;
+      for (int d = n_outer - 1; d >= 0; d--) {
+        const int64_t idx = rest % row_sizes.v[d];
+        rest /= row_sizes.v[d];
+        s_b1 += s_strides.v[d] * idx;
+        d_b1 += d_strides.v[d] * idx;
+      }
+      doffs[2 * lane + 1] = d_b1;
+    }
+    if (elem_size != 2) {
+      // 1- and 4-byte elements: one row per pair member, scalar moves.
+      for (int k = 0; k < 64; k++) {
+        const int64_t i = i0 + k;
+        if (i >= run_elems) break;
+        if (oka) {
+          const char *sp = src + s_b0 + i * s_run;
+          char *dp = elems + (2 * lane * 64 + k) * elem_size;
+          if (elem_size == 4) {
+            *reinterpret_cast<uint32_t *>(dp) = *reinterpret_cast<const uint32_t *>(sp);
+          } else {
+            *dp = *sp;
+          }
+        }
+        if (okb) {
+          const char *sp = src + s_b1 + i * s_run;
+          char *dp = elems + ((2 * lane + 1) * 64 + k) * elem_size;
+          if (elem_size == 4) {
+            *reinterpret_cast<uint32_t *>(dp) = *reinterpret_cast<const uint32_t *>(sp);
+          } else {
+            *dp = *sp;
+          }
+        }
+      }
+      __syncwarp();
+      // 64 run slots / 32 lanes: two lane passes down the run axis.
+      for (int j = 0; j < 2; j++) {
+        const int64_t i = i0 + j * 32 + lane;
+        for (int k = 0; k < 64; k++) {
+          const int64_t r = r0 + k;
+          if (i >= run_elems || r >= rows) continue;
+          const char *sp = elems + (k * 64 + j * 32 + lane) * elem_size;
+          char *dp = dst + doffs[k] + i * elem_size;
+          if (elem_size == 4) {
+            *reinterpret_cast<uint32_t *>(dp) = *reinterpret_cast<const uint32_t *>(sp);
+          } else {
+            *dp = *sp;
+          }
+        }
+      }
+      __syncwarp();
+      continue;
+    }
+    // fp16/bf16: the row pair lands in one 4-byte load when the rows are
+    // unit-stride neighbors AND the address aligns (the pair stride can be
+    // odd x 2, so the alignment is per (lane, k)).
+    const bool adj = oka && okb && s_b1 == s_b0 + 2;
+    for (int k = 0; k < 64; k++) {
+      const int64_t i = i0 + k;
+      if (i >= run_elems) break;
+      uint16_t *dp0 = reinterpret_cast<uint16_t *>(elems + (2 * lane * 64 + k) * 2);
+      uint16_t *dp1 = dp0 + 64;
+      if (adj) {
+        const int64_t sa = s_b0 + i * s_run;
+        if ((sa & 3) == 0) {
+          const uint32_t v = *reinterpret_cast<const uint32_t *>(src + sa);
+          dp0[0] = static_cast<uint16_t>(v & 0xFFFFu);
+          dp1[0] = static_cast<uint16_t>(v >> 16);
+          continue;
+        }
+      }
+      if (oka) dp0[0] = *reinterpret_cast<const uint16_t *>(src + s_b0 + i * s_run);
+      if (okb) dp1[0] = *reinterpret_cast<const uint16_t *>(src + s_b1 + i * s_run);
+    }
+    __syncwarp();
+    // Store: lane l owns run elements i0+2l and i0+2l+1 (contiguous on the
+    // dst side - one 4-byte store per lane when aligned). The unaligned
+    // fallback writes BOTH elements - a single scalar store would leave every
+    // odd run element unwritten (the dst keeps whatever it held there).
+    const int64_t ia = i0 + 2 * lane;
+    for (int k = 0; k < 64; k++) {
+      const int64_t r = r0 + k;
+      if (r >= rows) break;
+      const char *sp = elems + (k * 64 + 2 * lane) * 2;
+      char *dp = dst + doffs[k] + ia * 2;
+      if (ia + 1 < run_elems && (reinterpret_cast<uintptr_t>(dp) & 3) == 0 &&
+          (reinterpret_cast<uintptr_t>(sp) & 3) == 0) {
+        *reinterpret_cast<uint32_t *>(dp) = *reinterpret_cast<const uint32_t *>(sp);
+      } else {
+        if (ia < run_elems) {
+          *reinterpret_cast<uint16_t *>(dp) = *reinterpret_cast<const uint16_t *>(sp);
+        }
+        if (ia + 1 < run_elems) {
+          *reinterpret_cast<uint16_t *>(dp + 2) = *reinterpret_cast<const uint16_t *>(sp + 2);
+        }
+      }
+    }
+    __syncwarp();
+  }
+}
+
+/** Transposing/broadcast copy arm: dst keeps a unit-stride dim that is not the
+ *  innermost (channels-last keeps it at dim 1, broadcast expands zero it) and
+ *  the src strides chain linearly over the same merged dims, so each row is a
+ *  dst-contiguous run read from the src at a constant element stride.
+ *  s_run_stride of 0 is the broadcast expand - every read hits one address.
+ *  Rows with long runs split into chunks so a rows==1 copy (a fully
+ *  contiguous dst) still fills the grid - one warp would otherwise walk the
+ *  whole tensor alone. */
+__global__ void create_copy_perm_kernel(const char *__restrict__ src, char *__restrict__ dst,
+                                        CreateArr8 s_strides, CreateArr8 d_strides,
+                                        CreateArr8 row_sizes, int n_outer,
+                                        int64_t s_run_stride, int elem_size,
+                                        int64_t run_elems, int64_t chunks_per_row,
+                                        int64_t chunk_elems, int64_t rows) {
+  const int lane = static_cast<int>(threadIdx.x) & 31;
+  const int warps_per_block = static_cast<int>(blockDim.x) >> 5;
+  const int64_t warp =
+      static_cast<int64_t>(blockIdx.x) * warps_per_block + (static_cast<int>(threadIdx.x) >> 5);
+  const int64_t nwarps = static_cast<int64_t>(gridDim.x) * warps_per_block;
+  const int64_t total_chunks = rows * chunks_per_row;
+  for (int64_t chunk = warp; chunk < total_chunks; chunk += nwarps) {
+    int64_t rest, s_off = 0, d_off = 0, i0, i1;
+    if (chunks_per_row == 1) {
+      // The unchunked form keeps the row index direct - a 64-bit div/mod pair
+      // per row is real time next to a 128-element run.
+      rest = chunk;
+      i0 = 0;
+      i1 = run_elems;
+    } else {
+      rest = chunk / chunks_per_row;
+      i0 = (chunk % chunks_per_row) * chunk_elems;
+      i1 = i0 + chunk_elems < run_elems ? i0 + chunk_elems : run_elems;
+    }
+    for (int d = n_outer - 1; d >= 0; d--) {
+      const int64_t idx = rest % row_sizes.v[d];
+      rest /= row_sizes.v[d];
+      s_off += s_strides.v[d] * idx;
+      d_off += d_strides.v[d] * idx;
+    }
     const char *s = src + s_off;
     char *d = dst + d_off;
-    const uintptr_t bases = reinterpret_cast<uintptr_t>(s) | reinterpret_cast<uintptr_t>(d);
-    if (((bases | run_bytes) & 15) == 0) {
-      const uint4 *sv = reinterpret_cast<const uint4 *>(s);
-      uint4 *dv = reinterpret_cast<uint4 *>(d);
-      const int64_t chunks = run_bytes >> 4;
-      for (int64_t c = lane; c < chunks; c += 32) dv[c] = sv[c];
-    } else if (((bases | run_bytes) & 3) == 0) {
-      const uint32_t *sv = reinterpret_cast<const uint32_t *>(s);
-      uint32_t *dv = reinterpret_cast<uint32_t *>(d);
-      const int64_t chunks = run_bytes >> 2;
-      for (int64_t c = lane; c < chunks; c += 32) dv[c] = sv[c];
-    } else if (((bases | run_bytes) & 1) == 0) {
-      const uint16_t *sv = reinterpret_cast<const uint16_t *>(s);
-      uint16_t *dv = reinterpret_cast<uint16_t *>(d);
-      const int64_t chunks = run_bytes >> 1;
-      for (int64_t c = lane; c < chunks; c += 32) dv[c] = sv[c];
-    } else {
-      for (int64_t b = lane; b < run_bytes; b += 32) d[b] = s[b];
+    if (s_run_stride == elem_size) {
+      copy_run_vec(s + i0 * elem_size, d + i0 * elem_size, (i1 - i0) * elem_size, lane);
+      continue;
+    }
+    for (int64_t i = i0 + lane; i < i1; i += 32) {
+      const char *sp = s + i * s_run_stride;
+      char *dp = d + i * elem_size;
+      switch (elem_size) {
+        case 8:
+          *reinterpret_cast<uint64_t *>(dp) = *reinterpret_cast<const uint64_t *>(sp);
+          break;
+        case 4:
+          *reinterpret_cast<uint32_t *>(dp) = *reinterpret_cast<const uint32_t *>(sp);
+          break;
+        case 2:
+          *reinterpret_cast<uint16_t *>(dp) = *reinterpret_cast<const uint16_t *>(sp);
+          break;
+        default:
+          *dp = *sp;
+          break;
+      }
     }
   }
 }
@@ -2054,11 +2276,140 @@ extern "C" void draw_create_copy_nd(const void *src, CreateArr8 src_strides, voi
     }
     return;
   }
+  // Transposing arm: the dst keeps a unit-stride dim somewhere (channels-last
+  // keeps it at dim 1, a broadcast-expanded dst materializes from stride-0
+  // sources) and the src strides chain linearly over the same merged dims.
+  // Every row is a dst-contiguous run - the CL<->NCHW conversions, the 5D
+  // backbone CL3d materializations and the attention (T,C) transposes all take
+  // it, and the scalar gather that used to own them ran at single-digit GB/s.
+  int d_star = -1;
+  for (int d = ndim - 1; d >= 0; d--) {
+    if (sizes.v[d] > 1 && dst_strides.v[d] == elem_size) {
+      d_star = d;
+      break;
+    }
+  }
+  if (d_star >= 0) {
+    // The run's actual element strides: a size-1 dim absorbs freely (its
+    // stride never contributes), but the next outer absorb must chain against
+    // these values, not against a size-1 dim's arbitrary stride - the 5-D
+    // gamma broadcast (64,1,1,1 -> 1,64,1,8,8) collapses into one row and
+    // reads gamma[0] everywhere if the chain rides the dead stride.
+    int64_t run_elems = sizes.v[d_star];
+    const int64_t s_run = src_strides.v[d_star];
+    int dlo = d_star;
+    while (dlo > 0) {
+      const int dd = dlo - 1;
+      if (sizes.v[dd] == 1) {
+        dlo = dd;  // no positions, stride irrelevant
+        continue;
+      }
+      if (dst_strides.v[dd] != elem_size * run_elems ||
+          src_strides.v[dd] != s_run * run_elems) {
+        break;
+      }
+      run_elems *= sizes.v[dd];
+      dlo = dd;
+    }
+    const int64_t rows = total / run_elems;
+    if (rows > 0) {
+      CreateArr8 s_arr{}, d_arr{}, sz{};
+      int n_outer = 0;
+      for (int d = 0; d < ndim; d++) {
+        if (d >= dlo && d <= d_star) continue;
+        s_arr.v[n_outer] = src_strides.v[d];
+        d_arr.v[n_outer] = dst_strides.v[d];
+        sz.v[n_outer] = sizes.v[d];
+        n_outer++;
+      }
+      // Chunk only for nearly-degenerate row counts: a row-per-warp long
+      // sequential stride sweep is what the L2 and the TLB want (the VAE's
+      // CL<->C conversions measured 1.5x slower when their 128-512-row copies
+      // were cut into chunks), but a scalar broadcast materializing a huge
+      // contiguous dst would otherwise run on one warp.
+      int64_t chunks_per_row = 1;
+      if (rows < kCopyChunkMaxRows) {
+        chunks_per_row = (run_elems + kCopyChunkElems - 1) / kCopyChunkElems;
+        const int64_t want = (kCopyChunkMinWarps + rows - 1) / rows;
+        if (chunks_per_row > want) chunks_per_row = want;
+        if (chunks_per_row < 1) chunks_per_row = 1;
+      }
+      // The tiled transpose owns the strided forms with enough rows and run
+      // to tile: both sides fully coalesced (the row-per-warp sweep leaves
+      // the short-run decoder conversions latency-bound).
+      // The tiled transpose owns the strided forms - including the tiny-run
+      // 6-D interleave materializations (the upsample's (H,2,W,2) views,
+      // whose run of 2 left one warp per 4 bytes in the row sweep).
+      const int64_t s_run_d = src_strides.v[d_star];
+      if (s_run_d != elem_size && s_run_d != 0 && rows >= 32 && elem_size <= 2) {
+        const int64_t tiles_rows = (rows + 63) / 64;
+        const int64_t tiles_run = (run_elems + 63) / 64;
+        const int64_t total_tiles = tiles_rows * tiles_run;
+        constexpr int64_t tiled_threads = 128;  // 4 warps x 8.5 KB smem each
+        const int64_t warps_per_block = tiled_threads / 32;
+        const int64_t blocks =
+            std::min<int64_t>((total_tiles + warps_per_block - 1) / warps_per_block, 32768);
+        const int smem = static_cast<int>(warps_per_block) * (4096 * elem_size + 512);
+        create_copy_tiled_kernel<<<static_cast<unsigned int>(blocks),
+                                   static_cast<unsigned int>(tiled_threads), smem, stream>>>(
+            static_cast<const char *>(src), static_cast<char *>(dst), s_arr, d_arr, sz, n_outer,
+            s_run_d, elem_size, run_elems, rows);
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+        return;
+      }
+      const int64_t chunk_elems = (run_elems + chunks_per_row - 1) / chunks_per_row;
+      const int64_t total_chunks = rows * chunks_per_row;
+      const int64_t warps_per_block = threads / 32;
+      const int64_t blocks =
+          std::min<int64_t>((total_chunks + warps_per_block - 1) / warps_per_block, 32768);
+      create_copy_perm_kernel<<<static_cast<unsigned int>(blocks),
+                                static_cast<unsigned int>(threads), 0, stream>>>(
+          static_cast<const char *>(src), static_cast<char *>(dst), s_arr, d_arr, sz, n_outer,
+          src_strides.v[d_star], elem_size, run_elems, chunks_per_row, chunk_elems, rows);
+      C10_CUDA_KERNEL_LAUNCH_CHECK();
+    }
+    return;
+  }
   const int64_t blocks = std::min<int64_t>((total + threads - 1) / threads, 32768);
   create_copy_nd_kernel<<<static_cast<unsigned int>(blocks),
                           static_cast<unsigned int>(threads), 0, stream>>>(
       static_cast<const char *>(src), src_strides, static_cast<char *>(dst), dst_strides,
       sizes, ndim, elem_size, total);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+/** repeat_interleave along one dim, one warp per output row: the output row's
+ *  source is (outer, src_i) with the repeat axis dropped - a row replication
+ *  the per-row cudaMemcpyAsync loop used to issue one API call for (187k tiny
+ *  D2D copies per qwen decode, ~1.3 s of submission). Pure byte move. */
+__global__ void repeat_interleave_rows_kernel(const char *__restrict__ src,
+                                              char *__restrict__ dst, int64_t row_bytes,
+                                              int64_t src_rows, int64_t repeats,
+                                              int64_t total_out_rows) {
+  const int lane = static_cast<int>(threadIdx.x) & 31;
+  const int warps_per_block = static_cast<int>(blockDim.x) >> 5;
+  const int64_t warp =
+      static_cast<int64_t>(blockIdx.x) * warps_per_block + (static_cast<int>(threadIdx.x) >> 5);
+  const int64_t nwarps = static_cast<int64_t>(gridDim.x) * warps_per_block;
+  const int64_t group = src_rows * repeats;
+  for (int64_t row = warp; row < total_out_rows; row += nwarps) {
+    const int64_t o = row / group;
+    const int64_t i = (row % group) / repeats;
+    copy_run_vec(src + (o * src_rows + i) * row_bytes, dst + row * row_bytes, row_bytes, lane);
+  }
+}
+
+extern "C" void draw_repeat_interleave_rows(const void *src, void *dst, int64_t row_bytes,
+                                            int64_t src_rows, int64_t repeats,
+                                            int64_t total_out_rows, cudaStream_t stream) {
+  const int64_t threads = 256;
+  const int64_t warps_per_block = threads / 32;
+  const int64_t blocks = std::min<int64_t>(
+      (total_out_rows + warps_per_block - 1) / warps_per_block, 32768);
+  repeat_interleave_rows_kernel<<<static_cast<unsigned int>(blocks),
+                                  static_cast<unsigned int>(threads), 0, stream>>>(
+      static_cast<const char *>(src), static_cast<char *>(dst), row_bytes, src_rows, repeats,
+      total_out_rows);
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 

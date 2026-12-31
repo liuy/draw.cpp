@@ -383,6 +383,27 @@ Tensor bcast_materialize(const Tensor &t, const std::vector<int64_t> &shape) {
   if (t.sizes() == IntArrayRef(shape)) return t.is_contiguous() ? t : t.contiguous();
   return t.expand(IntArrayRef(shape)).contiguous();
 }
+// The trailing-dim broadcast: b's non-1 dims are exactly a's trailing dims, so
+// the flat C-order index's low bits ARE b's index - out[i] = a[i] op b[i %
+// b.numel()], the same values the bcast materialization tiles without its full
+// round trip (the TE rope's (2560,)/(1,2560) against (9728,2560) used to move
+// 95 MB per layer). Both sides must already be contiguous.
+bool tail_bcast(const Tensor &a, const Tensor &b) {
+  if (b.numel() <= 1 || b.numel() == a.numel()) return false;
+  const int64_t bd = b.dim();
+  if (bd == 0 || bd > a.dim()) return false;
+  int64_t trail = 1;
+  int64_t j = bd - 1;
+  for (; j >= 0; j--) {
+    const int64_t bs = b.size(j);
+    if (bs != a.size(a.dim() - bd + j)) break;
+    trail *= bs;
+  }
+  for (; j >= 0; j--) {
+    if (b.size(j) != 1) return false;
+  }
+  return trail == b.numel() && a.numel() % b.numel() == 0;
+}
 
 Tensor add(const Tensor &a, const Tensor &b) {
   const bool same = [&] {
@@ -395,15 +416,23 @@ Tensor add(const Tensor &a, const Tensor &b) {
   Tensor ac = a.is_contiguous() ? a : a.contiguous();
   Tensor bc2 = b.is_contiguous() ? b : b.contiguous();
   const auto add_bc = same ? std::nullopt : bcast_shape(ac, bc2);
+  const bool tail = !same && tail_bcast(ac, bc2);
   if (ac.numel() > 0 && dense_any(ac) && dense_any(bc2) &&
-      ac.scalar_type() == bc2.scalar_type() && (same || add_bc.has_value())) {
+      ac.scalar_type() == bc2.scalar_type() && (same || tail || add_bc.has_value())) {
     ++stats().add;
     Tensor aa = ac, bb = bc2;
-    if (add_bc.has_value()) {
+    if (!tail && add_bc.has_value()) {
       aa = bcast_materialize(ac, *add_bc);
       bb = bcast_materialize(bc2, *add_bc);
     }
     Tensor out = empty_like(aa, std::nullopt);
+    if (tail) {
+      // db != n: the kernel's b operand cycles with bb.numel() - the
+      // materialization's tiling, inline.
+      draw_ew_binary(aa.const_data_ptr(), bb.const_data_ptr(), out.data_ptr(), aa.numel(),
+                     aa.numel(), bb.numel(), 0, dtype_code(aa.scalar_type()), stream());
+      return out;
+    }
     draw_elt_add_code(aa.const_data_ptr(), bb.const_data_ptr(), out.data_ptr(), aa.numel(),
                       dtype_code(aa.scalar_type()), stream());
     return out;
@@ -424,6 +453,16 @@ void add_into(Tensor &self, const Tensor &other) {
       return true;
     }();
     if (!same) {
+      // The trailing-dim broadcast rides the kernel's db cycling directly -
+      // the materialization's tiling, without the round trip.
+      Tensor oc = other.is_contiguous() ? other : other.contiguous();
+      if (self.is_contiguous() && tail_bcast(self, oc)) {
+        ++stats().add;
+        draw_ew_binary(self.const_data_ptr(), oc.const_data_ptr(), self.data_ptr(),
+                       self.numel(), self.numel(), oc.numel(), 0,
+                       dtype_code(self.scalar_type()), stream());
+        return;
+      }
       const auto shape = bcast_shape(self, other);
       if (shape.has_value() && *shape == self.sizes().vec()) {
         Tensor full_other = bcast_materialize(other, *shape);
@@ -532,12 +571,13 @@ Tensor sub_t(const Tensor &a, const Tensor &b) {
     return lin;
   }
   const bool bc = bc2.numel() == 1 || bc2.numel() == ac.numel();
-  const auto shape = bc ? std::nullopt : bcast_shape(ac, bc2);
+  const bool tail = !bc && tail_bcast(ac, bc2);
+  const auto shape = (bc || tail) ? std::nullopt : bcast_shape(ac, bc2);
   if (dense_any(ac) && dense_any(bc2) && ac.numel() > 0 &&
-      ac.scalar_type() == bc2.scalar_type() && (bc || shape.has_value())) {
+      ac.scalar_type() == bc2.scalar_type() && (bc || tail || shape.has_value())) {
     ++stats().sub;
     Tensor aa = ac, bb = bc2;
-    if (shape.has_value()) {
+    if (!tail && shape.has_value()) {
       aa = bcast_materialize(ac, *shape);
       bb = bcast_materialize(bc2, *shape);
     }
@@ -576,6 +616,7 @@ Tensor mul_t(const Tensor &a, const Tensor &b) {
     return true;
   }();
   auto bc_shape = (broadcast || same2 || gamma_bc) ? std::nullopt : bcast_shape(ac, bc2);
+  const bool tail_bc = !broadcast && !same2 && !gamma_bc && tail_bcast(ac, bc2) && ac.is_cuda();
   // A mixed fp32/fp64 pair promotes to fp64 before the broadcast mul, so the
   // bcast materialization upcasts first (exact widening).
   if (f32_times_f64 && bc_shape.has_value() && ac.is_cuda()) {
@@ -590,7 +631,7 @@ Tensor mul_t(const Tensor &a, const Tensor &b) {
   }
   const bool claim = dense_any(ac) && dense_any(bc2) && ac.numel() > 0 && bc2.numel() > 0 &&
                      ac.scalar_type() == bc2.scalar_type() &&
-                     (broadcast || same2 || gamma_bc || bc_shape.has_value());
+                     (broadcast || same2 || gamma_bc || tail_bc || bc_shape.has_value());
   if (!claim) {
     throw std::runtime_error("mul: unsupported form (claimed: dense same-dtype fp32/bf16/f16 CUDA), got " + form_of(ac) + " / " + form_of(bc2));
   }
@@ -599,7 +640,8 @@ Tensor mul_t(const Tensor &a, const Tensor &b) {
   // order; a strided side rides the contiguous staging line both ways.
   if (a.is_cpu() && b.is_cpu() && a.scalar_type() == DType::Float &&
       b.scalar_type() == DType::Float && ac.numel() > 0 && bc2.numel() > 0 &&
-      (same2 || bc_shape.has_value() || (broadcast && (ac.numel() == 1 || bc2.numel() == 1)))) {
+      (same2 || bc_shape.has_value() ||
+       (broadcast && (ac.numel() == 1 || bc2.numel() == 1)))) {
     ++stats().mul;
     Tensor aa = bcast_materialize(ac, bc_shape.has_value() ? *bc_shape
                                                            : (bc2.numel() == 1 ? ac.sizes().vec()
@@ -613,6 +655,14 @@ Tensor mul_t(const Tensor &a, const Tensor &b) {
     return out;
   }
   ++stats().mul;
+  if (tail_bc) {
+    // The b operand cycles with its own numel in the kernel (db) - the
+    // materialization's tiling, without the round trip.
+    Tensor out = empty_like(ac, std::nullopt);
+    draw_ew_binary(ac.const_data_ptr(), bc2.const_data_ptr(), out.data_ptr(), ac.numel(),
+                   ac.numel(), bc2.numel(), 2, dtype_code(ac.scalar_type()), stream());
+    return out;
+  }
   if (bc_shape.has_value()) {
     const Tensor aa = bcast_materialize(ac, *bc_shape);
     const Tensor bb = bcast_materialize(bc2, *bc_shape);

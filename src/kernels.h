@@ -15,6 +15,13 @@ struct CreateArr8 {
   int64_t v[16];
 };
 
+// Copy-family rows/perms chunk their runs at 2048 elements so a long run
+// splits across warps - but only for nearly-degenerate row counts (a
+// row-per-warp sweep keeps the L2/TLB locality the chunking destroys).
+inline constexpr int64_t kCopyChunkElems = 2048;
+inline constexpr int64_t kCopyChunkMinWarps = 4096;
+inline constexpr int64_t kCopyChunkMaxRows = 128;
+
 extern "C" {
 
 /** Per-row int8 quantization of a bf16 [rows, k] matrix, exactly replicating ATen's
@@ -234,6 +241,11 @@ void draw_create_copy_nd(const void *src, CreateArr8 src_strides, void *dst,
  *  cudaMemsetAsync on the host side instead). */
 void draw_create_fill(void *dst, uint64_t pattern, int elem_size, int64_t total,
                       cudaStream_t stream);
+/** repeat_interleave row replication, one warp per output row (the per-row
+ *  cudaMemcpyAsync loop's batch replacement). */
+void draw_repeat_interleave_rows(const void *src, void *dst, int64_t row_bytes,
+                                 int64_t src_rows, int64_t repeats, int64_t total_out_rows,
+                                 cudaStream_t stream);
 
 /** arange CUDA fp32: out[i] = xstart + xstep*(float)i with two named
  *  intermediates (two roundings), verbatim the RangeFactories.cu lambda. */
@@ -320,7 +332,7 @@ void draw_reduce_argmin_f32(const void *in, void *out_i64, int64_t n, cudaStream
 void draw_copy_cast_nd(const void *src, const int64_t *src_strides_bytes, void *dst,
                        const int64_t *dst_strides_bytes, const int64_t *sizes, int ndim,
                        int src_elem, int dst_elem, int64_t total, int src_dtype, int dst_dtype,
-                       cudaStream_t stream);
+                       int device, cudaStream_t stream);
 
 /** Consolidated dtype-dispatch wrappers (elem_size 2 = bf16, 4 = fp32). */
 void draw_elt_silu(const void *in, void *out, int64_t n, int elem_size, cudaStream_t stream);

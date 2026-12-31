@@ -1,7 +1,9 @@
 #include "kitchen_gn.h"
 
 #include <algorithm>
+#include <map>
 #include <stdexcept>
+#include <tuple>
 
 #include <cuda_runtime.h>
 
@@ -19,6 +21,24 @@ cudaStream_t stream() { return static_cast<cudaStream_t>(current_stream()); }
 Tensor require_cuda(const Tensor &t, const char *what) {
   if (!t.is_cuda()) throw std::runtime_error(std::string(what) + ": CUDA tensor required");
   return t;
+}
+
+// The repeat_interleave index set is (num_groups, cpg)-constant; caching the
+// device copy keeps the per-call CPU arange + blocking H2D (one stream drain
+// per group-norm call - 130+ serialized stalls per decode) out of the strip
+// loop. Values are the cached tensor's own, built by the same walk.
+Tensor repeat_idx(int64_t num_groups, int64_t cpg, Device dev) {
+  static std::map<std::tuple<int64_t, int64_t, int>, Tensor> cache;
+  const auto key = std::make_tuple(num_groups, cpg, dev.index);
+  const auto it = cache.find(key);
+  if (it != cache.end()) return it->second;
+  Tensor idx = arange(0, num_groups, 1, TensorOptions().dtype_(DType::Long).device_(kCPU))
+                   .unsqueeze(1)
+                   .expand({num_groups, cpg})
+                   .reshape({num_groups * cpg})
+                   .to(dev);
+  cache.emplace(key, idx);
+  return idx;
 }
 
 }  // namespace
@@ -86,12 +106,9 @@ Tensor kitchen_group_norm_silu_pad3d(const Tensor &x_in, const Tensor &weight_in
   const int64_t cpg = c / num_groups;
   // group_norm_pad3d.py:50-57: [..., 1] and [..., 0] columns, each channel index
   // repeated cpg times along dim 1 (the repeat_interleave walk = an index_select
-  // over the expanded arange, both pure byte moves).
-  Tensor idx = arange(0, num_groups, 1, TensorOptions().dtype_(DType::Long).device_(kCPU))
-                   .unsqueeze(1)
-                   .expand({num_groups, cpg})
-                   .reshape({num_groups * cpg})
-                   .to(x.device());
+  // over the expanded arange, both pure byte moves). The device index rides the
+  // (num_groups, cpg) cache - see repeat_idx.
+  Tensor idx = repeat_idx(num_groups, cpg, x.device());
   Tensor weight_f32 = weight.to(DType::Float).contiguous();
   // The select columns ride the channels-last-3d stats layout: a strided view
   // the gather claim can't take directly, so the columns materialize first -

@@ -397,6 +397,42 @@ TEST_CASE("the copy family is bitwise the ATen walk") {
   CHECK(at::equal(drawtest::A(drawtest::D(xbc).to(draw::DType::Float)), xbc.to(at::kFloat)));
   // D2H cast
   CHECK(at::equal(drawtest::A(drawtest::D(xb).to(draw::DType::Float)).cpu(), xb.cpu().to(at::kFloat)));
+  // The tiled-transpose arm's real shapes: multi-tile CL<->C conversions,
+  // the 6-D (H,2,W,2) interleave materializations, and an int8 2-D transpose
+  // (the es==1 path through the same kernel). Two kernel bugs lived ONLY
+  // here: an unaligned pair-store fallback that dropped every odd run
+  // element, and a non-paired store that covered half the run slots.
+  for (auto &shape : {std::vector<int64_t>{1, 64, 33, 65}, {1, 128, 1, 130, 1026},
+                      {1, 576, 15, 2, 256, 2}}) {
+    at::Tensor t = at::rand(at::IntArrayRef(shape), opts_b) * 100.0;
+    if (shape.size() == 4) {
+      at::Tensor tcl = t.to(at::MemoryFormat::ChannelsLast);
+      at::Tensor c1 = at::empty(at::IntArrayRef(shape), opts_b);
+      drawtest::D(c1).copy_(drawtest::D(tcl));
+      CHECK(at::equal(c1, t));
+      at::Tensor c2 = at::empty(at::IntArrayRef(shape), opts_b).to(at::MemoryFormat::ChannelsLast);
+      drawtest::D(c2).copy_(drawtest::D(t));
+      CHECK(at::equal(c2, t));
+    } else {
+      at::Tensor c3 = at::empty(at::IntArrayRef(shape), opts_b);
+      drawtest::D(c3).copy_(drawtest::D(t));
+      CHECK(at::equal(c3, t.contiguous()));
+    }
+  }
+  {
+    at::Tensor u = at::rand({1, 64, 32, 64}, opts_b) * 100.0;
+    at::Tensor uv = u.view({1, 64, 32, 1, 64, 1}).expand({1, 64, 32, 2, 64, 2});
+    at::Tensor uc = at::empty({1, 64, 32, 2, 64, 2}, opts_b);
+    drawtest::D(uc).copy_(drawtest::D(uv));
+    CHECK(at::equal(uc, uv.contiguous()));
+  }
+  {
+    const auto opts_c = at::TensorOptions().dtype(at::kChar).device(at::kCUDA);
+    at::Tensor w = at::randint(-64, 64, {1152, 4096}, opts_c);
+    at::Tensor wt = at::empty({4096, 1152}, opts_c);
+    drawtest::D(wt).copy_(drawtest::D(w.t()));
+    CHECK(at::equal(wt, w.t().contiguous()));
+  }
   // H2D cast through a strided view target
   at::Tensor dst = at::empty({2, 3, 8, 8}, opts_b).to(at::MemoryFormat::ChannelsLast);
   dst.fill_(0);

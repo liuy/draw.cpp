@@ -995,29 +995,28 @@ Tensor repeat_interleave_impl(const Tensor &x_in, int64_t repeats, int64_t dim) 
   Tensor out = empty(IntArrayRef(out_sizes), TensorOptions().dtype_(x.scalar_type()).device_(x.device()));
   // Per-dim gather: each output element is one source element, repeated along
   // `dim` - a pure byte move, so the loop order carries no bits. CUDA rows go
-  // through cudaMemcpyAsync D2D (host memcpy cannot dereference device
-  // pointers); each row copy is the same byte count the host loop would move.
+  // through the one-warp-per-row kernel (the per-row cudaMemcpyAsync loop
+  // issued 187k API submissions per qwen decode); each row is the same byte
+  // count the host loop would move.
   int64_t inner = 1;
   for (int64_t d = dim + 1; d < x.dim(); d++) inner *= x.size(d);
   const int64_t src_d = x.size(dim);
   const int64_t outer_n = x.numel() / (src_d * inner);
   const int eb = static_cast<int64_t>(element_size(x.scalar_type()));
-  const char *src = static_cast<const char *>(x.const_data_ptr());
   char *dst = static_cast<char *>(out.data_ptr());
-  const bool cuda = x.is_cuda();
-  cudaStream_t stream = cuda ? c10::cuda::getCurrentCUDAStream().stream() : nullptr;
+  if (x.is_cuda()) {
+    cudaStream_t stream = c10::cuda::getCurrentCUDAStream().stream();
+    draw_repeat_interleave_rows(x.const_data_ptr(), dst, inner * eb, src_d, repeats,
+                                outer_n * src_d * repeats, stream);
+    return out;
+  }
+  const char *src = static_cast<const char *>(x.const_data_ptr());
   for (int64_t o = 0; o < outer_n; o++) {
     for (int64_t i = 0; i < src_d; i++) {
       for (int64_t r = 0; r < repeats; r++) {
         const size_t bytes = static_cast<size_t>(inner * eb);
-        if (cuda) {
-          C10_CUDA_CHECK(cudaMemcpyAsync(
-              dst + ((o * src_d * repeats + i * repeats + r) * inner) * eb,
-              src + ((o * src_d + i) * inner) * eb, bytes, cudaMemcpyDeviceToDevice, stream));
-        } else {
-          std::memcpy(dst + ((o * src_d * repeats + i * repeats + r) * inner) * eb,
-                      src + ((o * src_d + i) * inner) * eb, bytes);
-        }
+        std::memcpy(dst + ((o * src_d * repeats + i * repeats + r) * inner) * eb,
+                    src + ((o * src_d + i) * inner) * eb, bytes);
       }
     }
   }

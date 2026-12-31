@@ -209,7 +209,11 @@ void memcpy_pipes(const Tensor &dst, const Tensor &src) {
                                                              : cudaMemcpyDeviceToHost;
   cudaMemcpyAsync(dst.data_ptr(), src.const_data_ptr(), static_cast<size_t>(nbytes), kind,
                   stream());
-  // ATen's blocking memcpy_and_sync: callers touch the bytes right after.
+  // ATen's copy_device_to_device keeps D2D on the stream (async - the launch
+  // order IS the ordering); only the host-crossing kinds block (Copy.cu's
+  // memcpy_and_sync, whose callers dereference the bytes on the host right
+  // after). Syncing D2D too serialized the whole VAE strip loop: 391 drains
+  // per decode, each stalling the host until the stream emptied.
   cudaStreamSynchronize(stream());
 }
 
@@ -343,6 +347,24 @@ void copy_into(Tensor &dst, const Tensor &src) {
     return;
   }
   if (same_dtype) {
+    if (dst.is_cuda() && src_view.is_cuda() && dst.device() == src_view.device() &&
+        dst.storage() != src_view.storage()) {
+      // One direct strided pass: dst[s] = src[s] for every logical position,
+      // bitwise the staging dance's bytes without its three extra trips
+      // (gather + memcpy + scatter through a contiguous buffer). Same-storage
+      // views keep the staging path below - a direct in-place permute would
+      // race itself.
+      std::vector<int64_t> sb, db, sz;
+      for (int64_t d = 0; d < dst.dim(); d++) {
+        sb.push_back(src_view.stride(d) * static_cast<int64_t>(src_view.element_size()));
+        db.push_back(dst.stride(d) * static_cast<int64_t>(dst.element_size()));
+        sz.push_back(dst.size(d));
+      }
+      draw_create_copy_nd(src_view.const_data_ptr(), pack8(sb), dst.data_ptr(), pack8(db),
+                          pack8(sz), static_cast<int>(dst.dim()),
+                          static_cast<int>(dst.element_size()), dst.numel(), stream());
+      return;
+    }
     // Gather into a contiguous staging pair on their own devices, memcpy,
     // scatter into a strided dst view. The gather/scatter are value-neutral
     // byte moves, so this is bitwise the ATen temporaries dance.
@@ -365,26 +387,12 @@ void copy_into(Tensor &dst, const Tensor &src) {
       db.push_back(dst.stride(d) * static_cast<int64_t>(dst.element_size()));
       sz.push_back(dst.size(d));
     }
-    const int64_t n = static_cast<int64_t>(sb.size());
-    Storage host_pack =
-        alloc_storage(static_cast<int64_t>(3 * static_cast<int64_t>(n) * sizeof(int64_t)), -1);
-    std::memcpy(host_pack->data, sb.data(), static_cast<size_t>(n) * sizeof(int64_t));
-    std::memcpy(static_cast<int64_t *>(host_pack->data) + n, db.data(),
-                static_cast<size_t>(n) * sizeof(int64_t));
-    std::memcpy(static_cast<int64_t *>(host_pack->data) + 2 * n, sz.data(),
-                static_cast<size_t>(n) * sizeof(int64_t));
     const int dev = dst.device().index >= 0 ? dst.device().index : 0;
-    Storage dev_pack =
-        alloc_storage(static_cast<int64_t>(3 * static_cast<int64_t>(n) * sizeof(int64_t)), dev);
-    cudaMemcpyAsync(dev_pack->data, host_pack->data,
-                    static_cast<size_t>(3 * n * sizeof(int64_t)), cudaMemcpyHostToDevice,
-                    stream());
-    draw_copy_cast_nd(src_view.const_data_ptr(), static_cast<const int64_t *>(dev_pack->data),
-                      dst.data_ptr(), static_cast<const int64_t *>(dev_pack->data) + n,
-                      static_cast<const int64_t *>(dev_pack->data) + 2 * n,
+    draw_copy_cast_nd(src_view.const_data_ptr(), sb.data(), dst.data_ptr(), db.data(), sz.data(),
                       static_cast<int>(dst.dim()), static_cast<int>(src_view.element_size()),
                       static_cast<int>(dst.element_size()), dst.numel(),
-                      dtype_index(src_view.scalar_type()), dtype_index(dst.scalar_type()), stream());
+                      dtype_index(src_view.scalar_type()), dtype_index(dst.scalar_type()), dev,
+                      stream());
     return;
   }
 
