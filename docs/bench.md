@@ -38,6 +38,27 @@ adaln 全行 3250 + prefix 3200 次；分母 = e2e 锚点的 DiT 每样本预算
 ComfyUI 运行时禁用 cuda/triton 的现役状态对 eager(dispatch) 行生效（bench 进程不 import
 comfy 就不受限；可达性勘误见 AGENTS.md）。换卡/换 torch 版本需重跑 `make bench`。
 
+## 2026-12-31 基线（修复轮 II：copy 族带宽平价；覆盖前一节整机数字）
+环境同 2026-12-27 节。M5 摘链引入的 VAE/TE 回退由两步收束：`4cdfea0`（向量化 copy/cast 族）
++ 本轮（copy 族寻址方式重排）。整机口径 = 同命令全步 gen（flux3 16 步 / qwen 25 步，各两轮
+取稳态）：
+
+| 相 | 回退账目标 | 本轮稳态 | 判定 |
+|---|---|---|---|
+| flux3 te | ≤1750 ms | **1129 ms** | ✓ |
+| flux3 sample | ≤0.67 s/it | **0.59 s/it** | ✓ |
+| flux3 vae | ≤1400 ms | **2154 ms**（入账 11536，5.4×已收） | ✗ 余 1.54× |
+| qwen te | ≤2255 ms | **1748 ms** | ✓ |
+| qwen sample | ≤1.44 s/it | **1.42 s/it** | ✓ |
+| qwen vae | ≤1356 ms | **1531 ms**（入账 3078，2.0×已收） | ✗ 余 1.13× |
+
+vae 余量的实测归因（DRAW_COPY_PROFILE 形状×时长表 + nsys 分窗，全部复测过）：VAE 链的
+字节搬运已到 106-244 GB/s（ memcpy 平价 244；对照:ATen TensorIterator 对 5-D permute
+物化一般 ≤150），剩余无带宽可收的三块——① 转置物化（CL↔NCHW/CL3d + upsample 交错）稳定
+在 ~150 GB/s 平台（smem tile 的 load/store 双相已全对齐，重写无增益）；② strip_apply/分条
+语义乘数（STRIP_ELEMS=2^24 把整块 GN+conv 链乘 2-4 遍，字节账对得上，ATen 同付）；
+③ 相入场的空 cache + 权重 H2D + cudnn plan 首建（~470 ms，ATen 时代同付）。收口 VAE 余量
+需要动语义（减一次物化）或 plan 缓存持久化，均越位级/忠实红线，留给专项裁决。
 ## 2026-12-27 基线（第二十七轮 K=4096 核预取调优 + TE 双 prompt 调度；第二十八轮刷新 e2e 口径，op 表未动）
 
 环境：RTX 4060 Ti 16GB / driver 580.178.04 / libtorch 2.14.0+cu126（venv214 torch 同版同核）/ zlib 1.2.11（系统与 venv 同版）。测量方法见「方法论」。第十八轮落地 rms_rope / adaln / swiglu 三个位级融合核；第二十二轮修复 rms_rope 融合核在 packed-qkv 分块视图上的 guard 失配；**第二十三轮实现 prefix-KV（1d61dcc3 语义：前缀单独前向 + 每 conditioning 一槽的跨步 K/V 缓存）并把位级锚整体迁移到新栈 ComfyUI（42fcf290）**——VAE 同步跟随 3c786618 的 t=1 conv2d 折叠与 encode 分条；**第二十四轮重写 swiglu 融合核为 B-寄存器管线（4414→1946µs，过 native 线）并给 K=4096 投影族补上融合 rotate→quant 核（全链 -13-14%）**；**第二十七轮给该核补 L2 行预取 + 32 行/块（653→517µs，N=4096 全链 2357→2298µs），TE 相改双 prompt 层锁步 + 侧流权重预取（txt2img TE 相 4.81→2.26s）**。

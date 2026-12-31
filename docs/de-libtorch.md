@@ -1181,3 +1181,42 @@ unclaimed 形态逐个归因转正 → ④ 六锚 e2e → ⑤ bench 三家族 �
 - **lint**：50 warnings（HEAD 同数，M5 遗留债；本轮零新增）。四线中 mem 0 errors ✓、
   unit 16/25 绿（25 = 缓存统计口径，9 红全在上述遗留）、lint/锚红同上。
 
+
+## 二十三、修复轮 II（2026-12-31）：copy 族带宽平价 + 尾巴清零
+### 入场盘点结论
+- 前轮 WIP（backend_cuda/elt/lt/norm 四文件）为完成态：CPU 臂收编（test-DiT 的 gelu tanh /
+  rms_norm 复合链、rope 表的 fp32×fp64 mul 与 fp64 cos/sin、spatial-norm div 的 gamma 广播、
+  DEQUANT 链的转置视图直线、strided CUDA unary 的先聚后散修复）——build 绿、全四线绿后随本
+  轮提交。staged 的 NOTICE-speech-cpp.txt 删除（用户令删）随 chore 提交。
+- HEAD `4cdfea0` 已收 M5 VAE/TE 回退的大头（flux3 vae 11536→2263）；本轮回测基线后继续。
+### P0：copy 族带宽平价（判例法：计时→定位→带宽实测→修）
+临时探针（DRAW_COPY_PROFILE：形状×事件时长聚合，nsys 分窗归因）出账单后逐条修，改完探针
+复核、全部复测、探针移除、四线复绿：
+- **create_copy_rows**：① 链合并后的 rows==1 大拷贝只起 1 个 block（13 GB/s）→ 行分块充满
+  grid（沿用 perm 臂的 kCopyChunkMinWarps 规则）；② 短行（Long 索引条 run=1 e8：1 GB/s、
+  SDPA (S·H,128) 256B 行：40 GB/s）→ lane-per-row 形式（一行一线程，uint4 串行走行），
+  grid 按 rows/1024 匹配工作——8192 block 过订阅实测 864µs vs 64 block 9µs。106-220 GB/s。
+  连带把 run≤256 的 SDPA 形状从 tile 引走（tile 对该形 106 GB/s）。
+- **copy_cast_rows**：h2f/f2h 连续源臂 uint4 载入（8 half/载）+ float4 双存；chunk_elems
+  8 对齐。146→244 GB/s（r=1 巨条）。
+- **copy_perm**：分块门槛 128→4096 warp 同规则 + chunk 8 对齐。14→203 GB/s（fp32 CL 对）。
+- tile 重写（双相沿 run 共座 + 补位 smem）与转置语义逐字对读后确认零增益（150 GB/s 平台是
+  转置物化的地板），已回退——改动只留有收益的。
+- 修复轮判例（AGENTS 已档）续一条：**launch 开销 ∝ 总线程数（含空退线程）**——grid 按
+  工作量匹配是搬运核的第一守则，向量化是第二。
+### P1：TE 位级（收尾凭证）
+`DRAW_TE_DEBUG`(comfy) ↔ `DRAW_TE_BISECT`(C++) 双侧 36 层 × 14 stage 全量重出（attn_raw
+按 probe 形状差折齐后），**逐字节全绿**；六锚 e2e 位级绿（四线同轮）。attn_raw 的形状差是
+probe 口径（comfy 存 transpose(1,2).reshape 后的 token-major，C++ 存 (1,H,S,D) 原样）。
+### P2：lint 清零 + 闸门
+49 条 M5 遗留（30×value-param、narrowing/branch-clone/ranges/optional 等散条）逐条清零，
+`make lint` 0 warnings；`make check` 四线全绿（unit 24 run 全过 / e2e 6/6 / memcheck 0
+errors / lint 0）；ldd build/draw 零 libtorch（测试套件按验收三件套保留 ATen 对照臂）；
+draw_core 闸门 clean。
+### 对拍工具（本轮入库）
+- `tools/align/compare_te_layers.py`：TE 双侧 dump 的逐层逐 stage 位级 diff（首分歧行定位）。
+- `tools/align/time_ref_vae.py`：参考 comfy VAE 解码的事件计时（基线对照用）。
+### 基线余量（如实）
+flux3 vae 2154 / qwen vae 1531（目标 1400/1356）未达：余量 = 转置物化 150 GB/s 地板 +
+分条语义乘数 + 相入场（空 cache/上传/plan 首建 ~470 ms）三块无带宽可收的项，收口需动
+语义或持久化 plan 缓存——专项裁决，见 docs/bench.md 2026-12-31 节。
