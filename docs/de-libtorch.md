@@ -1268,6 +1268,41 @@ flux3 vae untiled 2154 → **1227-1296ms**（目标 ≤1400 收口）；VAE 窗�
 重跑，terminal latent 对服务器锚 bitwise True max_abs 0.0；锚 PNG md5 表
 （klein_ref_s7_2step=609f1894、klein_base_ref_s7=ceab4e32、klein_base_i2i_s7=3290c41a、
 klein_ref_s7=d6a1cad8）与 fixtures 钉值逐一相符——钉子=comfy 字节非我们输出。
-qwen vae：8B TE 权重不在本机未重测；dup_up strip add_ 的 stage 舞步（3 pass）已换
-draw_ew_strided 单程（test_vae 位级绿），1531 里的拷贝大头（strip 重组 copy_ 与参照同价）
-不动。
+qwen vae：本轮已实测收口（见下节判例），gen vae 1175-1198ms（≤1356 达标）；权重在
+/home/yliu/apps/ComfyUI/models（前文"8B TE 权重不在本机"系盘点口径错误）。
+
+## 二十五、ew_strided 带宽轮（2027-01-01）：单程 ≠ 快
+### 判例：替掉 stage 舞步的新核自己成为病灶
+上一节把 dup_up strip add_ 的 3-pass stage 舞步换成 draw_ew_strided 单程——单程了，但
+qwen vae 反而 1509 → 2502ms：nsys 解码窗里新核 100 次调用 1112ms（11.12ms/次，~4.6 GB/s
+对同尺寸 memcpy ~250 GB/s 理论带宽）。根因不是访存而是除法吞吐：泛型臂对每个元素做
+nd 维 int64 div/mod 链（条窗视图 5 维 = 每元素 5 次 int64 除法，~百级周期/元素 ÷ 6 字节
+流量）。**"少搬一遍"的收益被"每元素一次除法链"的代价吞掉——单程不等于快，搬运类核的
+验收永远是带宽对 memcpy 理论值，不是 pass 数。** 修复三件（本轮）：
+- **host 侧维折叠**：size-1 维丢弃 + 相邻维 stride 互恰折叠（三张量须一致），
+  (1,C,1,h-strip,W2) 条窗视图折成 (C,t,W2-lines)——泛型臂每行一次 div 链。
+- **row-vec 臂**：内维在两侧都连续时每线程搬一个 uint4（8 bf16 / 4 fp32 lane），
+  128B warp 线恢复 coalescing；lane 半字用 bit-cast 内建函数拆装，ew_bin 与
+  ew_load/ew_store 同一转换内建函数——向量宽度不进值契约，位级由构造保证。
+- **两个实现陷阱（各一次归因，都由带宽探针而非位级闸门抓到）**：
+  1. **by-value 结构参数溢出本地内存**：CreateArr8 按值传参在线程入口溢出 per-thread
+     local frame，步行内每次 stride 读取变本地访存——同函数体 31 vs 586 GB/s（18 倍）。
+     参数必须 `__grid_constant__`（参数空间驻留）。
+  2. **寄存器 tile 禁止取地址 pun**：对 uint4 取地址做半字 lane 视图会把寄存器 tile
+     降级本地内存，全局访问退化 32 位标量 LDG + 92 次本地往返（12 倍带宽陷阱）。
+- **对齐守卫**（row-vec 臂准入）：内维长 % 向量宽 == 0、全部外维 stride % 向量宽 == 0、
+  三基指针 16B 对齐（narrow 视图的 storage offset 可错位）——不满足即回落泛型臂，
+  两条臂都被位级测试钉住（test_quant 条窗六形态 + 全 op 直调）。
+### 收口数字
+bench（生产条窗形 144×58×1024）：泛型臂 11.12ms/次（nsys q_vae 窗）→ row-vec 臂
+**92.5µs**（1.29× 同尺寸 memcpy 参 71.5µs；DRAM 冷形 out-of-place 192.6µs，逻辑带宽
+267 GB/s）；qwen vae 解码窗 ew_strided 合计 1112 → **22.3ms**；整机 gen vae
+2502 → **1175-1198ms**（seed 42 默认 prompt 四轮稳态，四 PNG 逐字节同）。
+### qwen vae 拷贝族二线账（未动，语义出处归档）
+本轮收口后解码窗拷贝族余 287.6ms（对 conv 本体 385.7ms）：nchwToNhwc 55.5ms/380 +
+nhwcToNchw 31.2ms/190——claimed cudnn walk 内 `cudnn_conv_suggest_memory_format` 的
+进出转置（链路坐 NCHW、suggest 翻 NHWC，每 conv 一对）；create_copy_tiled 117.1ms/64
+——attention q/k/v 的 contiguity staging（pytorch_attention 强制连续，vae.py:207）；create_copy_rows 67.5ms/376——dup_up/resample 条窗重组
+（strip_apply 位级契约的一部分）；copy_perm 16.0ms/228。清除路线 = flux3 判例的全链
+CL 传播 + conv 权重 KRSC（suggest 随布局翻、cudnn 引擎随布局翻——位级即红，需锚重钉），
+预估上限 ~220ms（vae ~975ms）；现余量 1175 vs 1356 已达标，另立轮次再议。

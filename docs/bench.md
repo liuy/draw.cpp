@@ -38,29 +38,33 @@ adaln 全行 3250 + prefix 3200 次；分母 = e2e 锚点的 DiT 每样本预算
 ComfyUI 运行时禁用 cuda/triton 的现役状态对 eager(dispatch) 行生效（bench 进程不 import
 comfy 就不受限；可达性勘误见 AGENTS.md）。换卡/换 torch 版本需重跑 `make bench`。
 
-## 2026-12-31 基线（布局传播轮：VAE 拷贝风暴根除；覆盖 2026-12-31 修复轮 II 的整机数字）
-环境同 2026-12-27 节。前一节把 copy 族带宽修到 memcpy 平价后，本轮问的是"拷贝该不该存在"：
-VAE 链的 ops（eltwise/二元的 stage 舞步、kitchen_gn 的 permute/cast/fold/silu/pad 链）不传播
-channels-last，每个 conv/gn 之后重新物化——nsys 实证 untiled 腿 VAE 窗口 936ms 纯布局搬运
-（copy_tiled 322/802 + copy_perm 297/665 + copy_cast_rows 252/766 + copy_rows 65/292）对
-conv 本体 225ms。本轮修复：elt 族 CL 快路径（flat 核直接走 CL 存储序，含 H-narrow 条窗——
-c10 的 size-1 维跳过 stride 检查故条窗本来就是 CL 连续）、kitchen_gn 体融合（stats3d 的
-CL3d→行序 fp32 tile 核 + normalize+silu+pad 单程 CL3d→CL3d 核）、strip 累加/copy_ 的 CL-flat
-直通、conv 权重 load 期 KRSC 预转换（安全集：仅全 CL 输入位点；post_quant/attn qkvp/
-nin_shortcut 保持 NCHW，否则 suggest 翻转换 cudnn 引擎动归约序）、CPU 标量原地直走。
+## 2027-01-01 基线（ew_strided 带宽轮：qwen vae 收口；覆盖 2026-12-31 布局传播轮的整机数字）
+环境同 2026-12-27 节。上节把 dup_up strip add_ 换成 ew_strided 单程后，qwen vae 反而
+2502ms：解码窗 1112ms/100 次（11.12ms/次，per-element int64 div/mod 是除法吞吐瓶颈，
+判例与两个实现陷阱见 de-libtorch.md §二十五）。本轮修复 = host 侧维折叠 + row-vec
+uint4 臂 + `__grid_constant__`/取地址 pun 归因；bench 92.5µs/次（1.29× 同尺寸 memcpy 参
+71.5µs）。**权重口径勘误**：qwen 8B TE/DiT/VAE 都在本机 `/home/yliu/apps/ComfyUI/models`
+（`--models-dir` 即达），前两轮"权重不在本机、qwen 未重测"的口径不成立；"1531/1509"是
+ef0b1e7 之前的 gen 计时（qwen_gen_v3），引入饥饿核后 2502ms，本轮收口 1175-1198ms——
+数字演变以同命令 gen 计时为准。
 
 | 相 | 回退账目标 | 本轮稳态 | 判定 |
 |---|---|---|---|
-| flux3 te | ≤1750 ms | **1143-1663 ms** | ✓ |
-| flux3 sample | ≤0.67 s/it | **0.59-0.61 s/it** | ✓ |
-| flux3 vae | ≤1400 ms | **1227-1296 ms**（untiled 基准腿） | ✓ 收口 |
-| qwen te / sample | ≤2255 / ≤1.44 | 不变（权重不在本机，未重测；qwen decode 的 dup_up strip add_ 同病已修，test_vae 位级绿） | — |
-| qwen vae | ≤1356 ms | 未重测（8B TE 权重缺）；上轮 1531 的拷贝大头是 strip 重组 copy_（与参照同价）+ dup_up stage 舞步（本轮已消） | — |
+| flux3 te | ≤1750 ms | **1080-1104 ms** | ✓ |
+| flux3 sample | ≤0.67 s/it | **0.58 s/it** | ✓ |
+| flux3 vae | ≤1400 ms | **1132-1136 ms**（untiled 基准腿；row-vec 臂同吃 flux 条窗） | ✓ |
+| qwen te | ≤2255 ms | **1730-1924 ms**（25 步 seed 42 全步 gen 计时） | ✓ |
+| qwen sample | ≤1.44 s/it | **1.25-1.27 s/it** | ✓ |
+| qwen vae | ≤1356 ms | **1175-1198 ms**（解码窗 ew_strided 1112 → 22.3ms；拷贝族余账归档 §二十五） | ✓ 收口 |
+| o1 t2i | 1.00 s/it（Round B） | **0.83 s/it**（23.28 s / 28 步，两轮 23285/23275 ms） | ✓ 反超 |
+| o1 i2i | 2.24-2.25 s/it（Round C） | **1.90 s/it**（53.2 s / 28 步，两轮 53152/53314 ms；cond 4.3-4.4 s 对 Round C 2.5-2.6 s，ViT 塔相待查） | ✓ 反超 |
 
-nsys after（untiled 腿 VAE 窗口，同口径）：拷贝族 936 → **~105ms**（tiled 4.3/66 + cast 3.6/480
-+ memcpy 94/372——后者是 strip 重组语义拷贝 + 相入场 H2D/D2H）+ stats_cast 43ms（新核，
-NAIVE 首版 233ms 的教训：CL3d 的 c-run 只有 cpg 个元素，按 line 序逐元素写会把读打成一元素
-一 sector；终版每 warp 单元 = (帧, h, 32-w tile, 32-c 窗)，两侧全 64/128B 连续）。
+位级：qwen seed 42 四轮 PNG 逐字节同（fcc65224…）、flux3 三轮逐字节同（31ae44f2…）；
+六锚 e2e 闸门 + o1 全锚 CLI md5 复现见「e2e 锚点」与 Round B/C 节复测行。
+nsys after（qwen vae 解码窗，同口径）：ew_strided 1112 → **22.3ms**；拷贝族 394 →
+**287.6ms**（conv suggest 进出转置 86.7/570 + attention q/k/v staging 117.1/64 + 条窗
+重组 copy_rows 67.5/376 + copy_perm 16.0/228——清除路线 = qwen 链全 CL 传播 + KRSC
+权重，位级需锚重钉，另立轮）+ conv 本体 385.7ms（引擎地板）。
 **untiled 是基准腿**：Auto/锚/bench 实测走的腿（staged VRAM 放得下；comfy 侧放不下是 comfy 的
 事，其 untiled 峰值 ~5.7GB）。tiled 腿 10700 → **6450-6927ms**（strip 链重物化是乘数，随本
 轮融合塌缩）；comfy 同款算法同卡实测 decode_tiled_(64,64,16) = **3770ms**（3 轮稳定，bit 确
@@ -206,6 +210,11 @@ B-寄存器设计的 1 CTA/SM（117 寄存器）下的每行延迟链，2 行交
 - 范围记录：t2i 收官；28 步里首步是冷路径（全序列 forward + 36 层 K/V 快照落盘），
   其余 27 步走热路径（fresh Q 4097 行对 cat([prefix, fresh]) 全 attention），
   与 comfy 的两段式同构。
+- **2027-01-01 复测（ew_strided 带宽轮）**：sample 23285/23275 ms = **0.83 / 0.83 s/it**
+  （较 Round B 1.00 反超；收益来自其后各 ops 轮的累计）。位级：CLI 全渲（2048²/28 步）
+  对锚 PNG **像素逐位同**（PIL 数组 max_abs 0）；文件 md5 不同仅因 SaveImage tEXt
+  prompt chunk 内容（e2e 闸门带 workflow JSON chunk，CLI `-p` 带纯文本）——像素门即
+  位级门，test_o1_pipeline 闸门照旧。
 
 ## HiDream-O1 i2i（编辑模式）收官（Round C，2026-12-28）
 
@@ -220,6 +229,10 @@ B-寄存器设计的 1 CTA/SM（117 寄存器）下的每行延迟链，2 行交
   sample 62.8-63.0 s = **2.24-2.25 s/it**，e2e 墙钟 67 s。comfy 对照（服务器实渲
   同图同参）：**6.85 s/it**（Prompt executed 196.7 s）——约 **3.0 倍**，与 t2i 的
   3.2 倍一致（i2i 序列 2.16 倍 token，两族都吃 prefix-KV 热路径收益）。
+- **2027-01-01 复测（ew_strided 带宽轮）**：cond 4.3-4.4 s（慢于 Round C 的 2.5-2.6 s，
+  ViT 塔相待查——采样相反超掩盖）+ sample 53152/53314 ms = **1.90 / 1.91 s/it**（较
+  Round C 2.24-2.25 反超）。位级：对锚 PNG 像素逐位同（同 tEXt chunk 口径注记，见
+  t2i 复测行）。
 
 ## CUDA Graph 实验 + 5% 机器级差距归因（第二十八轮，2026-12-27）
 
